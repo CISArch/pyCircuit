@@ -6,6 +6,7 @@
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/SymbolTable.h"
 #include "llvm/ADT/BitVector.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 
@@ -631,20 +632,35 @@ LogicalResult FunctionCombDepGraph::construct(CombDepGraphCache &cache) {
           comb.emitOpError("invalid yield while building CombDepGraph");
           return failure();
         }
-        llvm::DenseMap<Value, llvm::BitVector> memo;
-        llvm::DenseSet<Value> visiting;
-        for (auto [resultIndex, yielded] :
-             llvm::enumerate(yield.getValues())) {
-          auto dependencies = traceCombBlockArguments(
-              yielded, comb, memo, visiting, module, cache);
-          if (failed(dependencies))
-            return failure();
-          for (unsigned inputIndex = 0; inputIndex < dependencies->size();
-               ++inputIndex) {
-            if (!dependencies->test(inputIndex))
+        // Conservative wake fix (lead, 2026-11-29): comb regions capture
+        // outer values two ways - explicit block arguments AND implicit SSA
+        // references from interior ops. Implicit captures had no graph
+        // edges, so change-driven wake fanouts stayed empty and downstream
+        // combs never re-evaluated. Over-approximating wake edges is safe
+        // (extra evals); under-approximating silently freezes designs.
+        llvm::DenseSet<unsigned> externalRefs;
+        Region &combBody = comb.getBody();
+        for (Operation &iop : combBody.front()) {
+          if (isa<pyc::YieldOp>(&iop))
+            continue;
+          for (Value ov : iop.getOperands()) {
+            if (ov.getParentRegion() == &combBody)
               continue;
-            addEdge(comb.getInputs()[inputIndex], comb.getResult(resultIndex),
+            if (auto nodeIt = lookupNodeId(ov))
+              externalRefs.insert(*nodeIt);
+          }
+        }
+        auto combInputsList = comb.getInputs();
+        for (unsigned rIdx = 0; rIdx < comb.getNumResults(); ++rIdx) {
+          Value rVal = comb.getResult(rIdx);
+          for (unsigned inputIndex = 0; inputIndex < combInputsList.size();
+               ++inputIndex)
+            addEdge(combInputsList[inputIndex], rVal,
                     CombDepEdgeKind::CombBoundary, &op, inputIndex);
+          for (unsigned extNode : externalRefs) {
+            const auto &gnodes = nodes_;
+            addEdge(gnodes[extNode].value, rVal,
+                    CombDepEdgeKind::CombBoundary, &op, 0);
           }
         }
         continue;
