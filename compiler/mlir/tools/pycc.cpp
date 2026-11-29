@@ -280,7 +280,7 @@ static llvm::cl::opt<std::string> emitStructuralMode(
 static llvm::cl::opt<bool> clFlatten(
     "flatten",
     llvm::cl::desc("Flatten all module hierarchy: inline all pyc.instance ops into a single module"),
-    llvm::cl::init(false));
+    llvm::cl::init(true));
 
 static llvm::cl::opt<bool> clHierarchical(
     "hierarchical",
@@ -2285,10 +2285,14 @@ int main(int argc, char **argv) {
 
   // --flatten / --hierarchical high-level mode flags.
   const bool wantFlatten = clFlatten;
-  const bool wantHierarchical = clHierarchical;
+  bool wantHierarchical = clHierarchical;
   if (wantFlatten && wantHierarchical) {
-    llvm::errs() << "error: --flatten and --hierarchical are mutually exclusive\n";
-    return 1;
+    if (clFlatten.getNumOccurrences() > 0 && clHierarchical.getNumOccurrences() > 0) {
+      llvm::errs() << "error: --flatten and --hierarchical are mutually exclusive\n";
+      return 1;
+    }
+    // Default-on flatten wins over a scripted --hierarchical.
+    wantHierarchical = false;
   }
 
   // Override low-level flags when high-level mode is set.
