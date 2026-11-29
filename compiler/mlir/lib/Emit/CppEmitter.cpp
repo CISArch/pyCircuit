@@ -970,13 +970,25 @@ static void collectFanoutWordMasks(
     return;
 
   llvm::SmallSet<unsigned, 8> uniqueFanouts;
-  for (uint64_t targetId : schedule.nodes[sourceIt->second].fanout) {
-    const EmissionScheduleNode &target = schedule.nodes[targetId];
-    if (!isa<pyc::CombOp>(target.operation))
-      continue;
-    auto it = combIndices.find(target.operation);
-    if (it != combIndices.end())
+  // Change-driven fix: walk the schedule graph transitively (BFS) so comb
+  // blocks more than one hop from the committed value are also woken. The
+  // candidate-level fanout list only names direct successors; comb blocks
+  // feeding them (and blocks they feed) were previously missed, leaving
+  // dirty bits clear and freezing downstream logic (e.g. a register whose
+  // next value flows through several fused comb groups never advanced).
+  llvm::SmallSet<uint64_t, 32> visited;
+  llvm::SmallVector<uint64_t, 64> worklist;
+  for (uint64_t startId : schedule.nodes[sourceIt->second].fanout)
+    if (visited.insert(startId).second)
+      worklist.push_back(startId);
+  while (!worklist.empty()) {
+    uint64_t nodeId = worklist.pop_back_val();
+    const EmissionScheduleNode &node = schedule.nodes[nodeId];
+    if (auto it = combIndices.find(node.operation); it != combIndices.end())
       uniqueFanouts.insert(it->second);
+    for (uint64_t nextId : node.fanout)
+      if (visited.insert(nextId).second)
+        worklist.push_back(nextId);
   }
   llvm::SmallVector<unsigned> fanouts(uniqueFanouts.begin(),
                                       uniqueFanouts.end());
