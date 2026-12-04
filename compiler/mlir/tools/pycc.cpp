@@ -2457,6 +2457,7 @@ int main(int argc, char **argv) {
   addRemoveDeadValuesPassIfSupported(pm);
   pm.addPass(pyc::createEliminateDeadInstancesPass());
   pm.addPass(createSymbolDCEPass());
+  pm.addNestedPass<func::FuncOp>(pyc::createSelectFoldPass());
   // Fusion moves combinational ops into pyc.comb regions. The canonical graph
   // still sees those dependencies, so one check after fusion is sufficient.
   pm.addPass(pyc::createCheckCombCyclesPass());
