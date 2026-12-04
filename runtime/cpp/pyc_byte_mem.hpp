@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <iomanip>
 #include <ostream>
 #include <utility>
@@ -109,11 +110,20 @@ public:
       return;
 
     Wire<DataWidth> v = Wire<DataWidth>(0);
-    for (unsigned i = 0; i < StrbWidth; i++) {
-      std::size_t ai = base + static_cast<std::size_t>(i);
-      std::uint8_t b = (ai < DepthBytes) ? mem_[ai] : 0u;
-      Wire<DataWidth> byteW = zext<DataWidth, 8>(Wire<8>(b));
-      v = v | shl<DataWidth>(byteW, 8u * i);
+    bool wordRead = false;
+    if constexpr (kAlignedWordFastPath && DepthBytes >= kWordBytes) {
+      if (base <= DepthBytes - kWordBytes) {
+        v = Wire<DataWidth>(loadWord(mem_.data() + base));
+        wordRead = true;
+      }
+    }
+    if (!wordRead) {
+      for (unsigned i = 0; i < StrbWidth; i++) {
+        std::size_t ai = base + static_cast<std::size_t>(i);
+        std::uint8_t b = (ai < DepthBytes) ? mem_[ai] : 0u;
+        Wire<DataWidth> byteW = zext<DataWidth, 8>(Wire<8>(b));
+        v = v | shl<DataWidth>(byteW, 8u * i);
+      }
     }
     rdata = v;
     lastEvalRaddr = base;
@@ -152,14 +162,23 @@ public:
     const Wire<DataWidth> oldRdata = rdata;
     if (pendingWrite) {
       std::size_t base = latchedAddr;
-      for (unsigned i = 0; i < StrbWidth; i++) {
-        if (!latchedStrb.bit(i))
-          continue;
-        std::size_t ai = base + static_cast<std::size_t>(i);
-        if (ai >= DepthBytes)
-          continue;
-        Wire<8> byte = extract<8, DataWidth>(latchedData, 8u * i);
-        mem_[ai] = static_cast<std::uint8_t>(byte.value() & 0xFFu);
+      bool wordWritten = false;
+      if constexpr (kAlignedWordFastPath && DepthBytes >= kWordBytes) {
+        if (base <= DepthBytes - kWordBytes && latchedStrb.value() == fullStrbMask()) {
+          storeWord(mem_.data() + base, latchedData.value());
+          wordWritten = true;
+        }
+      }
+      if (!wordWritten) {
+        for (unsigned i = 0; i < StrbWidth; i++) {
+          if (!latchedStrb.bit(i))
+            continue;
+          std::size_t ai = base + static_cast<std::size_t>(i);
+          if (ai >= DepthBytes)
+            continue;
+          Wire<8> byte = extract<8, DataWidth>(latchedData, 8u * i);
+          mem_[ai] = static_cast<std::uint8_t>(byte.value() & 0xFFu);
+        }
       }
       dataDirty = true;
 
@@ -230,6 +249,31 @@ public:
   std::vector<std::uint8_t> mem_;
 
 private:
+  static constexpr std::size_t kWordBytes = StrbWidth;
+
+  static constexpr std::uint64_t fullStrbMask() {
+    return (std::uint64_t{1} << StrbWidth) - 1;
+  }
+
+  // In-bounds full-width accesses take one host memcpy; needs little-endian
+  // byte order and a width that fits one word. memcpy handles unaligned
+  // addresses; only accesses crossing the array end keep the byte path.
+  static constexpr bool kAlignedWordFastPath =
+      (DataWidth <= 64) &&
+#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+      true;
+#else
+      false;
+#endif
+
+  static std::uint64_t loadWord(const std::uint8_t *p) {
+    std::uint64_t w = 0;
+    std::memcpy(&w, p, kWordBytes);
+    return w;
+  }
+
+  static void storeWord(std::uint8_t *p, std::uint64_t w) { std::memcpy(p, &w, kWordBytes); }
+
   static constexpr std::size_t toIndex(Wire<AddrWidth> addr) {
     if constexpr (AddrWidth <= (sizeof(std::size_t) * 8u))
       return static_cast<std::size_t>(addr.value());
