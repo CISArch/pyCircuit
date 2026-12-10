@@ -18,7 +18,7 @@
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Transforms/Passes.h"
-#include "mlir/Transforms/GreedyPatternRewriteDriver.h"
+#include "pyc/Transforms/WorklistDriver.h"
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringMap.h"
@@ -78,26 +78,34 @@ static void addRemoveDeadValuesPassIfSupported(PassManager &pm) {
 #endif
 }
 
-template <typename T, typename = void>
-struct GreedyRewriteConfigHasSetters : std::false_type {};
+namespace {
+/// Module-level canonicalizer built on the pyc worklist driver: users of
+/// replaced values are re-enqueued, so serial folding chains collapse in a
+/// single drain instead of advancing one level per greedy iteration.
+struct CanonicalizeWorklistPass
+    : public PassWrapper<CanonicalizeWorklistPass, OperationPass<ModuleOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(CanonicalizeWorklistPass)
 
-template <typename T>
-struct GreedyRewriteConfigHasSetters<
-    T, std::void_t<decltype(std::declval<T &>().setMaxIterations(int64_t{})),
-                   decltype(std::declval<T &>().setMaxNumRewrites(int64_t{}))>>
-    : std::true_type {};
-
-template <typename T>
-static void configureGreedyRewriteBudget(T &cfg, int64_t maxIterations,
-                                         int64_t maxNumRewrites) {
-  if constexpr (GreedyRewriteConfigHasSetters<T>::value) {
-    cfg.setMaxIterations(maxIterations);
-    cfg.setMaxNumRewrites(maxNumRewrites);
-  } else {
-    cfg.maxIterations = maxIterations;
-    cfg.maxNumRewrites = maxNumRewrites;
+  StringRef getArgument() const override { return "pyc-canonicalize-worklist"; }
+  StringRef getDescription() const override {
+    return "Canonicalize with the pyc worklist driver (users re-enqueued)";
   }
-}
+
+  void runOnOperation() override {
+    ModuleOp module = getOperation();
+    RewritePatternSet patterns(module.getContext());
+    for (Dialect *dialect : module.getContext()->getLoadedDialects())
+      dialect->getCanonicalizationPatterns(patterns);
+    for (RegisteredOperationName op :
+         module.getContext()->getRegisteredOperations())
+      op.getCanonicalizationPatterns(patterns, module.getContext());
+    FrozenRewritePatternSet frozen(std::move(patterns));
+    pyc::ChainCollapseDriver driver(module.getContext(), frozen);
+    if (failed(driver.collapse(module->getRegion(0))))
+      signalPassFailure();
+  }
+};
+} // namespace
 
 static llvm::cl::opt<std::string> inputFilename(llvm::cl::Positional, llvm::cl::desc("<input .pyc>"),
                                                 llvm::cl::init("-"));
@@ -144,23 +152,16 @@ static llvm::cl::opt<unsigned> cppShardThresholdBytes(
 
 static llvm::cl::opt<unsigned> cppShardMaxAstNodes(
     "cpp-shard-max-ast-nodes",
-    llvm::cl::desc("Chunk large eval topologies into helper methods (node budget per chunk; 0=default policy)"),
+    llvm::cl::desc("Chunk large eval topologies into helper methods (node budget per chunk; 0 disables chunking)"),
     llvm::cl::init(0));
 
-static llvm::cl::opt<bool> cppParallelTick(
-    "cpp-parallel-tick",
-    llvm::cl::desc("Dispatch submodule tick helper parts through the runtime thread pool (set PYC_THREADS at runtime)"),
-    llvm::cl::init(false));
-
-static llvm::cl::opt<unsigned> cppTickChunkInstances(
-    "cpp-tick-chunk",
-    llvm::cl::desc("Submodule instances per tick helper part (default 256; smaller values give finer parallel grain with --cpp-parallel-tick)"),
-    llvm::cl::init(128));
-
-static llvm::cl::opt<std::string> cppTickPartition(
-    "cpp-tick-partition",
-    llvm::cl::desc("Tick part boundary policy with --cpp-parallel-tick: uniform stride or weighted min-max DP over p2sim-style static instance weights (uniform|weighted)"),
-    llvm::cl::init("uniform"));
+static llvm::cl::opt<unsigned> cppParallelInstances(
+    "cpp-parallel-instances",
+    llvm::cl::desc("Fork independent sibling instances of one schedule stage onto a persistent N-way pool "
+                   "(1 = serial and byte-identical to the serial emitter (default); 0 = one worker per "
+                   "hardware core; N>=2 = fixed N-way pool; a stage fork costs a bounded wait, so only "
+                   "enable it when the run has spare CPUs)"),
+    llvm::cl::init(1));
 
 static llvm::cl::opt<std::string> cppManifestPath(
     "cpp-manifest",
@@ -189,13 +190,6 @@ static llvm::cl::opt<bool> stateLoop(
         "Lower same-clock registers and delay lines into per-clock state "
         "loops (--state-loop=false for the per-object lowering)"),
     llvm::cl::init(true));
-static llvm::cl::opt<std::string> observeNamed(
-    "observe-named",
-    llvm::cl::desc(
-        "Which pyc.name values stay as eager C++ probes after state opt: "
-        "demand (default: @probe/trace/IR attrs eager, other names lazy "
-        "lookup) or all (every non-cycle-balance name eager)"),
-    llvm::cl::init("demand"));
 
 static llvm::cl::opt<std::string> targetKind("target", llvm::cl::desc("Target: default|fpga"),
                                              llvm::cl::init("default"));
@@ -220,51 +214,6 @@ static llvm::cl::opt<bool> cppOnlyPreserveOps(
     llvm::cl::desc("Preserve operation-granular C++ scheduling in --sim-mode=cpp-only (disables comb fusion)"),
     llvm::cl::init(false));
 
-// Gate the generated tick_commit's local reg/delay-line walk behind a
-// module-level _pyc_commit_needed flag: single-clock (fastEdge) modules set it
-// on rising/unchanged tick_compute and skip the walk on a falling edge, where
-// every local reg/delay-line already has pending==0 (their pending is set only
-// by posedge_tick_compute / tick_compute and cleared by tick_commit). Clocked
-// fifo/mem/cdc primitives and sub-module recursion keep the unconditional
-// walk: they own their edge state. A/B switch; measured before flipping any
-// default.
-static llvm::cl::opt<bool> cppFallCommitGate(
-    "cpp-fall-commit-gate",
-    llvm::cl::desc("Skip tick_commit's local reg/delay-line walk on falling edges "
-                   "(single-clock modules; A/B switch)"),
-    llvm::cl::init(true));
-
-static llvm::cl::opt<bool> unrollVector(
-    "unroll-vector",
-    llvm::cl::desc("Unroll vector operations to scalars at IR level before optimization passes"),
-    llvm::cl::init(false));
-
-static llvm::cl::opt<unsigned> stateRetimeMaxStages(
-    "state-retime-max-stages",
-    llvm::cl::desc("Maximum registers per retimed region (0 is unlimited)"),
-    llvm::cl::init(0));
-
-static llvm::cl::opt<bool> noStateOpt(
-    "no-state-opt",
-    llvm::cl::desc("Disable the structural state optimization pipeline (keep the plain netlist)"),
-    llvm::cl::init(false));
-
-static llvm::cl::opt<unsigned> stateRetimeMaxExtraCombOps(
-    "state-retime-max-extra-comb-ops",
-    llvm::cl::desc("Maximum duplicated combinational operations from retiming"),
-    llvm::cl::init(32));
-
-static llvm::cl::opt<unsigned> stateRetimeMaxCombDepth(
-    "state-retime-max-comb-depth",
-    llvm::cl::desc("Maximum rebuilt prefix depth from retiming"),
-    llvm::cl::init(32));
-
-static llvm::cl::opt<unsigned> statePackWidth(
-    "state-pack-width",
-    llvm::cl::desc(
-        "Maximum packed state-lane width in structural mode (0 disables Stage 2)"),
-    llvm::cl::init(192));
-
 static llvm::cl::opt<bool> noInline(
     "noinline",
     llvm::cl::desc("Disable MLIR inliner to preserve module boundaries (prevents merge/flatten)"),
@@ -285,10 +234,6 @@ static llvm::cl::opt<std::string> hierarchyPolicy(
     llvm::cl::desc("Module hierarchy policy: strict | instantiate"),
     llvm::cl::init("strict"));
 
-static llvm::cl::opt<unsigned> canonicalizeBudget(
-    "canonicalize-budget",
-    llvm::cl::desc("Canonicalizer budget (max iterations; 0 keeps profile default)"),
-    llvm::cl::init(0));
 
 static llvm::cl::opt<std::string> profileJsonPath(
     "profile-json",
@@ -939,7 +884,7 @@ static LogicalResult emitProbeManifest(ModuleOp module, llvm::StringRef outPath)
     };
 
     // Decision 0006: mem probes exist and must have stable names (enforced by frontend contract pass).
-    const auto byteMems = collectMemNames([](Operation &op) { return isa<pyc::ByteMemOp>(op); });
+    const auto byteMems = collectMemNames([](Operation &op) { return isa<pyc::AsyncMemNMOp>(op); });
     for (const auto &name : byteMems) {
       ProbeManifestEntry e;
       e.instance_path = canonInstPath;
@@ -955,8 +900,10 @@ static LogicalResult emitProbeManifest(ModuleOp module, llvm::StringRef outPath)
         return failure();
     }
 
-    const auto syncMems = collectMemNames([](Operation &op) { return isa<pyc::SyncMemOp>(op); });
-    for (const auto &name : syncMems) {
+    const auto syncMemNMs = collectMemNames([](Operation &op) {
+      return isa<pyc::SyncMemNMOp>(op);
+    });
+    for (const auto &name : syncMemNMs) {
       ProbeManifestEntry e;
       e.instance_path = canonInstPath;
       e.field_path = name;
@@ -970,23 +917,6 @@ static LogicalResult emitProbeManifest(ModuleOp module, llvm::StringRef outPath)
       if (failed(addEntry(std::move(e))))
         return failure();
     }
-
-    const auto syncMemDPs = collectMemNames([](Operation &op) { return isa<pyc::SyncMemDPOp>(op); });
-    for (const auto &name : syncMemDPs) {
-      ProbeManifestEntry e;
-      e.instance_path = canonInstPath;
-      e.field_path = name;
-      e.canonical_path = canonInstPath + ":" + name;
-      e.module = sym;
-      e.kind = "state";
-      e.subkind = "mem";
-      e.dir = "mem";
-      e.width_bits = 0;
-      e.ty = "mem";
-      if (failed(addEntry(std::move(e))))
-        return failure();
-    }
-
     struct ChildInfo {
       std::string name;
       std::string seg;
@@ -1004,8 +934,12 @@ static LogicalResult emitProbeManifest(ModuleOp module, llvm::StringRef outPath)
       if (!calleeAttr)
         return inst.emitError("missing required FlatSymbolRefAttr `callee`");
       auto callee = module.lookupSymbol<func::FuncOp>(calleeAttr.getValue());
-      if (!callee)
+      if (!callee) {
+        // External black-box callee: no body to walk (docs/external-modules.md).
+        if (module.lookupSymbol<pyc::ExtModuleOp>(calleeAttr.getValue()))
+          continue;
         return inst.emitError("callee symbol not found: ") << calleeAttr.getValue();
+      }
       std::string seg = nameAttr.getValue().str();
       if (auto shortAttr = inst->getAttrOfType<StringAttr>("short_name"))
         seg = shortAttr.getValue().str();
@@ -1129,7 +1063,8 @@ static std::optional<std::string> findPrimitivesDir(const char *argv0) {
       for (unsigned i = 0; i < 6 && !cur.empty(); ++i) {
         if (auto d = tryRoot(cur))
           return d;
-        cur = llvm::sys::path::parent_path(cur);
+        llvm::SmallString<256> next = llvm::sys::path::parent_path(cur);
+        cur = next;
       }
     }
   }
@@ -1198,9 +1133,8 @@ static LogicalResult emitPrimitivesFile(llvm::StringRef outPath, llvm::StringRef
   static const char *kFiles[] = {
       "pyc_reg.v",
       "pyc_fifo.v",
-      "pyc_byte_mem.v",
-      "pyc_sync_mem.v",
-      "pyc_sync_mem_dp.v",
+      "pyc_async_mem_nm.v",
+      "pyc_sync_mem_nm.v",
       "pyc_async_fifo.v",
       "pyc_cdc_sync.v",
   };
@@ -1752,7 +1686,7 @@ static std::string methodKindForName(llvm::StringRef shortName) {
     return "comb";
   if (shortName == "eval" || shortName == "eval_comb_pass" || shortName.starts_with("eval_"))
     return "eval";
-  if (shortName.starts_with("tick"))
+  if (shortName.starts_with("tick") || shortName.starts_with("transfer"))
     return "tick";
   return "core";
 }
@@ -2075,56 +2009,17 @@ static LogicalResult writeCppCompileManifest(llvm::StringRef path,
 }
 
 struct CompileStatsSummary {
-  std::string stateOptimizationPolicy;
-  std::string stateRetimePolicy;
-  int64_t stateOptPackWidth = 0;
   int64_t regCount = 0;
   int64_t regBits = 0;
-  int64_t delayLineCount = 0;
-  int64_t delayLineDepthTotal = 0;
-  int64_t delayChainsCombined = 0;
-  int64_t delayChainRegsCombined = 0;
-  int64_t delayChainAliasesRemoved = 0;
-  int64_t delayChainDelayLinesCreated = 0;
-  int64_t delayChainDelayLinesMerged = 0;
-  int64_t delayChainStateReadsBefore = 0;
-  int64_t delayChainStateReadsAfter = 0;
-  int64_t delayChainStateWritesBefore = 0;
-  int64_t delayChainStateWritesAfter = 0;
-  int64_t delayChainTapsCreated = 0;
-  int64_t delayChainTapUsesRewritten = 0;
   int64_t retimeRegionsRewritten = 0;
-  int64_t retimeRegsRewritten = 0;
-  int64_t retimeStatePrimitivesRemoved = 0;
-  int64_t retimeTapsCreated = 0;
-  int64_t retimeCombOpsCloned = 0;
-  int64_t retimeCommonDelaySinks = 0;
-  int64_t retimeCommonDelaySourceStates = 0;
   int64_t retimeCombOpsMoved = 0;
-  int64_t retimeStateBitsRemoved = 0;
-  int64_t retimeBlockedInit = 0;
-  int64_t retimeBlockedCost = 0;
-  int64_t stateOptStructuralChains = 0;
-  int64_t stateOptStructuralChainRegs = 0;
-  int64_t stateOptRegsMerged = 0;
-  int64_t stateOptRegBitsRemoved = 0;
-  int64_t stateOptStructuralChainsCombined = 0;
-  int64_t stateOptStructuralChainRegsCombined = 0;
-  int64_t stateOptMergeRounds = 0;
-  int64_t stateOptCascadeRegsMerged = 0;
-  int64_t stateOptPackGroups = 0;
-  int64_t stateOptPackRegGroups = 0;
-  int64_t stateOptPackDelayGroups = 0;
-  int64_t stateOptPackedStateOps = 0;
-  int64_t stateOptStatePrimitivesRemoved = 0;
-  int64_t stateOptPackBits = 0;  int64_t memCount = 0;
+  int64_t memCount = 0;
   int64_t memBits = 0;
   int64_t maxLogicDepth = 0;
   int64_t wns = 0;
   int64_t tns = 0;
   int64_t logicDepthLimit = 32;
   bool fuseCombEnabled = false;
-  std::string observeNamedPolicy;
   int64_t observeNamedNamesLazy = 0;
   int64_t observeNamedNamesKept = 0;
 };
@@ -2153,114 +2048,12 @@ static CompileStatsSummary collectCompileStats(ModuleOp module, int64_t depthLim
   for (auto f : module.getOps<func::FuncOp>()) {
     s.regCount = satAdd(s.regCount, getI64Attr(f, "pyc.stats.reg_count", 0));
     s.regBits = satAdd(s.regBits, getI64Attr(f, "pyc.stats.reg_bits", 0));
-    s.delayLineCount = satAdd(s.delayLineCount, getI64Attr(f, "pyc.stats.delay_line_count", 0));
-    s.delayLineDepthTotal =
-        satAdd(s.delayLineDepthTotal, getI64Attr(f, "pyc.stats.delay_line_depth_total", 0));
-    s.delayChainsCombined =
-        satAdd(s.delayChainsCombined, getI64Attr(f, "pyc.stats.delay_chains_combined", 0));
-    s.delayChainRegsCombined = satAdd(
-        s.delayChainRegsCombined, getI64Attr(f, "pyc.stats.delay_chain_regs_combined", 0));
-    s.delayChainAliasesRemoved = satAdd(
-        s.delayChainAliasesRemoved, getI64Attr(f, "pyc.stats.delay_chain_aliases_removed", 0));
-    s.delayChainDelayLinesCreated =
-        satAdd(s.delayChainDelayLinesCreated,
-               getI64Attr(f, "pyc.stats.delay_chain_delay_lines_created", 0));
-    s.delayChainDelayLinesMerged =
-        satAdd(s.delayChainDelayLinesMerged,
-               getI64Attr(f, "pyc.stats.delay_chain_delay_lines_merged", 0));
-    s.delayChainStateReadsBefore =
-        satAdd(s.delayChainStateReadsBefore,
-               getI64Attr(f, "pyc.stats.delay_chain_state_reads_before", 0));
-    s.delayChainStateReadsAfter =
-        satAdd(s.delayChainStateReadsAfter,
-               getI64Attr(f, "pyc.stats.delay_chain_state_reads_after", 0));
-    s.delayChainStateWritesBefore =
-        satAdd(s.delayChainStateWritesBefore,
-               getI64Attr(f, "pyc.stats.delay_chain_state_writes_before", 0));
-    s.delayChainStateWritesAfter =
-        satAdd(s.delayChainStateWritesAfter,
-               getI64Attr(f, "pyc.stats.delay_chain_state_writes_after", 0));
-    s.delayChainTapsCreated = satAdd(
-        s.delayChainTapsCreated,
-        getI64Attr(f, "pyc.stats.delay_chain_taps_created", 0));
-    s.delayChainTapUsesRewritten = satAdd(
-        s.delayChainTapUsesRewritten,
-        getI64Attr(f, "pyc.stats.delay_chain_tap_uses_rewritten", 0));
     s.retimeRegionsRewritten = satAdd(
         s.retimeRegionsRewritten,
         getI64Attr(f, "pyc.stats.retime_regions_rewritten", 0));
-    s.retimeRegsRewritten = satAdd(
-        s.retimeRegsRewritten,
-        getI64Attr(f, "pyc.stats.retime_regs_rewritten", 0));
-    s.retimeStatePrimitivesRemoved = satAdd(
-        s.retimeStatePrimitivesRemoved,
-        getI64Attr(f, "pyc.stats.retime_state_primitives_removed", 0));
-    s.retimeTapsCreated = satAdd(
-        s.retimeTapsCreated,
-        getI64Attr(f, "pyc.stats.retime_taps_created", 0));
-    s.retimeCombOpsCloned = satAdd(
-        s.retimeCombOpsCloned,
-        getI64Attr(f, "pyc.stats.retime_comb_ops_cloned", 0));
-    s.retimeCommonDelaySinks = satAdd(
-        s.retimeCommonDelaySinks,
-        getI64Attr(f, "pyc.stats.retime_common_delay_sinks", 0));
-    s.retimeCommonDelaySourceStates = satAdd(
-        s.retimeCommonDelaySourceStates,
-        getI64Attr(f, "pyc.stats.retime_common_delay_source_states", 0));
     s.retimeCombOpsMoved = satAdd(
-        s.retimeCombOpsMoved,
-        getI64Attr(f, "pyc.stats.retime_comb_ops_moved", 0));
-    s.retimeStateBitsRemoved = satAdd(
-        s.retimeStateBitsRemoved,
-        getI64Attr(f, "pyc.stats.retime_state_bits_removed", 0));
-    s.retimeBlockedInit = satAdd(
-        s.retimeBlockedInit,
-        getI64Attr(f, "pyc.stats.retime_blocked_init", 0));
-    s.retimeBlockedCost = satAdd(
-        s.retimeBlockedCost,
-        getI64Attr(f, "pyc.stats.retime_blocked_cost", 0));
-    s.stateOptStructuralChains = satAdd(
-        s.stateOptStructuralChains,
-        getI64Attr(f, "pyc.stats.state_opt_structural_chains", 0));
-    s.stateOptStructuralChainRegs = satAdd(
-        s.stateOptStructuralChainRegs,
-        getI64Attr(f, "pyc.stats.state_opt_structural_chain_regs", 0));
-    s.stateOptRegsMerged = satAdd(
-        s.stateOptRegsMerged,
-        getI64Attr(f, "pyc.stats.state_opt_regs_merged", 0));
-    s.stateOptRegBitsRemoved = satAdd(
-        s.stateOptRegBitsRemoved,
-        getI64Attr(f, "pyc.stats.state_opt_reg_bits_removed", 0));
-    s.stateOptStructuralChainsCombined = satAdd(
-        s.stateOptStructuralChainsCombined,
-        getI64Attr(f, "pyc.stats.state_opt_structural_chains_combined", 0));
-    s.stateOptStructuralChainRegsCombined = satAdd(
-        s.stateOptStructuralChainRegsCombined,
-        getI64Attr(f, "pyc.stats.state_opt_structural_chain_regs_combined", 0));
-    s.stateOptMergeRounds = std::max(
-        s.stateOptMergeRounds,
-        getI64Attr(f, "pyc.stats.state_opt_merge_rounds", 0));
-    s.stateOptCascadeRegsMerged = satAdd(
-        s.stateOptCascadeRegsMerged,
-        getI64Attr(f, "pyc.stats.state_opt_cascade_regs_merged", 0));
-    s.stateOptPackGroups = satAdd(
-        s.stateOptPackGroups,
-        getI64Attr(f, "pyc.stats.state_opt_pack_groups", 0));
-    s.stateOptPackRegGroups = satAdd(
-        s.stateOptPackRegGroups,
-        getI64Attr(f, "pyc.stats.state_opt_pack_reg_groups", 0));
-    s.stateOptPackDelayGroups = satAdd(
-        s.stateOptPackDelayGroups,
-        getI64Attr(f, "pyc.stats.state_opt_pack_delay_groups", 0));
-    s.stateOptPackedStateOps = satAdd(
-        s.stateOptPackedStateOps,
-        getI64Attr(f, "pyc.stats.state_opt_packed_state_ops", 0));
-    s.stateOptStatePrimitivesRemoved = satAdd(
-        s.stateOptStatePrimitivesRemoved,
-        getI64Attr(f, "pyc.stats.state_opt_state_primitives_removed", 0));
-    s.stateOptPackBits = satAdd(
-        s.stateOptPackBits,
-        getI64Attr(f, "pyc.stats.state_opt_pack_bits", 0));    s.memCount = satAdd(s.memCount, getI64Attr(f, "pyc.stats.mem_count", 0));
+        s.retimeCombOpsMoved, getI64Attr(f, "pyc.stats.retime_comb_ops_moved", 0));
+    s.memCount = satAdd(s.memCount, getI64Attr(f, "pyc.stats.mem_count", 0));
     s.memBits = satAdd(s.memBits, getI64Attr(f, "pyc.stats.mem_bits", 0));
     s.observeNamedNamesLazy = satAdd(
         s.observeNamedNamesLazy,
@@ -2287,74 +2080,19 @@ static CompileStatsSummary collectCompileStats(ModuleOp module, int64_t depthLim
 }
 
 static void printCompileStats(const CompileStatsSummary &s) {
-  llvm::errs() << "stats: state_policy=" << s.stateOptimizationPolicy
-               << ", retime=" << s.stateRetimePolicy
-               << ", pack_width=" << s.stateOptPackWidth
-               << ", regs=" << s.regCount << " (" << s.regBits << " bits)"
-               << ", delay_lines=" << s.delayLineCount
-               << " (depth_total=" << s.delayLineDepthTotal << ")"
-               << ", merged=" << s.stateOptRegsMerged
-               << ", bits_removed=" << s.stateOptRegBitsRemoved
-               << ", delay_chains=" << s.delayChainsCombined
-               << ", pack_groups=" << s.stateOptPackGroups               << ", retime_rewritten=" << s.retimeRegionsRewritten
+  llvm::errs() << "stats: regs=" << s.regCount << " (" << s.regBits << " bits)"
+               << ", retime_rewritten=" << s.retimeRegionsRewritten
                << ", comb_moved=" << s.retimeCombOpsMoved
                << ", mems=" << s.memCount << " (" << s.memBits << " bits)"
                << ", max_depth=" << s.maxLogicDepth << "/" << s.logicDepthLimit
                << ", WNS=" << s.wns << ", TNS=" << s.tns
-               << ", fuse_comb=" << (s.fuseCombEnabled ? "on" : "off")
-               << ", observe_named=" << s.observeNamedPolicy << "\n";
+               << ", fuse_comb=" << (s.fuseCombEnabled ? "on" : "off") << "\n";
 }
 
-static llvm::json::Object compileStatsToJson(const CompileStatsSummary &s) {
+static LogicalResult writeCompileStatsJson(llvm::StringRef outPath, const CompileStatsSummary &s) {
   llvm::json::Object obj;
-  obj["state_opt_policy"] = s.stateOptimizationPolicy;
-  obj["state_retime_policy"] = s.stateRetimePolicy;
-  obj["state_opt_pack_width"] = s.stateOptPackWidth;
   obj["reg_count"] = s.regCount;
   obj["reg_bits"] = s.regBits;
-  obj["delay_line_count"] = s.delayLineCount;
-  obj["delay_line_depth_total"] = s.delayLineDepthTotal;
-  obj["delay_chains_combined"] = s.delayChainsCombined;
-  obj["delay_chain_regs_combined"] = s.delayChainRegsCombined;
-  obj["delay_chain_aliases_removed"] = s.delayChainAliasesRemoved;
-  obj["delay_chain_delay_lines_created"] = s.delayChainDelayLinesCreated;
-  obj["delay_chain_delay_lines_merged"] = s.delayChainDelayLinesMerged;
-  obj["delay_chain_state_reads_before"] = s.delayChainStateReadsBefore;
-  obj["delay_chain_state_reads_after"] = s.delayChainStateReadsAfter;
-  obj["delay_chain_state_writes_before"] = s.delayChainStateWritesBefore;
-  obj["delay_chain_state_writes_after"] = s.delayChainStateWritesAfter;
-  obj["delay_chain_taps_created"] = s.delayChainTapsCreated;
-  obj["delay_chain_tap_uses_rewritten"] =
-      s.delayChainTapUsesRewritten;
-  obj["retime_regions_rewritten"] = s.retimeRegionsRewritten;
-  obj["retime_regs_rewritten"] = s.retimeRegsRewritten;
-  obj["retime_state_primitives_removed"] =
-      s.retimeStatePrimitivesRemoved;
-  obj["retime_taps_created"] = s.retimeTapsCreated;
-  obj["retime_comb_ops_cloned"] = s.retimeCombOpsCloned;
-  obj["retime_common_delay_sinks"] = s.retimeCommonDelaySinks;
-  obj["retime_common_delay_source_states"] =
-      s.retimeCommonDelaySourceStates;
-  obj["retime_comb_ops_moved"] = s.retimeCombOpsMoved;
-  obj["retime_state_bits_removed"] = s.retimeStateBitsRemoved;
-  obj["retime_blocked_init"] = s.retimeBlockedInit;
-  obj["retime_blocked_cost"] = s.retimeBlockedCost;
-  obj["state_opt_structural_chains"] = s.stateOptStructuralChains;
-  obj["state_opt_structural_chain_regs"] = s.stateOptStructuralChainRegs;
-  obj["state_opt_regs_merged"] = s.stateOptRegsMerged;
-  obj["state_opt_reg_bits_removed"] = s.stateOptRegBitsRemoved;
-  obj["state_opt_structural_chains_combined"] = s.stateOptStructuralChainsCombined;
-  obj["state_opt_structural_chain_regs_combined"] =
-      s.stateOptStructuralChainRegsCombined;
-  obj["state_opt_merge_rounds"] = s.stateOptMergeRounds;
-  obj["state_opt_cascade_regs_merged"] = s.stateOptCascadeRegsMerged;
-  obj["state_opt_pack_groups"] = s.stateOptPackGroups;
-  obj["state_opt_pack_reg_groups"] = s.stateOptPackRegGroups;
-  obj["state_opt_pack_delay_groups"] = s.stateOptPackDelayGroups;
-  obj["state_opt_packed_state_ops"] = s.stateOptPackedStateOps;
-  obj["state_opt_state_primitives_removed"] =
-      s.stateOptStatePrimitivesRemoved;
-  obj["state_opt_pack_bits"] = s.stateOptPackBits;
   obj["mem_count"] = s.memCount;
   obj["mem_bits"] = s.memBits;
   obj["logic_depth_limit"] = s.logicDepthLimit;
@@ -2362,16 +2100,15 @@ static llvm::json::Object compileStatsToJson(const CompileStatsSummary &s) {
   obj["wns"] = s.wns;
   obj["tns"] = s.tns;
   obj["fuse_comb_enabled"] = s.fuseCombEnabled;
-  obj["observe_named"] = s.observeNamedPolicy;
+  obj["retime_regions_rewritten"] = s.retimeRegionsRewritten;
+  obj["retime_comb_ops_moved"] = s.retimeCombOpsMoved;
   obj["observe_named_names_lazy"] = s.observeNamedNamesLazy;
   obj["observe_named_names_kept"] = s.observeNamedNamesKept;
-  return obj;
-}
-static LogicalResult writeCompileStatsJson(llvm::StringRef outPath, const CompileStatsSummary &s) {
+
   std::string buf;
   llvm::raw_string_ostream ss(buf);
   llvm::json::OStream j(ss, 2);
-  llvm::json::Value v(compileStatsToJson(s));
+  llvm::json::Value v(std::move(obj));
   j.value(v);
   ss << "\n";
   ss.flush();
@@ -2433,18 +2170,6 @@ int main(int argc, char **argv) {
     llvm::errs() << "error: --cpp-pch requires --cpp-split=module\n";
     return 1;
   }
-  const llvm::StringRef observeNamedNorm = llvm::StringRef(observeNamed);
-  if (observeNamedNorm != "demand" && observeNamedNorm != "all") {
-    llvm::errs() << "error: unknown --observe-named: " << observeNamed
-                 << " (expected: demand|all)\n";
-    return 1;
-  }
-
-  if (observeNamed != "demand" && observeNamed != "all") {
-    llvm::errs() << "error: unknown --observe-named: " << observeNamed
-                 << " (expected: demand|all)\n";
-    return 1;
-  }
 
   std::string buildProfileNorm = llvm::StringRef(buildProfile).lower();
   if (buildProfileNorm != "release" && buildProfileNorm != "dev-fast") {
@@ -2479,13 +2204,6 @@ int main(int argc, char **argv) {
   mlir::func::registerInlinerExtension(registry);
 
   MLIRContext ctx(registry);
-  // The parallel pass adaptor races on large fir2pyc-emitted IR (ops with
-  // malformed types reach the verifier, which then crashes while printing the
-  // diagnostic). Allow a single-threaded escape hatch until the race is
-  // root-caused.
-  if (const char *single = getenv("PYC_DISABLE_THREADS"))
-    if (llvm::StringRef(single) != "0")
-      ctx.disableMultithreading();
 #ifdef _WIN32
   // MSYS2/MinGW builds can hit non-deterministic crashes when running nested
   // pass pipelines with multithreading enabled. Bring-up prefers robustness.
@@ -2641,19 +2359,7 @@ int main(int argc, char **argv) {
     return 1;
   }
 
-  unsigned effectiveCanonicalizeBudget = canonicalizeBudget;
-  if (effectiveCanonicalizeBudget == 0 && isDevFastProfile)
-    effectiveCanonicalizeBudget = 6;
-
-  GreedyRewriteConfig canonicalizeCfg;
-  if (effectiveCanonicalizeBudget > 0) {
-    configureGreedyRewriteBudget(
-        canonicalizeCfg, static_cast<int64_t>(effectiveCanonicalizeBudget),
-        static_cast<int64_t>(effectiveCanonicalizeBudget) * 4096);
-  }
-
-  const unsigned cppCombChunkNodes = cppShardMaxAstNodes > 0 ? cppShardMaxAstNodes
-                                                           : pyc::CppEmitterOptions::kDefaultCombChunkNodes;
+  const unsigned cppCombChunkNodes = cppShardMaxAstNodes;
 
   // Cleanup + optimization pipeline tuned for netlist-style emission.
   PassManager pm(&ctx);
@@ -2690,55 +2396,6 @@ int main(int argc, char **argv) {
     pm.addInstrumentation(std::move(passIRDumperStorage));
   }
   pm.addPass(pyc::createCheckFrontendContractPass());
-  // F2P_DEBUG: trace Rocket mux count after every pass to find where the
-  // rf read-mux tree disappears.
-  {
-    auto *ctx = pm.getContext();
-    struct MuxCounter {
-      size_t after = 0, before = 0, total = 0;
-    };
-    static llvm::StringRef targetFn = "Rocket";
-    static bool traceEnabled = [] {
-      const char *e = ::getenv("F2P_TRACE_MUX");
-      return e && e[0] == '1';
-    }();
-    if (traceEnabled) {
-      struct TraceInst : public mlir::PassInstrumentation {
-        void runAfterPass(Pass *pass, Operation *op) override {
-          auto fn = llvm::dyn_cast<mlir::func::FuncOp>(op);
-          auto module = llvm::dyn_cast<mlir::ModuleOp>(op);
-          if (!fn && !module)
-            return;
-          if (!fn && module) {
-            for (auto &f : module->getRegion(0).getOps()) {
-              auto cand = llvm::dyn_cast<mlir::func::FuncOp>(f);
-              if (cand && cand.getSymName() == targetFn) {
-                fn = cand;
-                break;
-              }
-            }
-            if (!fn) {
-              llvm::errs() << "[F2P_TRACE_MUX] after " << pass->getName()
-                           << ": <Rocket gone>\n";
-              return;
-            }
-          } else if (fn && fn.getSymName() != targetFn) {
-            return;
-          }
-          unsigned mux = 0, reg = 0;
-          fn.walk([&](Operation *o) {
-            if (o->getName().getStringRef() == "pyc.mux")
-              ++mux;
-            if (o->getName().getStringRef() == "pyc.reg")
-              ++reg;
-          });
-          llvm::errs() << "[F2P_TRACE_MUX] after " << pass->getName()
-                       << ": mux=" << mux << " reg=" << reg << "\n";
-        }
-      };
-      pm.addInstrumentation(std::make_unique<TraceInst>());
-    }
-  }
   pm.addPass(pyc::createInlineFunctionsPass());
   if (wantFlatten)
     pm.addPass(pyc::createFlattenInstancesPass());
@@ -2746,41 +2403,23 @@ int main(int argc, char **argv) {
   pm.addPass(createSymbolDCEPass());
   if (inlineDecision.enableInline)
     pm.addPass(createInlinerPass());
-  pm.addPass(createCanonicalizerPass(canonicalizeCfg));
+  pm.addPass(std::make_unique<CanonicalizeWorklistPass>());
   pm.addPass(createCSEPass());
   pm.addPass(createSCCPPass());
   addRemoveDeadValuesPassIfSupported(pm);
-  pm.addNestedPass<func::FuncOp>(pyc::createEliminateDeadInstancesPass());
+  pm.addPass(pyc::createEliminateDeadInstancesPass());
   pm.addPass(createSymbolDCEPass());
 
   pm.addNestedPass<func::FuncOp>(pyc::createLowerSCFToPYCStaticPass());
-  if (unrollVector)
-    pm.addNestedPass<func::FuncOp>(pyc::createVectorUnrollPass());
   pm.addNestedPass<func::FuncOp>(pyc::createEliminateWiresPass());
   pm.addNestedPass<func::FuncOp>(pyc::createEliminateDeadStatePass());
-  // State merge, retiming, and packing stay on the C++ emit path only so
-  // Verilog keeps the pre-optimization netlist.
-  const bool enableStateDelayOptimization = (emitKind == "cpp") && !noStateOpt;
-  if (enableStateDelayOptimization) {
-    // Unified structural state optimization: equivalent-state merge rounds
-    // (with in-pass canonicalize/CSE between them), retiming, direct-chain
-    // formation/history sharing, and lane packing in one func-level pass.
-    pyc::StateOptimizeTunables stateTunables;
-    stateTunables.retimeMaxStages = stateRetimeMaxStages;
-    stateTunables.retimeMaxExtraCombOps = stateRetimeMaxExtraCombOps;
-    stateTunables.retimeMaxCombDepth =
-        std::min<unsigned>(stateRetimeMaxCombDepth, logicDepthLimit);
-    stateTunables.packMaxWidth = statePackWidth;
-    pm.addNestedPass<func::FuncOp>(
-        pyc::createStateOptimizePass(stateTunables));
-  }
-  // Fork-merge retiming after unified state-optimize: retiming and chain
-  // forming must not see the merged multiplicity (their interaction with it
-  // crashes), and the merge itself only deletes duplicates.
-  if (emitKind == "cpp" && !noStateOpt)
-    pm.addNestedPass<func::FuncOp>(pyc::createForkMergeRetimePass());
-  if (!unrollVector)
-    pm.addNestedPass<func::FuncOp>(pyc::createSLPPackWiresPass());
+  // State rewrites (delay-line formation) run on the C++ emit path only so
+  // Verilog keeps the pre-optimization register netlist.
+  if (emitKind == "cpp")
+    pm.addNestedPass<func::FuncOp>(pyc::createStateOptimizePass());
+  // Must run after the state rewrites: retiming and chain forming crash on
+  // the merged multiplicity.
+  pm.addNestedPass<func::FuncOp>(pyc::createMergeRegCopiesPass());
   pm.addNestedPass<func::FuncOp>(pyc::createCombCanonicalizePass());
   pm.addPass(pyc::createCheckClockDomainsPass());
   pm.addNestedPass<func::FuncOp>(pyc::createPackI1RegsPass());
@@ -2791,19 +2430,20 @@ int main(int argc, char **argv) {
     pm.addNestedPass<func::FuncOp>(pyc::createStateLoopPartitionPass());
   // Demand mode drops undemanded pyc.name after identities were remapped,
   // before fuse-comb treats leftover names as barriers.
-  if (emitKind == "cpp" && llvm::StringRef(observeNamed) == "demand")
+  if (emitKind == "cpp")
     pm.addPass(pyc::createApplyObservationDemandPass(
         probePlanPath, traceCodegenPlanPath));
   const bool enableFuseComb = (!cppOnly) || !cppOnlyPreserveOps;
   if (enableFuseComb) {
     // State rewrites add wire readers; restore dependency order before fusion.
     pm.addNestedPass<func::FuncOp>(pyc::createEliminateWiresPass());
+    pm.addNestedPass<func::FuncOp>(pyc::createSelectFoldPass());
     pm.addNestedPass<func::FuncOp>(pyc::createFuseCombPass());
   }
-  pm.addPass(createCanonicalizerPass(canonicalizeCfg));
+  pm.addPass(std::make_unique<CanonicalizeWorklistPass>());
   pm.addPass(createCSEPass());
   addRemoveDeadValuesPassIfSupported(pm);
-  pm.addNestedPass<func::FuncOp>(pyc::createEliminateDeadInstancesPass());
+  pm.addPass(pyc::createEliminateDeadInstancesPass());
   pm.addPass(createSymbolDCEPass());
   // Fusion moves combinational ops into pyc.comb regions. The canonical graph
   // still sees those dependencies, so one check after fusion is sufficient.
@@ -2850,15 +2490,7 @@ int main(int argc, char **argv) {
   }
 
   CompileStatsSummary compileStats = collectCompileStats(*module, static_cast<int64_t>(logicDepthLimit));
-  compileStats.stateOptimizationPolicy =
-      enableStateDelayOptimization ? "structural" : "off";
-  compileStats.stateRetimePolicy =
-      enableStateDelayOptimization ? "pipeline" : "off";
-  compileStats.stateOptPackWidth =
-      enableStateDelayOptimization ? static_cast<int64_t>(statePackWidth) : 0;
   compileStats.fuseCombEnabled = enableFuseComb;
-  compileStats.observeNamedPolicy =
-      emitKind == "cpp" ? std::string(observeNamed) : std::string("off");
   printCompileStats(compileStats);
 
   if (!probeManifestPath.empty()) {
@@ -2889,14 +2521,10 @@ int main(int argc, char **argv) {
     obj["inline_enabled"] = inlineDecision.enableInline;
     obj["inline_threshold_ops"] = static_cast<int64_t>(inlineDecision.thresholdOps);
     obj["inline_reason"] = inlineDecision.reason;
-    obj["canonicalize_budget"] = static_cast<int64_t>(effectiveCanonicalizeBudget);
     obj["module_op_count"] = static_cast<int64_t>(moduleOpCount);
     obj["cpp_shard_threshold_lines"] = static_cast<int64_t>(cppShardThresholdLines);
     obj["cpp_shard_threshold_bytes"] = static_cast<int64_t>(cppShardThresholdBytes);
     obj["cpp_shard_max_ast_nodes"] = static_cast<int64_t>(cppShardMaxAstNodes);
-    obj["cpp_parallel_tick"] = cppParallelTick.getValue();
-    obj["cpp_tick_chunk_instances"] = static_cast<int64_t>(cppTickChunkInstances);
-    obj["cpp_tick_partition"] = cppTickPartition.getValue();
     obj["cpp_pch"] = cppPch.getValue();
     obj["profile_pass_timing"] = collectPassTiming;
     {
@@ -2950,9 +2578,23 @@ int main(int argc, char **argv) {
     hierarchyObj["module_count_after"] = static_cast<int64_t>(moduleSymbolsAfter.size());
     hierarchyObj["preserved"] = hierarchyPreserved;
     root["hierarchy"] = std::move(hierarchyObj);
-    root["canonicalize_budget"] = static_cast<int64_t>(effectiveCanonicalizeBudget);
 
-    root["compile_stats"] = compileStatsToJson(compileStats);
+    llvm::json::Object stats;
+    stats["reg_count"] = compileStats.regCount;
+    stats["reg_bits"] = compileStats.regBits;
+    stats["mem_count"] = compileStats.memCount;
+    stats["mem_bits"] = compileStats.memBits;
+    stats["logic_depth_limit"] = compileStats.logicDepthLimit;
+    stats["max_logic_depth"] = compileStats.maxLogicDepth;
+    stats["wns"] = compileStats.wns;
+    stats["tns"] = compileStats.tns;
+    stats["fuse_comb_enabled"] = compileStats.fuseCombEnabled;
+    stats["retime_regions_rewritten"] = compileStats.retimeRegionsRewritten;
+    stats["retime_comb_ops_moved"] = compileStats.retimeCombOpsMoved;
+    stats["observe_named_names_lazy"] = compileStats.observeNamedNamesLazy;
+    stats["observe_named_names_kept"] = compileStats.observeNamedNamesKept;
+    root["compile_stats"] = std::move(stats);
+
     if (passTimingCollector)
       root["passes"] = passTimingCollector->toJson();
 
@@ -3064,15 +2706,9 @@ int main(int argc, char **argv) {
       std::vector<CppManifestSource> cppManifestSources;
       pyc::CppEmitterOptions cppEmitOpts;
       cppEmitOpts.probePlanPath = probePlanPath;
-      cppEmitOpts.parallelTick = cppParallelTick;
-      cppEmitOpts.tickChunkInstances = cppTickChunkInstances;
-    if (cppTickPartition != "uniform" && cppTickPartition != "weighted") {
-      llvm::errs() << "error: --cpp-tick-partition must be uniform|weighted\n";
-      return 1;
-    }
-    cppEmitOpts.tickPartition = cppTickPartition;
-    cppEmitOpts.fallCommitGate = cppFallCommitGate;
-    // Collect direct dependencies per module for header includes.
+      cppEmitOpts.parallelInstances = cppParallelInstances;
+
+      // Collect direct dependencies per module for header includes.
       llvm::StringMap<llvm::SmallVector<std::string>> deps;
       for (auto f : module->getOps<func::FuncOp>()) {
         if (f.isDeclaration())
@@ -3104,14 +2740,14 @@ int main(int argc, char **argv) {
         os << "#include <array>\n";
         os << "#include <cstdlib>\n";
         os << "#include <cstdint>\n";
-        os << "#include <fstream>\n";
         os << "#include <iostream>\n";
         os << "#include <memory>\n";
         os << "#include <string>\n";
-        os << "#include <type_traits>\n";
         os << "#include <cpp/pyc_sim.hpp>\n";
         os << "#include <cpp/pyc_state_loop.hpp>\n";
         os << "#include <cpp/pyc_change_scheduler.hpp>\n";
+        if (pyc::resolveCppParallelInstances(cppParallelInstances) >= 2)
+          os << "#include <cpp/pyc_parallel.hpp>\n";
       };
 
       auto writeSourcePreamble = [&](llvm::raw_ostream &os, llvm::StringRef headerName) {
@@ -3337,7 +2973,6 @@ int main(int argc, char **argv) {
           hos << "#include <cstdlib>\n";
           hos << "#include <iostream>\n";
           hos << "#include <memory>\n";
-          hos << "#include <type_traits>\n";
           hos << "#include <cpp/pyc_sim.hpp>\n";
           hos << "#include <cpp/pyc_state_loop.hpp>\n";
           hos << "#include <cpp/pyc_change_scheduler.hpp>\n";
@@ -3431,14 +3066,7 @@ int main(int argc, char **argv) {
   if (emitKind == "cpp") {
     pyc::CppEmitterOptions cppEmitOpts;
     cppEmitOpts.probePlanPath = probePlanPath;
-    cppEmitOpts.parallelTick = cppParallelTick;
-    cppEmitOpts.tickChunkInstances = cppTickChunkInstances;
-    if (cppTickPartition != "uniform" && cppTickPartition != "weighted") {
-      llvm::errs() << "error: --cpp-tick-partition must be uniform|weighted\n";
-      return 1;
-    }
-    cppEmitOpts.tickPartition = cppTickPartition;
-    cppEmitOpts.fallCommitGate = cppFallCommitGate;
+    cppEmitOpts.parallelInstances = cppParallelInstances;
     if (failed(pyc::emitCpp(*module, os, cppEmitOpts)))
       return 1;
     if (failed(writeSingleOutputStats()))

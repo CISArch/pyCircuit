@@ -79,8 +79,8 @@ add_library(pyc_transforms
   lib/Transforms/ApplyObservationDemandPass.cpp
   lib/Transforms/CheckClockDomainsPass.cpp
   lib/Transforms/ChangeDrivenSchedulePass.cpp
-  lib/Transforms/ApplyObservationDemandPass.cpp
   lib/Transforms/CombCanonicalizePass.cpp
+  lib/Transforms/SelectFoldPass.cpp
   lib/Transforms/CombineDelayChainsPass.cpp
   lib/Transforms/CollectCompileStatsPass.cpp
   lib/Transforms/EliminateDeadInstancesPass.cpp
@@ -89,19 +89,16 @@ add_library(pyc_transforms
   lib/Transforms/FlattenInstancesPass.cpp
   lib/Transforms/InlineFunctionsPass.cpp
   lib/Transforms/PackI1RegsPass.cpp
-  lib/Transforms/PackStateLanesPass.cpp
   lib/Transforms/FuseCombPass.cpp
   lib/Transforms/CppPlacementPass.cpp
   lib/Transforms/LowerSCFToPYCStaticPass.cpp
   lib/Transforms/PrunePortsPass.cpp
   lib/Transforms/RetimePipelinesPass.cpp
-  lib/Transforms/ForkMergeRetimePass.cpp
-  lib/Transforms/SLPPackWiresPass.cpp
+  lib/Transforms/MergeRegCopiesPass.cpp
   lib/Transforms/StateLoopPartitionPass.cpp
   lib/Transforms/StateOptimization.cpp
   lib/Transforms/StateOptimizePass.cpp
   lib/Support/PassIRDumper.cpp
-  lib/Transforms/VectorUnrollPass.cpp
 )
 llvm_update_compile_flags(pyc_transforms)
 target_include_directories(pyc_transforms PUBLIC

@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "pyc_bits.hpp"
+#include "pyc_state_loop.hpp"
 
 namespace pyc::cpp {
 
@@ -298,6 +299,10 @@ public:
     const std::size_t *write_addr = nullptr;
     const void *write_mask_ptr = nullptr;
     std::uint32_t write_mask_width_bits = 0;
+    // Write data is the state storage itself (q), so it only holds the value
+    // being written after commit. Writers emit these Write events at the
+    // post-transfer observation point (XFER-OBS) instead of pre-transfer.
+    bool write_post_transfer = false;
 
     const void *known_mask_ptr = nullptr;
     std::uint32_t known_mask_width_bits = 0;
@@ -336,26 +341,11 @@ public:
     return id;
   }
 
-  // Register a scalar wire leaf (terminal case of the vector overload below).
+  // write_post_transfer: write_data aliases the storage (q), so its value is
+  // only final after commit; see Entry::write_post_transfer.
   template <unsigned W>
-  std::uint64_t addVec(std::string path, Wire<W> *wire, ProbeKind kind = ProbeKind::Wire) {
-    return addWire<W>(std::move(path), wire, kind);
-  }
-
-  // Register every leaf lane of a (possibly nested) vector under indexed paths
-  // (e.g. "a[0][1]"). The second template parameter constrains this to Vec-like
-  // types (those exposing a static size()) so scalar Wire<W>* dispatches to the
-  // leaf overload above. This stays a duck-typed member so the registry header
-  // need not depend on (and include) the Vec header. Leaf paths/IDs match
-  // per-element addWire() registration.
-  template <typename VecT, typename = decltype(VecT::size())>
-  void addVec(std::string path, VecT *vec, ProbeKind kind = ProbeKind::Wire) {
-    for (std::size_t i = 0; i < VecT::size(); ++i)
-      addVec(path + "[" + std::to_string(i) + "]", &(*vec)[i], kind);
-  }
-
-  template <unsigned W>
-  std::uint64_t addReg(std::string path, Wire<W> *q, bool *write_valid, Wire<W> *write_data) {
+  std::uint64_t addReg(std::string path, Wire<W> *q, bool *write_valid, Wire<W> *write_data,
+                       bool write_post_transfer = false) {
     const std::uint64_t id = addImpl(std::move(path),
                    ProbeKind::Reg,
                    /*width_bits=*/W,
@@ -367,13 +357,15 @@ public:
                    /*write_lsb_bits=*/0);
     if (Entry *e = const_cast<Entry *>(findById(id))) {
       e->read_u64 = [q]() -> std::uint64_t { return q->value(); };
+      e->write_post_transfer = write_post_transfer;
     }
     return id;
   }
 
   template <unsigned W, unsigned StorageW>
   std::uint64_t addRegSlice(std::string path, Wire<W> *q, bool *write_valid,
-                            Wire<StorageW> *write_data, unsigned lsb) {
+                            Wire<StorageW> *write_data, unsigned lsb,
+                            bool write_post_transfer = false) {
     const std::uint64_t id = addImpl(std::move(path),
                    ProbeKind::Reg,
                    /*width_bits=*/W,
@@ -385,16 +377,18 @@ public:
                    /*write_lsb_bits=*/lsb);
     if (Entry *e = const_cast<Entry *>(findById(id))) {
       e->read_u64 = [q]() -> std::uint64_t { return q->value(); };
+      e->write_post_transfer = write_post_transfer;
     }
     return id;
   }
 
   // No dedicated lane Wire: slice packed/survivor storage when the caller
-  // reads this name (undeclared pyc.name after --observe-named=demand).
+  // reads this name (undeclared pyc.name).
   template <unsigned W, unsigned StorageW>
   std::uint64_t addRegLazySlice(std::string path, Wire<StorageW> *storage,
                                 unsigned lsb, bool *write_valid,
-                                Wire<StorageW> *write_data) {
+                                Wire<StorageW> *write_data,
+                                bool write_post_transfer = false) {
     const std::uint64_t id = addImpl(std::move(path),
                    ProbeKind::Reg,
                    /*width_bits=*/W,
@@ -408,6 +402,7 @@ public:
       e->read_u64 = [storage, lsb]() -> std::uint64_t {
         return extract<W, StorageW>(*storage, lsb).value();
       };
+      e->write_post_transfer = write_post_transfer;
     }
     return id;
   }
@@ -451,6 +446,53 @@ public:
     if (Entry *e = const_cast<Entry *>(findById(id))) {
       e->read_u64 = [inst, depth, lsb]() -> std::uint64_t {
         return extract<W, StorageW>(inst->tap(depth), lsb).value();
+      };
+    }
+    return id;
+  }
+
+  // DelayLoop lanes: tap reads go straight through the loop, so no per-lane
+  // view object is needed.
+  template <unsigned W>
+  std::uint64_t addDelayLoopTap(std::string path, DelayLoop *loop,
+                                std::size_t lane, unsigned depth,
+                                bool *write_valid, Wire<W> *write_data) {
+    const std::uint64_t id = addImpl(std::move(path),
+                   ProbeKind::Reg,
+                   /*width_bits=*/W,
+                   static_cast<void *>(loop),
+                   write_valid,
+                   static_cast<const void *>(write_data),
+                   /*write_width_bits=*/W,
+                   /*write_storage_width_bits=*/W,
+                   /*write_lsb_bits=*/0);
+    if (Entry *e = const_cast<Entry *>(findById(id))) {
+      e->read_u64 = [loop, lane, depth]() -> std::uint64_t {
+        return loop->lane_tap<W>(lane, depth).value();
+      };
+    }
+    return id;
+  }
+
+  // Slice a specific delay-line stage: read `extract<W,StorageW>(tap(depth), lsb)`
+  // and route force-writes to that stage's own qNext.
+  template <unsigned W, unsigned StorageW>
+  std::uint64_t addDelayLoopTapSlice(std::string path, DelayLoop *loop,
+                                     std::size_t lane, unsigned depth,
+                                     unsigned lsb, bool *write_valid,
+                                     Wire<StorageW> *write_data) {
+    const std::uint64_t id = addImpl(std::move(path),
+                   ProbeKind::Reg,
+                   /*width_bits=*/W,
+                   static_cast<void *>(loop),
+                   write_valid,
+                   static_cast<const void *>(write_data),
+                   /*write_width_bits=*/W,
+                   /*write_storage_width_bits=*/StorageW,
+                   /*write_lsb_bits=*/lsb);
+    if (Entry *e = const_cast<Entry *>(findById(id))) {
+      e->read_u64 = [loop, lane, depth, lsb]() -> std::uint64_t {
+        return extract<W, StorageW>(loop->lane_tap<StorageW>(lane, depth), lsb).value();
       };
     }
     return id;

@@ -1,8 +1,7 @@
-// Form compact delay-line state from proven serial register chains. The
-// generated mode preserves the original cycle-balance-only policy; structural
-// mode additionally merges equivalent state and admits untagged chains after
-// the same sequential proof. External observation identities are remapped onto
-// survivor / delay-line / delay-tap views instead of blocking the rewrite.
+// Form compact delay-line state from proven serial register chains. Every
+// register is a candidate once the sequential proof holds: untagged chains are
+// admitted just like cycle-balance ones. External observation identities are
+// remapped onto delay-line / delay-tap views instead of blocking the rewrite.
 
 #include "pyc/Transforms/Passes.h"
 #include "pyc/Transforms/StateOptimization.h"
@@ -26,105 +25,14 @@ namespace pyc {
 namespace {
 
 constexpr llvm::StringLiteral kOptimizedByAttr = "pyc.optimized_by";
-constexpr llvm::StringLiteral kCombineDelayChains = "combine_delay_chains";
 constexpr llvm::StringLiteral kStructuralCombineDelayChains =
     "combine_delay_chains_structural";
-constexpr llvm::StringLiteral kSourceRegCountAttr = "pyc.source_reg_count";
-constexpr llvm::StringLiteral kSharedChainCountAttr = "pyc.shared_chain_count";
-constexpr llvm::StringLiteral kStateMergedCountAttr = "pyc.state_merged_count";
 
-struct CombineStats {
-  int64_t chainsCombined = 0;
-  int64_t regsCombined = 0;
-  int64_t aliasesRemoved = 0;
-  int64_t delayLinesCreated = 0;
-  int64_t delayLinesMerged = 0;
-  int64_t stateRegsMerged = 0;
-  int64_t stateRegBitsRemoved = 0;
-  int64_t structuralChainsCombined = 0;
-  int64_t structuralRegsCombined = 0;
-  int64_t delayTapsCreated = 0;
-  int64_t delayTapUsesRewritten = 0;
-};
-
-static int64_t stateBitWidth(Type type) {
-  if (auto integer = dyn_cast<IntegerType>(type))
-    return static_cast<int64_t>(integer.getWidth());
-  if (auto vector = dyn_cast<VectorType>(type)) {
-    int64_t lanes = 1;
-    for (int64_t dimension : vector.getShape())
-      lanes *= dimension;
-    if (auto element = dyn_cast<IntegerType>(vector.getElementType()))
-      return lanes * static_cast<int64_t>(element.getWidth());
-  }
-  return 0;
-}
-
-static Value stripChainAliases(Value value, DelayChainMode mode) {
-  while (auto alias = value.getDefiningOp<pyc::AliasOp>()) {
-    if (!isTransparentChainAlias(alias, mode))
-      break;
-    value = alias.getIn();
-  }
-  return value;
-}
-
-static bool isDelayCandidate(pyc::DelayLineOp delay, DelayChainMode mode) {
-  if (!delay)
-    return false;
-  if (mode == DelayChainMode::Generated)
-    return isCycleBalanceGenerated(delay);
-  return true;
-}
-
-static void mergeEquivalentStates(func::FuncOp function, CombineStats &stats) {
+static void combineStateChains(func::FuncOp function) {
   llvm::SmallVector<pyc::RegOp> regs;
   function.walk([&](pyc::RegOp reg) { regs.push_back(reg); });
 
-  llvm::DenseMap<std::size_t, llvm::SmallVector<pyc::RegOp>> buckets;
-  for (pyc::RegOp reg : regs) {
-    if (!isStateOptimizationCandidate(reg, DelayChainMode::Structural))
-      continue;
-
-    auto &bucket = buckets[registerStateHash(reg)];
-    pyc::RegOp survivor;
-    for (pyc::RegOp existing : bucket) {
-      if (equivalentRegisterState(existing, reg)) {
-        survivor = existing;
-        break;
-      }
-    }
-    if (!survivor) {
-      bucket.push_back(reg);
-      continue;
-    }
-
-    OpBuilder builder(survivor);
-    builder.setInsertionPointAfter(survivor);
-    remapStateOpIdentity(builder, reg.getOperation(), survivor.getQ());
-    reg.getQ().replaceAllUsesWith(survivor.getQ());
-    const int64_t survivorCount =
-        getI64Attr(survivor, kStateMergedCountAttr, 1);
-    setI64Attr(survivor, kStateMergedCountAttr, survivorCount + 1);
-    survivor->setAttr(kOptimizedByAttr,
-                      StringAttr::get(function.getContext(),
-                                      "merge_equivalent_state"));
-    ++stats.stateRegsMerged;
-    stats.stateRegBitsRemoved += stateBitWidth(reg.getQ().getType());
-    reg.erase();
-  }
-}
-
-static void combineStateChains(func::FuncOp function, CombineStats &stats,
-                               DelayChainMode mode) {
-  llvm::SmallVector<pyc::RegOp> regs;
-  function.walk([&](pyc::RegOp reg) {
-    if (isStateOptimizationCandidate(reg, mode))
-      regs.push_back(reg);
-  });
-
   llvm::DenseSet<Operation *> erased;
-  const bool allowReadOnlyFanout = mode == DelayChainMode::Structural;
   for (pyc::RegOp tail : llvm::reverse(regs)) {
     if (erased.contains(tail.getOperation()))
       continue;
@@ -132,8 +40,7 @@ static void combineStateChains(func::FuncOp function, CombineStats &stats,
     llvm::SmallVector<pyc::RegOp> chainFromTail{tail};
     llvm::SmallVector<StateChainLink> linksFromTail;
     pyc::RegOp cursor = tail;
-    while (auto link = matchStateChainPredecessor(
-               cursor, tail, mode, allowReadOnlyFanout)) {
+    while (auto link = matchStateChainPredecessor(cursor, tail)) {
       if (erased.contains(link->predecessor.getOperation()))
         break;
       linksFromTail.push_back(*link);
@@ -198,21 +105,14 @@ static void combineStateChains(func::FuncOp function, CombineStats &stats,
     auto delay = builder.create<pyc::DelayLineOp>(
         tail.getLoc(), tail.getQ().getType(), head.getClk(), head.getRst(),
         head.getEn(),
-        stripChainAliases(head.getNext(), mode),
+        stripStateAliases(head.getNext()),
         head.getInit());
     delay->setAttr("depth", builder.getI64IntegerAttr(depth));
     if (allGenerated)
       delay->setAttr("pyc.generated",
                      builder.getStringAttr("cycle_balance"));
-    const bool legacyGeneratedRewrite =
-        allGenerated && mode == DelayChainMode::Generated;
     delay->setAttr(kOptimizedByAttr,
-                   builder.getStringAttr(legacyGeneratedRewrite
-                                             ? kCombineDelayChains
-                                             : kStructuralCombineDelayChains));
-    delay->setAttr(kSourceRegCountAttr,
-                   builder.getI64IntegerAttr(depth));
-    delay->setAttr(kSharedChainCountAttr, builder.getI64IntegerAttr(1));
+                   builder.getStringAttr(kStructuralCombineDelayChains));
 
     // A non-tail state may have read-only fanout. Replace each such direct
     // read with a fixed-depth view of the new history, while preserving the
@@ -261,7 +161,6 @@ static void combineStateChains(func::FuncOp function, CombineStats &stats,
       tap->setAttr("depth", builder.getI64IntegerAttr(tapDepth));
       tap->setAttr("pyc.optimized_by",
                    builder.getStringAttr("combine_delay_chain_tap"));
-      ++stats.delayTapsCreated;
       remapStateOpIdentity(builder, reg.getOperation(), tap.getTap());
       for (pyc::AliasOp alias : link.aliasesFromConsumerToProducer) {
         if (hasExternalObservationIdentity(alias))
@@ -270,19 +169,7 @@ static void combineStateChains(func::FuncOp function, CombineStats &stats,
       }
       for (OpOperand *use : sideUses) {
         use->set(tap.getTap());
-        ++stats.delayTapUsesRewritten;
       }
-    }
-
-    ++stats.chainsCombined;
-    stats.regsCombined += depth;
-    ++stats.delayLinesCreated;
-    for (const StateChainLink &link : linksFromTail)
-      stats.aliasesRemoved +=
-          static_cast<int64_t>(link.aliasesFromConsumerToProducer.size());
-    if (mode == DelayChainMode::Structural) {
-      ++stats.structuralChainsCombined;
-      stats.structuralRegsCombined += depth;
     }
 
     tail.getQ().replaceAllUsesWith(delay.getQ());
@@ -300,14 +187,9 @@ static void combineStateChains(func::FuncOp function, CombineStats &stats,
   }
 }
 
-static void shareEquivalentDelayLines(func::FuncOp function,
-                                      CombineStats &stats,
-                                      DelayChainMode mode) {
+static void shareEquivalentDelayLines(func::FuncOp function) {
   llvm::SmallVector<pyc::DelayLineOp> delays;
-  function.walk([&](pyc::DelayLineOp delay) {
-    if (isDelayCandidate(delay, mode))
-      delays.push_back(delay);
-  });
+  function.walk([&](pyc::DelayLineOp delay) { delays.push_back(delay); });
 
   llvm::DenseMap<std::size_t, llvm::SmallVector<pyc::DelayLineOp>> buckets;
   for (pyc::DelayLineOp delay : delays) {
@@ -324,61 +206,12 @@ static void shareEquivalentDelayLines(func::FuncOp function,
       continue;
     }
 
-    const int64_t lhsRegs =
-        getI64Attr(survivor, kSourceRegCountAttr, 0);
-    const int64_t rhsRegs = getI64Attr(delay, kSourceRegCountAttr, 0);
-    const int64_t lhsChains =
-        getI64Attr(survivor, kSharedChainCountAttr, 0);
-    const int64_t rhsChains =
-        getI64Attr(delay, kSharedChainCountAttr, 0);
-    if (lhsRegs || rhsRegs)
-      setI64Attr(survivor, kSourceRegCountAttr, lhsRegs + rhsRegs);
-    if (lhsChains || rhsChains)
-      setI64Attr(survivor, kSharedChainCountAttr, lhsChains + rhsChains);
-
     OpBuilder builder(survivor);
     builder.setInsertionPointAfter(survivor);
     remapStateOpIdentity(builder, delay.getOperation(), survivor.getQ());
     delay.getQ().replaceAllUsesWith(survivor.getQ());
     delay.erase();
-    ++stats.delayLinesMerged;
   }
-}
-
-static void writeCombineStats(func::FuncOp function, const CombineStats &stats,
-                              bool accumulate, bool cascadeRound,
-                              DelayChainMode mode, bool performedMergeRound) {
-  auto write = [&](llvm::StringRef name, int64_t value) {
-    if (accumulate)
-      value += getI64Attr(function, name, 0);
-    setI64Attr(function, name, value);
-  };
-  const int64_t stateOpsAfter =
-      stats.delayLinesCreated > stats.delayLinesMerged
-          ? stats.delayLinesCreated - stats.delayLinesMerged
-          : 0;
-  write("pyc.stats.delay_chains_combined", stats.chainsCombined);
-  write("pyc.stats.delay_chain_regs_combined", stats.regsCombined);
-  write("pyc.stats.delay_chain_aliases_removed", stats.aliasesRemoved);
-  write("pyc.stats.delay_chain_delay_lines_created", stats.delayLinesCreated);
-  write("pyc.stats.delay_chain_delay_lines_merged", stats.delayLinesMerged);
-  write("pyc.stats.delay_chain_state_reads_before", stats.regsCombined);
-  write("pyc.stats.delay_chain_state_reads_after", stateOpsAfter);
-  write("pyc.stats.delay_chain_state_writes_before", stats.regsCombined);
-  write("pyc.stats.delay_chain_state_writes_after", stateOpsAfter);
-  write("pyc.stats.state_opt_regs_merged", stats.stateRegsMerged);
-  write("pyc.stats.state_opt_reg_bits_removed", stats.stateRegBitsRemoved);
-  write("pyc.stats.state_opt_structural_chains_combined",
-        stats.structuralChainsCombined);
-  write("pyc.stats.state_opt_structural_chain_regs_combined",
-        stats.structuralRegsCombined);
-  write("pyc.stats.state_opt_cascade_regs_merged",
-        cascadeRound && performedMergeRound ? stats.stateRegsMerged : 0);
-  write("pyc.stats.state_opt_merge_rounds",
-        mode == DelayChainMode::Structural && performedMergeRound ? 1 : 0);
-  write("pyc.stats.delay_chain_taps_created", stats.delayTapsCreated);
-  write("pyc.stats.delay_chain_tap_uses_rewritten",
-        stats.delayTapUsesRewritten);
 }
 
 struct CombineDelayChainsPass
@@ -386,80 +219,23 @@ struct CombineDelayChainsPass
                          OperationPass<func::FuncOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(CombineDelayChainsPass)
 
-  CombineDelayChainsPass() = default;
-  CombineDelayChainsPass(const CombineDelayChainsPass &other)
-      : PassWrapper(other) {}
-  CombineDelayChainsPass(DelayChainMode mode, bool accumulateStats,
-                         bool cascadeRound) {
-    modeOption = stringifyDelayChainMode(mode).str();
-    accumulateStatsOption = accumulateStats;
-    cascadeRoundOption = cascadeRound;
-  }
-
   StringRef getArgument() const override { return "pyc-combine-delay-chains"; }
   StringRef getDescription() const override {
-    return "Merge equivalent state and form proven fixed-depth delay lines";
+    return "Form proven fixed-depth delay lines from serial register chains";
   }
 
-  Option<std::string> modeOption{
-      *this, "mode",
-      llvm::cl::desc("Candidate policy: generated|structural"),
-      llvm::cl::init("generated")};
-  Option<bool> accumulateStatsOption{
-      *this, "accumulate-stats",
-      llvm::cl::desc("Add rewrite statistics to an earlier optimization round"),
-      llvm::cl::init(false)};
-  Option<bool> cascadeRoundOption{
-      *this, "cascade-round",
-      llvm::cl::desc("Attribute equivalent-state merges to cascade refinement"),
-      llvm::cl::init(false)};
-  void runOnOperation() override {
-    auto mode = parseDelayChainMode(modeOption);
-    if (!mode) {
-      getOperation().emitError()
-          << "invalid delay-chain mode '" << modeOption
-          << "' (expected generated|structural)";
-      signalPassFailure();
-      return;
-    }
-
-    func::FuncOp function = getOperation();
-    CombineStats stats;
-    if (*mode == DelayChainMode::Structural)
-      mergeEquivalentStates(function, stats);
-    combineStateChains(function, stats, *mode);
-    shareEquivalentDelayLines(function, stats, *mode);
-    writeCombineStats(function, stats, accumulateStatsOption,
-                      cascadeRoundOption, *mode,
-                      *mode == DelayChainMode::Structural);
-  }
+  void runOnOperation() override { runDelayChainFormAndShare(getOperation()); }
 };
 
 } // namespace
 
-std::unique_ptr<::mlir::Pass>
-createCombineDelayChainsPass(DelayChainMode mode, bool accumulateStats,
-                             bool cascadeRound) {
-  return std::make_unique<CombineDelayChainsPass>(mode, accumulateStats,
-                                                  cascadeRound);
+std::unique_ptr<::mlir::Pass> createCombineDelayChainsPass() {
+  return std::make_unique<CombineDelayChainsPass>();
 }
 
-void runDelayChainMergeRound(func::FuncOp function, bool cascadeRound,
-                             bool accumulateStats) {
-  CombineStats stats;
-  mergeEquivalentStates(function, stats);
-  writeCombineStats(function, stats, accumulateStats, cascadeRound,
-                    DelayChainMode::Structural,
-                    /*performedMergeRound=*/true);
-}
-
-void runDelayChainFormAndShare(func::FuncOp function, bool accumulateStats) {
-  CombineStats stats;
-  combineStateChains(function, stats, DelayChainMode::Structural);
-  shareEquivalentDelayLines(function, stats, DelayChainMode::Structural);
-  writeCombineStats(function, stats, accumulateStats,
-                    /*cascadeRound=*/false, DelayChainMode::Structural,
-                    /*performedMergeRound=*/false);
+void runDelayChainFormAndShare(func::FuncOp function) {
+  combineStateChains(function);
+  shareEquivalentDelayLines(function);
 }
 
 static PassRegistration<CombineDelayChainsPass> pass;

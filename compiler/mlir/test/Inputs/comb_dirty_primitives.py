@@ -16,20 +16,15 @@ def build(m: CycleAwareCircuit, domain: CycleAwareDomain) -> None:
     in_ready, out_valid, out_data = m.fifo(
         clk, rst, in_valid=valid, in_data=data, out_ready=ready, depth=2
     )
-    byte_data = m.byte_mem(
+    byte_data = m.async_mem_nm(
         clk,
-        rst,
-        raddr=addr,
-        wvalid=valid,
-        waddr=addr,
-        wdata=data64,
-        wstrb=strb8,
+        [addr],
+        [(valid, addr, data64, strb8)],
         depth=16,
         name="byte",
-    )
+    )[0]
     sync_data = m.sync_mem(
         clk,
-        rst,
         ren=valid,
         raddr=addr,
         wvalid=valid,
@@ -41,7 +36,6 @@ def build(m: CycleAwareCircuit, domain: CycleAwareDomain) -> None:
     )
     sync0, sync1 = m.sync_mem_dp(
         clk,
-        rst,
         ren0=valid,
         raddr0=addr,
         ren1=valid,

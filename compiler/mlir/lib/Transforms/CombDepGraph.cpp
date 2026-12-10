@@ -6,6 +6,7 @@
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/SymbolTable.h"
 #include "llvm/ADT/BitVector.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 
@@ -32,41 +33,8 @@ static int64_t addReachableDepth(int64_t lhs, int64_t rhs) {
 }
 
 static bool isHardSequentialCut(Operation *op) {
-  return isa<pyc::RegOp, pyc::DelayLineOp, pyc::SyncMemOp, pyc::SyncMemDPOp,
+  return isa<pyc::RegOp, pyc::DelayLineOp, pyc::SyncMemNMOp,
              pyc::AsyncFifoOp, pyc::CdcSyncOp>(op);
-}
-
-static int64_t ceilLog2(int64_t n) {
-  if (n <= 1)
-    return 0;
-  int64_t depth = 0;
-  int64_t v = 1;
-  while (v < n) {
-    v <<= 1;
-    ++depth;
-  }
-  return depth;
-}
-
-template <typename ReduceOp>
-static int64_t vectorReduceCost(ReduceOp op) {
-  auto vecTy = dyn_cast<VectorType>(op.getVec().getType());
-  if (!vecTy)
-    return 1;
-  int64_t lanes = 1;
-  if (auto dim = op.getDim()) {
-    if (*dim >= static_cast<uint64_t>(vecTy.getRank()))
-      return 1;
-    lanes = vecTy.getDimSize(static_cast<int64_t>(*dim));
-  } else {
-    for (int64_t extent : vecTy.getShape())
-      lanes *= extent;
-  }
-  if (auto mode = op->template getAttrOfType<StringAttr>("mode")) {
-    if (mode.getValue() == "tree")
-      return std::max<int64_t>(1, ceilLog2(lanes));
-  }
-  return std::max<int64_t>(1, lanes - 1);
 }
 
 static int64_t opCost(Operation *op) {
@@ -77,15 +45,6 @@ static int64_t opCost(Operation *op) {
   if (isa<pyc::WireOp, pyc::AliasOp, pyc::ResetActiveOp, pyc::ConstantOp, pyc::CombOp, pyc::YieldOp,
           pyc::DelayTapOp, arith::ConstantOp>(op))
     return 0;
-  if (isa<pyc::VGetOp, pyc::VCreateOp, pyc::VBroadcastOp,
-          pyc::VBroadcastDimOp>(op))
-    return 0;
-  if (auto vr = dyn_cast<pyc::VOrReduceOp>(op))
-    return vectorReduceCost(vr);
-  if (auto vr = dyn_cast<pyc::VAndReduceOp>(op))
-    return vectorReduceCost(vr);
-  if (auto vr = dyn_cast<pyc::VAddReduceOp>(op))
-    return vectorReduceCost(vr);
   return 1;
 }
 
@@ -120,9 +79,8 @@ static bool isKnownDirectCombOperation(Operation *op) {
              pyc::ZextOp, pyc::SextOp, pyc::ExtractOp, pyc::ShliOp,
              pyc::LshriOp, pyc::AshriOp, pyc::ShlOp, pyc::LshrOp,
              pyc::AshrOp, pyc::ConcatOp, pyc::AliasOp,
-             pyc::ResetActiveOp, pyc::VGetOp, pyc::VCreateOp,
-             pyc::VBroadcastOp, pyc::VBroadcastDimOp, pyc::VOrReduceOp,
-             pyc::VAndReduceOp, pyc::VAddReduceOp, arith::SelectOp>(op);
+             pyc::ResetActiveOp, pyc::PrioSelectOp, pyc::IndexedSelectOp,
+             arith::SelectOp>(op);
 }
 
 static FailureOr<ResultTransfer>
@@ -171,11 +129,14 @@ resolveResultTransfer(Operation *op, unsigned resultIndex, ModuleOp module,
       transfer.operandDependencies.push_back({4u, 1});
     return transfer;
   }
-  if (isa<pyc::ByteMemOp>(op)) {
-    // The asynchronous read result depends on both memory state and raddr.
+  if (auto mem = dyn_cast<pyc::AsyncMemNMOp>(op)) {
+    // The asynchronous read result depends on both memory state and its raddr.
     transfer.edgeKind = CombDepEdgeKind::PrimitiveComb;
     transfer.baseDepth = 1;
-    transfer.operandDependencies.push_back({2u, 1});
+    unsigned rp = mem.getRens().size();
+    transfer.operandDependencies.push_back(
+        {static_cast<unsigned>(rp + resultIndex), 0});
+    transfer.operandDependencies.push_back({2u * rp, 1});
     return transfer;
   }
   if (auto instance = dyn_cast<pyc::InstanceOp>(op)) {
@@ -187,6 +148,35 @@ resolveResultTransfer(Operation *op, unsigned resultIndex, ModuleOp module,
     Operation *symbol =
         module ? SymbolTable::lookupSymbolIn(module, calleeAttr.getValue())
                : nullptr;
+    if (auto ext = dyn_cast_or_null<pyc::ExtModuleOp>(symbol)) {
+      // External black-box boundary (docs/external-modules.md): the result
+      // depends on every input unless comb_cut declares a register between
+      // that input and this output.
+      transfer.baseDepth = 1;
+      transfer.edgeKind = CombDepEdgeKind::InstancePort;
+      transfer.operandDependencies.reserve(instance.getNumOperands());
+      auto cut = ext.getCombCut();
+      auto argNames = ext.getArgNames();
+      auto resultNames = ext.getResultNames();
+      StringRef outName;
+      if (cut && resultNames && resultIndex < resultNames->size())
+        if (auto s = dyn_cast<StringAttr>((*resultNames)[resultIndex]))
+          outName = s.getValue();
+      for (unsigned i = 0; i < instance.getNumOperands(); ++i) {
+        bool cutHere = false;
+        if (cut && argNames && i < argNames->size() && !outName.empty()) {
+          auto inAttr = dyn_cast<StringAttr>((*argNames)[i]);
+          auto outs = inAttr ? cut->getAs<ArrayAttr>(inAttr.getValue()) : ArrayAttr();
+          cutHere = outs && llvm::any_of(outs, [&](Attribute a) {
+            auto s = dyn_cast<StringAttr>(a);
+            return s && s.getValue() == outName;
+          });
+        }
+        if (!cutHere)
+          transfer.operandDependencies.push_back({i, 1});
+      }
+      return transfer;
+    }
     auto callee = dyn_cast_or_null<func::FuncOp>(symbol);
     if (!callee) {
       instance.emitError("pyc.instance callee is not a func.func symbol: ")
@@ -527,23 +517,37 @@ const FuncCombSummary *CombDepGraphCache::getFuncSummary(func::FuncOp func) {
 
 namespace {
 
-static FailureOr<llvm::BitVector> traceCombBlockArguments(
+// Comb-body value dependencies: the comb operands it reads, plus outer values
+// it captures implicitly (not threaded through a block argument).
+struct CombValueDeps {
+  llvm::BitVector arguments;
+  llvm::SmallVector<Value, 4> external;
+};
+
+static FailureOr<CombValueDeps> traceCombBlockArguments(
     Value value, pyc::CombOp comb,
-    llvm::DenseMap<Value, llvm::BitVector> &memo,
+    llvm::DenseMap<Value, CombValueDeps> &memo,
     llvm::DenseSet<Value> &visiting, ModuleOp module,
     CombDepGraphCache &cache) {
   const unsigned numInputs = static_cast<unsigned>(comb.getNumOperands());
   if (auto it = memo.find(value); it != memo.end())
     return it->second;
 
-  llvm::BitVector deps(numInputs, false);
+  CombValueDeps deps{llvm::BitVector(numInputs, false), {}};
   if (!value || !visiting.insert(value).second)
     return deps;
+
+  auto noteExternal = [&](Value v) {
+    if (!llvm::is_contained(deps.external, v))
+      deps.external.push_back(v);
+  };
 
   if (auto argument = dyn_cast<BlockArgument>(value)) {
     if (argument.getOwner() == &comb.getBody().front() &&
         argument.getArgNumber() < numInputs)
-      deps.set(static_cast<unsigned>(argument.getArgNumber()));
+      deps.arguments.set(static_cast<unsigned>(argument.getArgNumber()));
+    else
+      noteExternal(value);
   } else if (Operation *def = value.getDefiningOp()) {
     if (def->getBlock() == &comb.getBody().front()) {
       auto result = dyn_cast<OpResult>(value);
@@ -581,8 +585,12 @@ static FailureOr<llvm::BitVector> traceCombBlockArguments(
           visiting.erase(value);
           return failure();
         }
-        deps |= *operandDeps;
+        deps.arguments |= operandDeps->arguments;
+        for (Value external : operandDeps->external)
+          noteExternal(external);
       }
+    } else if (def->getParentRegion() != &comb.getBody()) {
+      noteExternal(value);
     }
   }
 
@@ -675,7 +683,9 @@ LogicalResult FunctionCombDepGraph::construct(CombDepGraphCache &cache) {
           comb.emitOpError("invalid yield while building CombDepGraph");
           return failure();
         }
-        llvm::DenseMap<Value, llvm::BitVector> memo;
+        // An implicit capture is a real dependency of the results that read
+        // it; without an edge the wake graph leaves downstream combs stale.
+        llvm::DenseMap<Value, CombValueDeps> memo;
         llvm::DenseSet<Value> visiting;
         for (auto [resultIndex, yielded] :
              llvm::enumerate(yield.getValues())) {
@@ -683,13 +693,16 @@ LogicalResult FunctionCombDepGraph::construct(CombDepGraphCache &cache) {
               yielded, comb, memo, visiting, module, cache);
           if (failed(dependencies))
             return failure();
-          for (unsigned inputIndex = 0; inputIndex < dependencies->size();
-               ++inputIndex) {
-            if (!dependencies->test(inputIndex))
+          Value result = comb.getResult(resultIndex);
+          for (unsigned inputIndex = 0;
+               inputIndex < dependencies->arguments.size(); ++inputIndex) {
+            if (!dependencies->arguments.test(inputIndex))
               continue;
-            addEdge(comb.getInputs()[inputIndex], comb.getResult(resultIndex),
+            addEdge(comb.getInputs()[inputIndex], result,
                     CombDepEdgeKind::CombBoundary, &op, inputIndex);
           }
+          for (Value external : dependencies->external)
+            addEdge(external, result, CombDepEdgeKind::CombBoundary, &op, 0);
         }
         continue;
       }

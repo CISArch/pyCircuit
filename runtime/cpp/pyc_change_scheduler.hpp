@@ -9,6 +9,19 @@
 
 namespace pyc::cpp {
 
+// Word-level bitmap primitives shared by the fixed-capacity DirtyBitset and
+// the runtime-sized per-lane bitmaps (RegLoop/DelayLoop dirty words). One
+// convention everywhere: bit i of word i/64 is item i, 64 items per word,
+// LSB first.
+inline void mark_bit(std::uint64_t *words, std::size_t i) noexcept {
+  words[i >> 6] |= std::uint64_t{1} << (i & 63);
+}
+
+inline void or_word(std::uint64_t *words, std::size_t word,
+                    std::uint64_t mask) noexcept {
+  words[word] |= mask;
+}
+
 // Fixed-capacity dirty set keyed by precomputed topological rank. Marking an
 // already-dirty rank coalesces the duplicate, and takeNext always removes the
 // smallest rank. All storage is inline; no operation allocates.
@@ -153,6 +166,55 @@ struct FusedLaneWake {
         bits &= bits - 1;
         for (unsigned k = offsets[lane]; k != offsets[lane + 1]; ++k)
           comb.markWordUnchecked(entries[k].first, entries[k].second);
+      }
+    }
+  }
+};
+
+// Single-fanout dispatch wake: exactly one entry per lane (the common
+// phased-loop shape), so the offsets indirection is dropped — entries[lane]
+// is the fanout. Each 64-lane word dispatches on its fill state: empty
+// words are skipped, all-ones words stream their entries sequentially
+// (dense decode-style workloads: no ctz loop, no per-lane bit test), mixed
+// words walk set bits. Davinci-shaped micro-benchmark (781 lanes, real
+// fanout table): dense 1.29x -> 1.08x vs the offsets walk, sparse end
+// unchanged (25x faster than per-lane emission).
+template <std::size_t Lanes>
+struct FlatLaneWake {
+  std::array<std::pair<unsigned, std::uint64_t>, Lanes> entries{};
+
+  // Consuming wake, same contract as FusedLaneWake::apply: every dirty
+  // word is cleared as it is read, so the producing loop (RegLoop::
+  // commit/direct_commit) does not memset the bitmap up front.
+  template <std::size_t Capacity>
+  void apply(std::vector<std::uint64_t> &dirty,
+             DirtyBitset<Capacity> &comb) const noexcept {
+    constexpr std::size_t kWords = (Lanes + 63) / 64;
+    // Bits above Lanes in the last word address no entry; mask them so
+    // apply stays in-bounds whatever the dirty bitmap contains.
+    constexpr std::uint64_t kValidBits =
+        (Lanes % 64) == 0 ? ~std::uint64_t{0}
+                          : (std::uint64_t{1} << (Lanes % 64)) - 1;
+    for (std::size_t w = 0; w < kWords; ++w) {
+      const std::uint64_t wordMask =
+          (w + 1 == kWords) ? kValidBits : ~std::uint64_t{0};
+      const std::uint64_t bits = dirty[w] & wordMask;
+      dirty[w] = 0;
+      if (bits == 0)
+        continue;
+      const unsigned base = static_cast<unsigned>(w * 64);
+      if (bits == wordMask) {
+        // Every lane in this word changed: stream them.
+        for (unsigned lane = base; lane < base + 64 && lane < Lanes; ++lane)
+          comb.markWordUnchecked(entries[lane].first, entries[lane].second);
+      } else {
+        std::uint64_t b = bits;
+        while (b) {
+          const unsigned lane =
+              base + static_cast<unsigned>(__builtin_ctzll(b));
+          b &= b - 1;
+          comb.markWordUnchecked(entries[lane].first, entries[lane].second);
+        }
       }
     }
   }

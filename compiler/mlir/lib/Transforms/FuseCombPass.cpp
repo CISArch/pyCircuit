@@ -37,6 +37,8 @@ static bool isFusableCombKind(Operation *op) {
              pyc::XorOp,
              pyc::NotOp,
              pyc::ConcatOp,
+             pyc::PrioSelectOp,
+             pyc::IndexedSelectOp,
              pyc::AliasOp,
              pyc::ResetActiveOp,
              pyc::EqOp,
@@ -52,13 +54,6 @@ static bool isFusableCombKind(Operation *op) {
              pyc::ShlOp,
              pyc::LshrOp,
              pyc::AshrOp,
-             pyc::VGetOp,
-             pyc::VCreateOp,
-             pyc::VBroadcastOp,
-             pyc::VBroadcastDimOp,
-             pyc::VOrReduceOp,
-             pyc::VAndReduceOp,
-             pyc::VAddReduceOp,
              arith::SelectOp>(op);
 }
 
@@ -98,8 +93,7 @@ static void detachObservationAttrs(Block &block) {
 }
 
 static bool isSourceOp(Operation *op) {
-  return isa<pyc::RegOp, pyc::DelayLineOp, pyc::DelayTapOp, pyc::SyncMemOp,
-             pyc::SyncMemDPOp, pyc::CdcSyncOp>(op);
+  return isa<pyc::RegOp, pyc::DelayLineOp, pyc::DelayTapOp, pyc::SyncMemNMOp, pyc::CdcSyncOp>(op);
 }
 
 // State outputs are fixed during one eval, so state ops never need to sit
@@ -115,7 +109,7 @@ static void hoistSources(Block &block) {
     return isSourceOp(&op) && llvm::none_of(op.getOperands(), [&](Value v) {
              Operation *def = v.getDefiningOp();
              return def && !head.count(def) &&
-                    (isSourceOp(def) || !isa<IntegerType, VectorType>(v.getType()));
+                    (isSourceOp(def) || !isa<IntegerType>(v.getType()));
            });
   };
   for (Operation &op : block.without_terminator()) {
@@ -162,7 +156,7 @@ static void latchPolledInputs(ArrayRef<Operation *> run) {
   for (Operation *op : run)
     for (Value v : op->getOperands())
       if ((!v.getDefiningOp() || v.getDefiningOp<pyc::DelayTapOp>()) &&
-          isa<IntegerType, VectorType>(v.getType()))
+          isa<IntegerType>(v.getType()))
         polled.insert(v);
   if (polled.empty())
     return;

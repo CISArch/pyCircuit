@@ -3,8 +3,10 @@
 
 #include "pyc/Dialect/PYC/PYCOps.h"
 
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Pass/Pass.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 
 using namespace mlir;
@@ -19,6 +21,13 @@ static bool allResultsUnused(OpT op) {
       return false;
   }
   return true;
+}
+
+static bool isConstantFalse(Value value) {
+  auto constant = value.getDefiningOp<arith::ConstantOp>();
+  auto bits = constant ? dyn_cast<IntegerAttr>(constant.getValue())
+                       : IntegerAttr();
+  return bits && bits.getValue().isZero();
 }
 
 static bool shouldKeep(Operation *op) {
@@ -68,18 +77,20 @@ void runEliminateDeadState(func::FuncOp function) {
           toErase.push_back(op);
         return;
       }
-      if (auto mem = dyn_cast<pyc::ByteMemOp>(op)) {
-        if (mem.getRdata().use_empty())
+      auto isDeadMem = [&](Operation *mem, ValueRange rdatas, ValueRange wvalids) {
+        if (mem->hasAttr("init"))
+          return false;
+        if (!llvm::all_of(rdatas, [](Value v) { return v.use_empty(); }))
+          return false;
+        return llvm::all_of(wvalids, isConstantFalse);
+      };
+      if (auto mem = dyn_cast<pyc::AsyncMemNMOp>(op)) {
+        if (isDeadMem(op, mem.getRdatas(), mem.getWvalids()))
           toErase.push_back(op);
         return;
       }
-      if (auto mem = dyn_cast<pyc::SyncMemOp>(op)) {
-        if (mem.getRdata().use_empty())
-          toErase.push_back(op);
-        return;
-      }
-      if (auto mem = dyn_cast<pyc::SyncMemDPOp>(op)) {
-        if (mem.getRdata0().use_empty() && mem.getRdata1().use_empty())
+      if (auto mem = dyn_cast<pyc::SyncMemNMOp>(op)) {
+        if (isDeadMem(op, mem.getRdatas(), mem.getWvalids()))
           toErase.push_back(op);
         return;
       }

@@ -25,12 +25,6 @@ static int64_t satMul(int64_t a, int64_t b) {
 static int64_t hardwareBitCount(Type ty) {
   if (auto i = dyn_cast<IntegerType>(ty))
     return static_cast<int64_t>(i.getWidth());
-  if (auto vt = dyn_cast<VectorType>(ty)) {
-    int64_t lanes = 1;
-    for (int64_t dim : vt.getShape())
-      lanes = satMul(lanes, dim);
-    return satMul(lanes, hardwareBitCount(vt.getElementType()));
-  }
   return 0;
 }
 
@@ -63,8 +57,6 @@ public:
 
     int64_t regCount = 0;
     int64_t regBits = 0;
-    int64_t delayLineCount = 0;
-    int64_t delayLineDepthTotal = 0;
     int64_t memCount = 0;
     int64_t memBits = 0;
 
@@ -78,8 +70,6 @@ public:
         // An IR delay line is compact syntax, not one hardware register.
         // Preserve resource accounting by charging every logical stage.
         int64_t depth = depthAttr(op);
-        delayLineCount += 1;
-        delayLineDepthTotal = satAddMul(delayLineDepthTotal, depth, 1);
         regCount = satAddMul(regCount, depth, 1);
         regBits = satAddMul(regBits, hardwareBitCount(delay.getQ().getType()), depth);
         return;
@@ -90,17 +80,12 @@ public:
         memBits = satAddMul(memBits, hardwareBitCount(dataTy), depthAttr(op));
       };
 
-      if (auto m = dyn_cast<pyc::ByteMemOp>(op)) {
-        addMem(m.getRdata().getType());
+      if (auto m = dyn_cast<pyc::AsyncMemNMOp>(op)) {
+        addMem(m.getRdatas()[0].getType());
         return;
       }
-      if (auto m = dyn_cast<pyc::SyncMemOp>(op)) {
-        addMem(m.getRdata().getType());
-        return;
-      }
-      if (auto m = dyn_cast<pyc::SyncMemDPOp>(op)) {
-        // Physical storage is shared between read ports; count once.
-        addMem(m.getRdata0().getType());
+      if (auto m = dyn_cast<pyc::SyncMemNMOp>(op)) {
+        addMem(m.getRdatas()[0].getType());
         return;
       }
     });
@@ -109,8 +94,6 @@ public:
     auto i64Ty = IntegerType::get(ctx, 64);
     f->setAttr("pyc.stats.reg_count", IntegerAttr::get(i64Ty, regCount));
     f->setAttr("pyc.stats.reg_bits", IntegerAttr::get(i64Ty, regBits));
-    f->setAttr("pyc.stats.delay_line_count", IntegerAttr::get(i64Ty, delayLineCount));
-    f->setAttr("pyc.stats.delay_line_depth_total", IntegerAttr::get(i64Ty, delayLineDepthTotal));
     f->setAttr("pyc.stats.mem_count", IntegerAttr::get(i64Ty, memCount));
     f->setAttr("pyc.stats.mem_bits", IntegerAttr::get(i64Ty, memBits));
   }

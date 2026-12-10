@@ -47,22 +47,20 @@ static void forceLinkPycPasses() {
   //
   // Touch each pass factory to force-link the implementations.
   (void)pyc::createCombCanonicalizePass();
+  (void)pyc::createSelectFoldPass();
   (void)pyc::createFuseCombPass();
   (void)pyc::createEliminateWiresPass();
   (void)pyc::createRetimePipelinesPass();
   (void)pyc::createCombineDelayChainsPass();
-  (void)pyc::createPackStateLanesPass();
   (void)pyc::createStateOptimizePass();
-  (void)pyc::createForkMergeRetimePass();
+  (void)pyc::createMergeRegCopiesPass();
   (void)pyc::createStateLoopPartitionPass();
   (void)pyc::createPackI1RegsPass();
   (void)pyc::createApplyObservationDemandPass();
   (void)pyc::createLowerSCFToPYCStaticPass();
   (void)pyc::createCheckFlatTypesPass();
   (void)pyc::createPrunePortsPass();
-  (void)pyc::createCppPlacementPass(pyc::CppEmitterOptions::kDefaultCombChunkNodes);
-  (void)pyc::createVectorUnrollPass();
-  (void)pyc::createSLPPackWiresPass();
+  (void)pyc::createCppPlacementPass();
   (void)pyc::createFlattenInstancesPass();
   (void)pyc::createEliminateDeadStatePass();
   (void)pyc::createEliminateDeadInstancesPass();

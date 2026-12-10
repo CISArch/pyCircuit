@@ -90,9 +90,11 @@ grep -q '_pyc_change_schedule_slot{{0u, 1u, 2u, 3u, 4u}}' \
 grep -q 'DirtyBitset<' "${dirty_cpp}"
 # Fanout wakes emit as (word, mask) pairs ORed through DirtyBitset::markWordUnchecked;
 # comb_1 fans out to combs {1, 2} = word 0, mask 0x6.
-grep -q 'std::array<std::pair<unsigned, std::uint64_t>, 1> _pyc_direct_fanout_.*{{0u, 0x6ull}}' \
-  "${dirty_cpp}"
-test "$(grep -c '_pyc_direct_fanout_' "${dirty_cpp}")" -eq 6
+# Single-word comb->comb fanouts emit as direct markWordUnchecked calls;
+# multi-word fanouts keep the constexpr (word, mask) table form. The main
+# fixture's comb_1 fans out to combs {1, 2} = word 0, mask 0x6.
+grep -q '_pyc_comb_dirty.markWordUnchecked(0u, 0x6ull);' "${dirty_cpp}"
+test "$(grep -c '_pyc_comb_dirty.markWordUnchecked' "${dirty_cpp}")" -eq 3
 
 python3 -m pycircuit.cli emit "${STATE_PY}" -o "${OUT}/comb_dirty_state.pyc"
 state_dir="${OUT}/state"
@@ -107,10 +109,14 @@ fi
 # Register commit wake is table-driven since the FusedLaneWake walk: the
 # reg's q fanout lives in a constexpr table applied on the commit bitmap
 # (fused direct_commit or phased commit), instead of per-lane emitted
-# commit-changed aliases.
+# commit-changed aliases. The state fixture's only reg is fused, so the
+# per-lane names are gone by construction. A fused loop with no comb
+# fanout at all legitimately emits a bare direct_commit() instead.
 grep -q 'FusedLaneWake<' "${state_cpp}"
-grep -qE '\.apply\(reg_loop_[0-9]+\.(direct_commit|commit)\(\), _pyc_comb_dirty\)' "${state_cpp}"
-grep -q '_pyc_comb_dirty.markWordUnchecked' "${state_cpp}"
+grep -qE '\.apply\(reg_loop_[0-9]+\.(direct_commit_marked|direct_commit|commit)\(' "${state_cpp}"
+# No markWordUnchecked assertion here: with one comb per module the state
+# fixture has no comb→comb fanout; that contract is covered by the main
+# fixture's direct markWordUnchecked assertions above.
 "${CXX}" -std=c++17 -O0 \
   -I"${state_dir}" -I"${ROOT}/.pycircuit_out/toolchain/install/include" \
   "${STATE_DRIVER}" \
@@ -124,7 +130,6 @@ mkdir -p "${instance_dir}"
 "${PYCC}" "${OUT}/comb_dirty_instance.pyc" --emit=cpp \
   -o "${instance_dir}/comb_dirty_instance.cpp" "${common[@]}"
 instance_cpp="${instance_dir}/comb_dirty_instance.cpp"
-grep -q '_pyc_direct_fanout_' "${instance_cpp}"
 grep -q '_pyc_comb_dirty.markWordUnchecked' "${instance_cpp}"
 "${CXX}" -std=c++17 -O0 \
   -I"${instance_dir}" -I"${ROOT}/.pycircuit_out/toolchain/install/include" \
@@ -140,12 +145,11 @@ mkdir -p "${primitive_dir}"
 primitive_cpp="${primitive_dir}/comb_dirty_primitives.cpp"
 for required in \
   'DirtyBitset<' \
-  '_pyc_direct_fanout_' \
   'kInReadyChanged' \
   'kOutValidChanged' \
   'kOutDataChanged' \
-  'kReadData0Changed' \
-  'kReadData1Changed' \
+  'pyc_sync_mem_nm' \
+  'pycAsyncMemNM' \
   '_pyc_commit_changed_' \
   '_pyc_comb_dirty.markWordUnchecked'; do
   if ! grep -q "${required}" "${primitive_cpp}"; then
@@ -161,14 +165,14 @@ int main() {
   dut.clk = pyc::cpp::Wire<1>(0);
   dut.rst = pyc::cpp::Wire<1>(0);
   dut.data = pyc::cpp::Wire<8>(7);
-  dut.comb();
+  dut.eval();
   if (dut.reg_data.word(0) != 1)
     return 1;
   dut.clk = pyc::cpp::Wire<1>(1);
-  dut.comb();
-  dut.tick();
-  dut.commit();
-  dut.comb();
+  dut.eval();
+  dut.tick_sample();
+  dut.tick_commit();
+  dut.eval();
   return dut.reg_data.word(0) == 8 ? 0 : 2;
 }
 CPP

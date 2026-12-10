@@ -8,49 +8,13 @@
 
 namespace pyc {
 
-enum class DelayChainMode {
-  Generated,
-  Structural,
-};
-
 std::unique_ptr<::mlir::Pass> createCombCanonicalizePass();
+std::unique_ptr<::mlir::Pass> createSelectFoldPass();
 std::unique_ptr<::mlir::Pass> createInlineFunctionsPass();
 std::unique_ptr<::mlir::Pass> createFuseCombPass();
 std::unique_ptr<::mlir::Pass> createEliminateWiresPass();
-std::unique_ptr<::mlir::Pass>
-createRetimePipelinesPass(unsigned maxStages = 0,
-                          unsigned maxExtraCombOps = 32,
-                          unsigned maxCombDepth = 32,
-                          bool accumulateStats = false);
-std::unique_ptr<::mlir::Pass>
-createCombineDelayChainsPass(DelayChainMode mode = DelayChainMode::Generated,
-                             bool accumulateStats = false,
-                             bool cascadeRound = false);
-std::unique_ptr<::mlir::Pass>
-createPackStateLanesPass(unsigned maxWidth = 192);
-/// Phase runners shared with the unified StateOptimizePass. Defined next to
-/// the passes whose cores they drive.
-void runDelayChainMergeRound(::mlir::func::FuncOp function, bool cascadeRound,
-                             bool accumulateStats);
-void runDelayChainFormAndShare(::mlir::func::FuncOp function,
-                               bool accumulateStats);
-void runRetimePipelines(::mlir::func::FuncOp function, unsigned maxStages,
-                        unsigned maxExtraCombOps, unsigned maxCombDepth,
-                        bool accumulateStats);
-void runPackStateLanes(::mlir::func::FuncOp function, unsigned maxWidth);
-void runEliminateDeadState(::mlir::func::FuncOp function);
-/// Unified C++-only structural state optimization pipeline. Replaces the
-/// explicit merge -> canonicalize/CSE -> cascade-merge -> retime ->
-/// dead-state -> form/share-chains -> pack sequence in pycc with one
-/// func-level pass that runs the same phases in order.
-struct StateOptimizeTunables {
-  unsigned retimeMaxStages = 0;
-  unsigned retimeMaxExtraCombOps = 32;
-  unsigned retimeMaxCombDepth = 32;
-  unsigned packMaxWidth = 192; // 0 disables packing
-};
-std::unique_ptr<::mlir::Pass>
-createStateOptimizePass(const StateOptimizeTunables &tunables = {});
+std::unique_ptr<::mlir::Pass> createCombineDelayChainsPass();
+std::unique_ptr<::mlir::Pass> createRetimePipelinesPass();
 std::unique_ptr<::mlir::Pass> createPackI1RegsPass();
 /// After C++ state opt remaps identities, drop pyc.name values that are not
 /// in the runtime observation demand set (@probe source, trace fields, or
@@ -69,28 +33,34 @@ std::unique_ptr<::mlir::Pass> createCheckFlatTypesPass();
 std::unique_ptr<::mlir::Pass> createPrunePortsPass();
 std::unique_ptr<::mlir::Pass> createEliminateDeadStatePass();
 std::unique_ptr<::mlir::Pass> createEliminateDeadInstancesPass();
-std::unique_ptr<::mlir::Pass> createSLPPackWiresPass();
 std::unique_ptr<::mlir::Pass> createCheckLogicDepthPass(unsigned logicDepth);
 std::unique_ptr<::mlir::Pass> createCollectCompileStatsPass();
 std::unique_ptr<::mlir::Pass> createFlattenInstancesPass();
 /// C++ emit prep: sets module comb chunk size and runs member placement.
+/// C++ emit prep: sets module comb chunk size and runs member placement.
 /// Named values stay on the struct so probes and VCD sampling keep stable
 /// addresses. A trace codegen plan, when given, must name fields that exist.
 std::unique_ptr<::mlir::Pass>
-createCppPlacementPass(unsigned combChunkNodes,
+createCppPlacementPass(unsigned combChunkNodes = 0,
                        std::string traceCodegenPlanPath = {});
-std::unique_ptr<::mlir::Pass> createVectorUnrollPass();
 
-/// DFS-merge retiming: share the common register stages of each fork
-/// upstream and leave extra stages on the branch edge. See
-/// docs/reg_upstream_dfs_merge_plan.md.
-void runForkMergeRetime(::mlir::func::FuncOp function);
-std::unique_ptr<::mlir::Pass> createForkMergeRetimePass();
+/// Phase runners shared with the unified StateOptimizePass. Defined next to
+/// the passes whose cores they drive.
+void runRetimePipelines(::mlir::func::FuncOp function);
+/// Merge parallel register copies (same data, clock/reset/enable/init) into
+/// a single register.
+std::unique_ptr<::mlir::Pass> createMergeRegCopiesPass();
+void runDelayChainFormAndShare(::mlir::func::FuncOp function);
+void runEliminateDeadState(::mlir::func::FuncOp function);
+
+/// Unified C++-only structural state optimization pipeline: one func-level
+/// pass that runs the state rewrites in a fixed order.
+std::unique_ptr<::mlir::Pass> createStateOptimizePass();
 
 /// Analysis-only: tag each pyc.reg / scalar pyc.delay_line with
 /// `pyc.loop_id` (one loop per equivalent clock domain) plus function-level
-/// stats; the C++ emitter lowers each loop into one pyc::cpp::RegLoop<W> /
-/// DelayLoop<W> update loop.
+/// stats; the C++ emitter lowers each loop into one pyc::cpp::RegLoop /
+/// DelayLoop update loop.
 std::unique_ptr<::mlir::Pass> createStateLoopPartitionPass();
 
 } // namespace pyc

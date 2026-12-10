@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from .api_contract import collect_local_python_graph, nearest_project_root, scan_file
+from .data import Data
 from .diagnostics import render_diagnostic
 from .dsl import Module
 from .design import FRONTEND_CONTRACT, Design, DesignError, value_params_of
@@ -44,6 +45,7 @@ from .trace_dsl import (
     compute_trace_plan_from_artifacts,
     load_trace_config,
 )
+from .vector_lower import port_mlir_type
 
 
 def _default_top_name(src: Path) -> str:
@@ -184,12 +186,18 @@ def _compile_to_design(build: Any, *, top_name: str, jit_params: dict[str, objec
         from .v5 import _make_compiled_module, compile_cycle_aware
 
         circuit = compile_cycle_aware(build, name=top_name, eager=True, hierarchical=True, **jit_params)
+        # External black-box declarations registered on the circuit (pycircuit.ext).
+        ext_decls = getattr(circuit, "_ext_module_decls", None)
         existing = getattr(circuit, "_v5_design", None)
         if isinstance(existing, Design):
+            if ext_decls:
+                existing._ext_module_decls = ext_decls
             return existing
         cm = _make_compiled_module(build, circuit, top_name)
         design = Design(top=top_name)
         design.add(cm)
+        if ext_decls:
+            design._ext_module_decls = ext_decls
         return design
     try:
         design_obj = compile(build, name=top_name, **jit_params)
@@ -467,6 +475,11 @@ def _as_int_width(ty: str) -> int:
     return _port_info(ty).total_width
 
 
+def _packed_port_ty(ty: Any) -> str:
+    """Port ABI type: vector ports are emitted as one packed integer bus."""
+    return str(port_mlir_type(ty if isinstance(ty, Data) else Data.from_str(str(ty))))
+
+
 def _collect_build(mod: object, src: Path, args: argparse.Namespace) -> Module | Design:
     if not hasattr(mod, "build"):
         raise SystemExit(f"{src} must define a pyCircuit entrypoint: `@module def build(m: Circuit, ...)`")
@@ -520,15 +533,15 @@ def _top_iface(design: Module | Design) -> _TopIface:
         return _TopIface(
             sym=cm.sym_name,
             in_raw=list(cm.arg_names),
-            in_tys=list(cm.arg_types),
+            in_tys=[_packed_port_ty(t) for t in cm.arg_types],
             out_raw=list(cm.result_names),
-            out_tys=list(cm.result_types),
+            out_tys=[_packed_port_ty(t) for t in cm.result_types],
         )
 
     in_raw = [n for n, _ in getattr(design, "_args", [])]  # noqa: SLF001
-    in_tys = [sig.ty for _, sig in getattr(design, "_args", [])]  # noqa: SLF001
+    in_tys = [_packed_port_ty(sig.ty) for _, sig in getattr(design, "_args", [])]  # noqa: SLF001
     out_raw = [n for n, _ in getattr(design, "_results", [])]  # noqa: SLF001
-    out_tys = [sig.ty for _, sig in getattr(design, "_results", [])]  # noqa: SLF001
+    out_tys = [_packed_port_ty(sig.ty) for _, sig in getattr(design, "_results", [])]  # noqa: SLF001
     return _TopIface(sym=str(getattr(design, "name", "Top")), in_raw=in_raw, in_tys=in_tys, out_raw=out_raw, out_tys=out_tys)
 
 
@@ -543,9 +556,9 @@ def _top_iface_from_manifest(manifest: Mapping[str, Any]) -> _TopIface:
         if str(m.get("name", "")).strip() != top:
             continue
         in_raw = [str(x) for x in (m.get("arg_names") or [])]
-        in_tys = [str(x) for x in (m.get("arg_types") or [])]
+        in_tys = [_packed_port_ty(x) for x in (m.get("arg_types") or [])]
         out_raw = [str(x) for x in (m.get("result_names") or [])]
-        out_tys = [str(x) for x in (m.get("result_types") or [])]
+        out_tys = [_packed_port_ty(x) for x in (m.get("result_types") or [])]
         return _TopIface(sym=top, in_raw=in_raw, in_tys=in_tys, out_raw=out_raw, out_tys=out_tys)
     raise SystemExit(f"invalid project_manifest.json: top module {top!r} not found in modules list")
 
@@ -1401,9 +1414,9 @@ def _render_tb_cpp(
 
     if expects_pre_by:
         # In the generated C++ TB, combinational logic only updates when we call
-        # `dut.comb()`. For pre-step (TICK-OBS) sampling, ensure values reflect
+        # `dut.eval()`. For pre-step (TICK-OBS) sampling, ensure values reflect
         # the drives applied for this cycle before checking expectations.
-        lines.append("    dut.comb();\n")
+        lines.append("    dut.eval();\n")
         lines.append("    // Pre-step expects for this cycle.\n")
         lines.append("    switch (cyc) {\n")
         for cyc in sorted(expects_pre_by.keys()):
@@ -2035,27 +2048,10 @@ def _canonical_hash(payload: dict[str, Any]) -> str:
     return hashlib.sha256(blob).hexdigest()
 
 
-def _env_int(name: str) -> int | None:
-    raw = os.environ.get(name)
-    if raw is None or raw.strip() == "":
-        return None
-    try:
-        return int(raw.strip())
-    except ValueError:
-        raise SystemExit(f"{name} must be an integer, got: {raw!r}")
-
-
-def _env_flag(name: str, default: bool = False) -> bool:
-    raw = os.environ.get(name)
-    if raw is None:
-        return default
-    return raw.strip().lower() in {"1", "true", "yes", "on"}
-
-
-def _backend_build_flag_hashes(build_flags: dict[str, Any], *, cpp_flags: dict[str, Any]) -> tuple[str, str]:
+def _backend_build_flag_hashes(build_flags: dict[str, Any], *, cpp_pch: bool) -> tuple[str, str]:
     """Return shared-backend and C++-specific cache keys."""
     shared_hash = _canonical_hash(build_flags)
-    cpp_hash = _canonical_hash({**build_flags, **cpp_flags})
+    cpp_hash = _canonical_hash({**build_flags, "cpp_pch": bool(cpp_pch)})
     return shared_hash, cpp_hash
 
 
@@ -2248,6 +2244,14 @@ def _cmd_build(args: argparse.Namespace) -> int:
     src = Path(args.python_file).resolve()
     out_dir = Path(args.out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
+    requested_target = str(args.target)
+    eda_flow = str(getattr(args, "eda_flow", "none"))
+    if eda_flow != "none":
+        if requested_target not in {"verilog", "verilator", "both"}:
+            raise SystemExit(
+                f"--eda-flow {eda_flow} requires a Verilog-producing "
+                "--target (verilog, verilator, or both)"
+            )
 
     cache_path = out_dir / ".build_cache.json"
     cache = _load_json(cache_path) if cache_path.is_file() else {"module_hashes": {}}
@@ -2312,35 +2316,26 @@ def _cmd_build(args: argparse.Namespace) -> int:
     if int(args.logic_depth) <= 0:
         raise SystemExit("--logic-depth must be > 0")
     logic_depth = int(args.logic_depth)
-
-    # Parallel tick: pycc emits pyc::cpp::pyc_parallel_for dispatch over submodule
-    # tick parts; the thread count is resolved at run time from PYC_THREADS.
-    cpp_parallel_tick = bool(args.cpp_parallel_tick)
-    # Left unset unless the caller asks: pycc owns the default chunk size, and
-    # passing it explicitly would silently override it.
-    cpp_tick_chunk: int | None = None
-    if args.cpp_tick_chunk is not None:
-        cpp_tick_chunk = int(args.cpp_tick_chunk)
-        if cpp_tick_chunk <= 0:
-            raise SystemExit("--cpp-tick-chunk must be > 0")
-    cpp_tick_partition: str | None = (
-        str(args.cpp_tick_partition) if args.cpp_tick_partition is not None else None
-    )
-    cpp_flags = {
-        "cpp_pch": bool(args.cpp_pch),
-        "cpp_parallel_tick": cpp_parallel_tick,
-        "cpp_tick_chunk": cpp_tick_chunk,
-        "cpp_tick_partition": cpp_tick_partition,
-    }
+    target = requested_target
+    do_cpp = target in {"cpp", "both"}
+    emit_verilog = target in {"verilog", "verilator", "both"}
+    build_verilator = target in {"verilator", "both"}
+    needs_testbench = do_cpp or build_verilator
+    if not needs_testbench:
+        manifest.pop("testbench", None)
+    if not build_verilator:
+        manifest.pop("verilator_manifest", None)
+        manifest.pop("verilator_binary", None)
+    if eda_flow == "none":
+        manifest.pop("eda", None)
+    else:
+        manifest["eda"] = {}
 
     device_cpp_root = out_dir / "device" / "cpp"
     device_v_root = out_dir / "device" / "verilog"
     device_cpp_root.mkdir(parents=True, exist_ok=True)
     device_v_root.mkdir(parents=True, exist_ok=True)
 
-    target = str(args.target)
-    do_cpp = target in {"cpp", "both"}
-    do_v = target in {"verilator", "both"}
     pycc_build_profile = "dev-fast" if str(args.profile) == "dev" else "release"
     pycc_hard_hierarchy_flags = [
         f"--build-profile={pycc_build_profile}",
@@ -2359,9 +2354,15 @@ def _cmd_build(args: argparse.Namespace) -> int:
         "tb_schedule_mode": str(args.tb_schedule_mode),
         "frontend_contract": FRONTEND_CONTRACT,
     }
-    cpp_build_flags = {**build_flags, **cpp_flags}
+    cpp_build_flags = {
+        **build_flags,
+        "cpp_pch": bool(args.cpp_pch),
+        "cpp_shard_max_ast_nodes": int(args.cpp_shard_max_ast_nodes),
+        "cpp_shard_threshold_lines": int(args.cpp_shard_threshold_lines),
+        "cpp_shard_threshold_bytes": int(args.cpp_shard_threshold_bytes),
+    }
     build_flags_hash, cpp_build_flags_hash = _backend_build_flag_hashes(
-        build_flags, cpp_flags=cpp_flags
+        build_flags, cpp_pch=bool(args.cpp_pch)
     )
     same_flags = str(cache.get("build_flags_hash", "")) == build_flags_hash
     cpp_same_flags = str(cache.get("cpp_build_flags_hash", "")) == cpp_build_flags_hash
@@ -2428,17 +2429,6 @@ def _cmd_build(args: argparse.Namespace) -> int:
             except TraceConfigError as e:
                 raise SystemExit(f"trace config error: {e}") from e
 
-    tb_probes = TbProbes.from_probe_manifest(probe_manifest_obj)
-    tb_name, tb_payload_json = _collect_testbench_payload(
-        mod,
-        iface,
-        trace_plan=trace_plan,
-        tb_probes=tb_probes,
-        tb_schedule_mode=str(args.tb_schedule_mode),
-        tb_schedule_dir=out_dir / "tb",
-    )
-    tb_pyc_path = _emit_testbench_pyc_file(out_dir=out_dir, tb_name=tb_name, payload_json=tb_payload_json)
-    manifest["testbench"] = {"name": tb_name, "pyc": str(tb_pyc_path.relative_to(out_dir))}
     if trace_plan is not None:
         trace_path = out_dir / "trace_plan.json"
         _save_json(trace_path, trace_plan.as_dict())
@@ -2455,8 +2445,32 @@ def _cmd_build(args: argparse.Namespace) -> int:
             trace_codegen_plan_path.relative_to(out_dir)
         )
 
-    tb_cpp_out = out_dir / "tb" / f"{tb_name}.cpp"
-    tb_sv_out = out_dir / "tb" / f"{tb_name}.sv"
+    tb_name: str | None = None
+    tb_pyc_path: Path | None = None
+    tb_cpp_out: Path | None = None
+    tb_sv_out: Path | None = None
+    if needs_testbench:
+        tb_probes = TbProbes.from_probe_manifest(probe_manifest_obj)
+        tb_name, tb_payload_json = _collect_testbench_payload(
+            mod,
+            iface,
+            trace_plan=trace_plan,
+            tb_probes=tb_probes,
+            tb_schedule_mode=str(args.tb_schedule_mode),
+            tb_schedule_dir=out_dir / "tb",
+        )
+        tb_pyc_path = _emit_testbench_pyc_file(
+            out_dir=out_dir,
+            tb_name=tb_name,
+            payload_json=tb_payload_json,
+        )
+        manifest["testbench"] = {
+            "name": tb_name,
+            "pyc": str(tb_pyc_path.relative_to(out_dir)),
+        }
+        tb_cpp_out = out_dir / "tb" / f"{tb_name}.cpp"
+        tb_sv_out = out_dir / "tb" / f"{tb_name}.sv"
+
     for sym in sorted(module_paths.keys()):
         mp = module_paths[sym]
         h = _module_hash(mp)
@@ -2510,21 +2524,16 @@ def _cmd_build(args: argparse.Namespace) -> int:
                 "--out-dir",
                 str(cpp_out_dir),
                 "--cpp-split=module",
+                f"--cpp-shard-max-ast-nodes={args.cpp_shard_max_ast_nodes}",
+                f"--cpp-shard-threshold-lines={args.cpp_shard_threshold_lines}",
+                f"--cpp-shard-threshold-bytes={args.cpp_shard_threshold_bytes}",
                 "--probe-plan",
                 str(probe_plan_path),
-                "--observe-named",
-                "demand",
                 *trace_codegen_args,
                 f"--logic-depth={logic_depth}",
             ]
             if args.cpp_pch:
                 cpp_args.append("--cpp-pch")
-            if cpp_parallel_tick:
-                cpp_args.append("--cpp-parallel-tick")
-            if cpp_tick_chunk is not None:
-                cpp_args.append(f"--cpp-tick-chunk={cpp_tick_chunk}")
-            if cpp_tick_partition is not None:
-                cpp_args.append(f"--cpp-tick-partition={cpp_tick_partition}")
             pycc_jobs.append(
                 (
                     f"cpp:{sym}",
@@ -2535,7 +2544,7 @@ def _cmd_build(args: argparse.Namespace) -> int:
         verilog_out_dir = device_v_root / sym
         verilog_ready = verilog_out_dir.is_dir() and any(verilog_out_dir.glob("*.v"))
         verilog_unchanged = same_flags and old_hashes.get(verilog_key) == h
-        if do_v and not (verilog_unchanged and verilog_ready):
+        if emit_verilog and not (verilog_unchanged and verilog_ready):
             verilog_out_dir.mkdir(parents=True, exist_ok=True)
             pycc_jobs.append(
                 (
@@ -2553,6 +2562,7 @@ def _cmd_build(args: argparse.Namespace) -> int:
             )
 
     if do_cpp:
+        assert tb_name is not None and tb_pyc_path is not None and tb_cpp_out is not None
         tb_key = f"tb:{tb_name}"
         tb_hash = _module_hash(tb_pyc_path)
         module_hashes[tb_key] = tb_hash
@@ -2564,7 +2574,8 @@ def _cmd_build(args: argparse.Namespace) -> int:
                     [str(pycc), str(tb_pyc_path), *pycc_hard_hierarchy_flags, "-cpp", str(tb_cpp_out)],
                 )
             )
-    if do_v:
+    if build_verilator:
+        assert tb_name is not None and tb_pyc_path is not None and tb_sv_out is not None
         tb_key = f"tb:{tb_name}"
         tb_hash = module_hashes.get(tb_key) or _module_hash(tb_pyc_path)
         module_hashes[tb_key] = tb_hash
@@ -2583,7 +2594,50 @@ def _cmd_build(args: argparse.Namespace) -> int:
             for fut in as_completed(futs):
                 _ = fut.result()
 
+    if eda_flow != "none":
+        from .eda import EdaError, run_eda_flow
+        from .ext import discover_ext_sources
+
+        generated_verilog = sorted(
+            path for path in device_v_root.rglob("*.v") if path.is_file()
+        )
+        # External-module user Verilog (pycircuit.ext) joins the generated sources.
+        _, _, ext_verilog, _ = discover_ext_sources([src.parent])
+        generated_verilog.extend(ext_verilog)
+        try:
+            eda_result = run_eda_flow(
+                eda_flow,
+                top=str(manifest["top"]),
+                verilog_files=generated_verilog,
+                build_dir=out_dir,
+                options={
+                    "sdc": args.eda_sdc,
+                    "config": args.eda_config,
+                    "runner": args.eda_runner,
+                    "host": args.eda_host,
+                    "ssh_config": args.eda_ssh_config,
+                    "identity_file": args.eda_identity_file,
+                    "lib_variant": args.eda_lib_variant,
+                    "sdc_style": args.eda_sdc_style,
+                },
+            )
+        except EdaError as exc:
+            raise SystemExit(f"EDA flow {eda_flow!r} failed: {exc}") from exc
+        manifest.setdefault("eda", {})[eda_flow] = eda_result.as_manifest(
+            relative_to=out_dir
+        )
+        _save_json(manifest_path, manifest)
+        if not eda_result.success:
+            evidence = eda_result.log or eda_result.result_dir
+            suffix = f"; evidence: {evidence}" if evidence is not None else ""
+            raise SystemExit(
+                f"EDA flow {eda_flow!r} failed with exit code "
+                f"{eda_result.exit_code}{suffix}"
+            )
+        print(f"EDA {eda_flow} netlist: {eda_result.netlist}")
+
     if do_cpp:
+        assert tb_cpp_out is not None
         cpp_sources = _gather_cpp_sources(device_cpp_root)
         if not cpp_sources:
             raise SystemExit("build(cpp): no generated C++ sources found")
@@ -2613,6 +2667,20 @@ def _cmd_build(args: argparse.Namespace) -> int:
             "cxx_standard": "c++17",
             "profile": str(args.profile),
         }
+        # External-module user sources (pycircuit.ext): link [backends.cpp] files
+        # and add the user header directories to the include path.
+        from .ext import discover_ext_sources
+
+        ext_sources, ext_header_dirs, _, _ = discover_ext_sources([src.parent])
+        from .ext_verilator import generate_all
+
+        vl_sources, vl_dirs = generate_all([src.parent], out_dir)
+        ext_sources = [*ext_sources, *vl_sources]
+        if ext_sources:
+            build_manifest["ext_sources"] = [str(p) for p in ext_sources]
+        for d in [*ext_header_dirs, *vl_dirs]:
+            if str(d) not in include_dirs:
+                include_dirs.append(str(d))
         if args.cpp_pch:
             # Collect device hpp headers flagged for PCH across all module manifests.
             seen: set[str] = set()
@@ -2678,18 +2746,13 @@ def _cmd_build(args: argparse.Namespace) -> int:
         subprocess.run(cmake_cmd, check=True)
         subprocess.run(["cmake", "--build", str(cmake_build), "-j", str(jobs)], check=True)
         manifest["cpp_executable"] = str(cmake_build / "pyc_tb")
-        manifest["cpp_parallel_tick"] = cpp_parallel_tick
-        manifest["cpp_tick_chunk"] = cpp_tick_chunk
-        manifest["cpp_tick_partition"] = cpp_tick_partition
-        if cpp_parallel_tick:
-            print(
-                "parallel tick enabled: run with PYC_THREADS=<n> to select the thread pool size "
-                "(PYC_THREADS=1 degrades to sequential; PYC_TP_STATS=1 prints per-thread load)"
-            )
 
-    if do_v:
+    if build_verilator:
+        assert tb_name is not None and tb_sv_out is not None
         if not tb_sv_out.is_file():
             raise SystemExit(f"build(verilator): missing generated TB SV source: {tb_sv_out}")
+        from .ext import discover_ext_sources
+
         prim_file: Path | None = None
         verilog_module_sources: list[str] = []
         for p in sorted(device_v_root.rglob("*.v")):
@@ -2702,13 +2765,16 @@ def _cmd_build(args: argparse.Namespace) -> int:
             verilog_module_sources.append(str(p))
         if not verilog_module_sources:
             raise SystemExit("build(verilator): no generated Verilog sources found")
+        # External-module user Verilog (pycircuit.ext) joins the generated sources.
+        _, _, ext_verilog, ext_verilog_dirs = discover_ext_sources([src.parent])
+        verilog_module_sources.extend(str(p) for p in ext_verilog)
         verilog_sources = ([str(prim_file)] if prim_file is not None else []) + verilog_module_sources
         verilog_manifest = {
             "version": 1,
             "top": tb_name,
             "tb_sv": str(tb_sv_out),
             "sources": verilog_sources,
-            "include_dirs": [str(device_v_root)],
+            "include_dirs": [str(device_v_root), *[str(d) for d in ext_verilog_dirs]],
         }
         sim_manifest = out_dir / "verilator_manifest.json"
         _save_json(sim_manifest, verilog_manifest)
@@ -2812,6 +2878,8 @@ def _cmd_sidecar_verify(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    from .eda import available_eda_flows
+
     p = argparse.ArgumentParser(prog="pycircuit")
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -2895,9 +2963,9 @@ def main(argv: list[str] | None = None) -> int:
     build.add_argument("--profile", choices=["dev", "release"], default="release", help="C++ build profile")
     build.add_argument(
         "--target",
-        choices=["cpp", "verilator", "both"],
+        choices=["cpp", "verilog", "verilator", "both"],
         default="both",
-        help="Backend targets to generate/build",
+        help="Backend targets to generate/build; verilog emits device RTL without requiring a testbench",
     )
     build.add_argument("--logic-depth", type=int, default=32, help="Max combinational logic depth for pycc")
     build.add_argument(
@@ -2906,25 +2974,22 @@ def main(argv: list[str] | None = None) -> int:
         help="Precompile device module hpp headers in generated CMake build",
     )
     build.add_argument(
-        "--cpp-parallel-tick",
-        action="store_true",
-        default=_env_flag("PYC_CPP_PARALLEL_TICK"),
-        help=(
-            "Dispatch submodule tick parts through the runtime thread pool "
-            "(env PYC_CPP_PARALLEL_TICK; runtime thread count comes from PYC_THREADS)"
-        ),
-    )
-    build.add_argument(
-        "--cpp-tick-chunk",
+        "--cpp-shard-max-ast-nodes",
         type=int,
-        default=_env_int("PYC_CPP_TICK_CHUNK"),
-        help="Submodule instances per tick helper part (omit to keep pycc's default; smaller = finer parallel grain)",
+        default=2000,
+        help="Chunk large eval/comb bodies into helper methods (AST-node budget per chunk; 0 disables chunking).",
     )
     build.add_argument(
-        "--cpp-tick-partition",
-        choices=["uniform", "weighted"],
-        default=os.environ.get("PYC_CPP_TICK_PARTITION"),
-        help="Tick part boundary policy: uniform stride or weighted min-max DP (omit to keep pycc's default)",
+        "--cpp-shard-threshold-lines",
+        type=int,
+        default=120000,
+        help="Shard oversized C++ module sources when generated line count exceeds this threshold.",
+    )
+    build.add_argument(
+        "--cpp-shard-threshold-bytes",
+        type=int,
+        default=4194304,
+        help="Shard oversized C++ module sources when generated byte count exceeds this threshold.",
     )
     build.add_argument(
         "--trace-config",
@@ -2947,6 +3012,54 @@ def main(argv: list[str] | None = None) -> int:
         action="append",
         default=[],
         help="Argument passed to the Verilator binary when --run-verilator is set (repeatable).",
+    )
+    build.add_argument(
+        "--eda-flow",
+        choices=["none", *available_eda_flows()],
+        default="none",
+        help="Optional post-Verilog EDA flow (default: none).",
+    )
+    build.add_argument(
+        "--eda-sdc",
+        default=None,
+        help="Optional XingTian SDC override.",
+    )
+    build.add_argument(
+        "--eda-config",
+        default=None,
+        help="Backend-local JSON config (default: $PWD/eda/<flow>/config.local.json).",
+    )
+    build.add_argument(
+        "--eda-runner",
+        default=None,
+        help="Optional XingTian runner override (or set PYC_XINGTIAN_RUNNER).",
+    )
+    build.add_argument(
+        "--eda-host",
+        default=None,
+        help="SSH host or alias override for XingTian (otherwise read from config).",
+    )
+    build.add_argument(
+        "--eda-ssh-config",
+        default=None,
+        help="Optional local OpenSSH config used only by the XingTian runner.",
+    )
+    build.add_argument(
+        "--eda-identity-file",
+        default=None,
+        help="Optional local private-key path; never copied into build artifacts.",
+    )
+    build.add_argument(
+        "--eda-lib-variant",
+        choices=["6t", "asap7", "7p5t"],
+        default="6t",
+        help="XingTian standard-cell library variant.",
+    )
+    build.add_argument(
+        "--eda-sdc-style",
+        choices=["native", "dc"],
+        default="native",
+        help="XingTian SDC dialect.",
     )
     build.set_defaults(fn=_cmd_build)
 

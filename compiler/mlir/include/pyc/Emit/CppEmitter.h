@@ -66,43 +66,22 @@ struct CppEmitterOptions {
     Module,
   };
 
-  /// Default comb/eval chunk size (pycc placement pass and emitter both use this).
-  static constexpr unsigned kDefaultCombChunkNodes = 256;
-
   SplitMode splitMode = SplitMode::None;
   unsigned shardThresholdLines = 120000;
   unsigned shardThresholdBytes = 4 * 1024 * 1024;
   // Chunk full-topology eval bodies to avoid mega-functions that are expensive
-  // for downstream C++ compilers.
-  unsigned evalTopoChunkNodes = kDefaultCombChunkNodes;
+  // for downstream C++ compilers. 0 disables chunking; the default policy is
+  // owned by the frontend CLI, which always passes an explicit value.
+  unsigned evalTopoChunkNodes = 0;
   // Chunk fused comb helpers to avoid single mega-functions that dominate
-  // downstream C++ TU cost even after file sharding.
-  unsigned combChunkNodes = kDefaultCombChunkNodes;
+  // downstream C++ TU cost even after file sharding. 0 disables chunking.
+  unsigned combChunkNodes = 0;
+  // Sibling-instance parallelism (1 = serial and byte-identical to the serial
+  // emitter, 0 = one worker per hardware core capped at the max fork width,
+  // N >= 2 = fork the independent instances of one stage onto an N-way
+  // persistent pool).
+  unsigned parallelInstances = 1;
   std::string probePlanPath{};
-  /// Dispatch submodule tick helper parts through the runtime thread pool
-  /// (pyc_thread_pool.hpp). Parts touch disjoint SimObjects (parent wires are
-  /// read-only during tick), so the fork-join is race-free; the actual thread
-  /// count is resolved at runtime via PYC_THREADS / pyc_set_threads().
-  bool parallelTick = false;
-  /// Submodule instances per tick helper part (default 256). Smaller chunks
-  /// give a finer parallel grain when parallelTick is enabled; the value also
-  /// controls tick TU sharding granularity for --cpp-split=module.
-  unsigned tickChunkInstances = 256;
-  /// Tick part boundary policy with parallelTick: "uniform" keeps the
-  /// fixed-stride chunking; "weighted" keeps the same part count but places
-  /// boundaries via a min-max DP over p2sim-style static instance weights
-  /// (tick weight = state arms + per-instance propagation cost; instances
-  /// roll up their callee's weight recursively).
-  std::string tickPartition = "uniform";
-  /// Gate the generated tick_commit's local reg/delay-line walk behind a
-  /// module-level `_pyc_commit_needed` flag. Modules on a single unique clock
-  /// (fastEdge) set it on rising/unchanged tick_compute and leave it clear on
-  /// a falling edge, where every local reg/delay-line already has pending==0
-  /// and the walk was provably a no-op. Sub-module recursion and clocked
-  /// fifo/mem/cdc primitives keep their unconditional tick_commit: they
-  /// maintain their own edge state. On by default on this line; pass
-  /// --no-fall-commit-gate for the old A/B comparison.
-  bool fallCommitGate = true;
 };
 
 ::mlir::LogicalResult emitCpp(::mlir::ModuleOp module, ::llvm::raw_ostream &os,
@@ -110,6 +89,11 @@ struct CppEmitterOptions {
 
 ::mlir::LogicalResult emitCppFunc(::mlir::ModuleOp module, ::mlir::func::FuncOp f, ::llvm::raw_ostream &os,
                                   const CppEmitterOptions &opts = {});
+
+/// Resolve the --cpp-parallel-instances flag: 0 = auto (one worker per
+/// hardware core, capped at the max fork width), 1 = serial, N >= 2 = fixed
+/// N-way pool.
+unsigned resolveCppParallelInstances(unsigned flag);
 
 // ---------------------------------------------------------------------------
 // Placement readers used by the emitter

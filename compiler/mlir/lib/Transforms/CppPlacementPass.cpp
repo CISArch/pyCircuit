@@ -49,21 +49,10 @@ static std::string methodForCombPart(unsigned combIdx, unsigned partIdx, bool ha
 
 // Approximate register / transfer cost used when scoring live wires and cuts.
 // Wider integers cost more (ceil(width/64) limbs) so cuts prefer thinner values.
-// Vectors cost proportionally to element count × element width, since a
-// crossing vector value copies the whole nested Vec across the cut.
 static uint64_t placementWeight(Value v) {
   Type ty = v.getType();
   if (auto intTy = dyn_cast<IntegerType>(ty))
     return 1 + (intTy.getWidth() + 63) / 64;
-  if (auto vecTy = dyn_cast<VectorType>(ty)) {
-    uint64_t elems = 1;
-    for (unsigned dim : vecTy.getShape())
-      elems *= dim;
-    uint64_t elemWeight = 1;
-    if (auto elemIntTy = dyn_cast<IntegerType>(vecTy.getElementType()))
-      elemWeight = 1 + (elemIntTy.getWidth() + 63) / 64;
-    return elems * elemWeight;
-  }
   return 1;
 }
 
@@ -379,7 +368,7 @@ static void assignCombOpMethods(pyc::CombOp comb, unsigned combIdx, unsigned com
   }
 
   // Small combs stay in one method: eval_comb_N.
-  const bool chunk = combOps.size() > combChunkNodes;
+  const bool chunk = combChunkNodes > 0 && combOps.size() > combChunkNodes;
   if (!chunk) {
     std::string m = methodForCombPart(combIdx, 0, false);
     for (Operation *op : combOps) {
@@ -512,7 +501,7 @@ static bool pinToStruct(Value v) {
   if (isa<pyc::CombOp>(def))
     return true;
   if (isa<pyc::RegOp, pyc::DelayLineOp, pyc::InstanceOp, pyc::FifoOp,
-          pyc::ByteMemOp, pyc::SyncMemOp, pyc::SyncMemDPOp, pyc::AsyncFifoOp,
+          pyc::AsyncMemNMOp, pyc::SyncMemNMOp, pyc::AsyncFifoOp,
           pyc::CdcSyncOp>(def))
     return true;
 
@@ -681,10 +670,13 @@ runCppMemberPlacement(func::FuncOp f, unsigned combChunkNodes,
     }
   });
 
-  // Phase D: a top-level wire/alias that only mirrors another top-level value
-  // shares that value's member instead of copying it on every comb pass.
+  // Phase D: mirror wires/aliases share the source member instead of copying
+  // it, except trace-selected fields, which keep a dedicated member.
   f.walk([&](Operation *op) {
     if (!isa<pyc::WireOp, pyc::AliasOp>(op) || op->getParentOfType<pyc::CombOp>())
+      return;
+    if (auto name = op->getAttrOfType<StringAttr>("pyc.name");
+        name && traceSelectedFields.contains(name.getValue()))
       return;
     Value v = op->getResult(0);
     Value src = aliasSource(v);
@@ -755,7 +747,7 @@ struct CppPlacementPass
     : public PassWrapper<CppPlacementPass, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(CppPlacementPass)
 
-  CppPlacementPass(unsigned chunkNodes = CppEmitterOptions::kDefaultCombChunkNodes,
+  CppPlacementPass(unsigned chunkNodes = 0,
                    std::string planPath = {})
       : combChunkNodes(chunkNodes), traceCodegenPlanPath(std::move(planPath)) {}
 
@@ -767,10 +759,8 @@ struct CppPlacementPass
 
   void runOnOperation() override {
     ModuleOp module = getOperation();
-    if (combChunkNodes == 0) {
-      module.emitError("pyc-cpp-placement requires combChunkNodes > 0");
-      return signalPassFailure();
-    }
+    // combChunkNodes == 0 is a legal configuration: chunking disabled. Every
+    // comb stays a single method and the module attr records the policy.
     setModuleCombChunkNodes(module, combChunkNodes);
 
     ObservationPlans plans;

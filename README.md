@@ -13,7 +13,7 @@
 pyCircuit is a Python-based hardware construction DSL that compiles Python
 modules to an MLIR hardware dialect and emits:
 
-- **C++ functional simulation** (module instances become SimObjects with `tick()` / `transfer()`)
+- **C++ functional simulation** (module instances become SimObjects with `tick_sample()` / `tick_commit()`)
 - **Verilog** (RTL integration + Verilator)
 
 pyc4.0 is a hard-break release focused on **ultra-large designs**, scalable DFX,
@@ -22,7 +22,7 @@ and strict IR legality gates.
 ## Key features (pyc4.0)
 
 - **Hierarchy-preserving `@module` boundaries** (1:1 with simulation objects)
-- **Two-phase cycle model**: `tick()` then `transfer()`
+- **Two-phase cycle model**: `tick_sample()` then `tick_commit()`
 - **Gate-first compiler**: static-hardware IR legality, comb-cycle checks, logic-depth propagation
 - **Structured interfaces** via `spec` (Bundle/Struct/Signature) with deterministic flattening
 - **Integrated `@testbench`** flow (device + TB compiled together)
@@ -104,6 +104,48 @@ python3 -m pycircuit.cli build \
   --target both \
   --jobs 8
 ```
+
+Emit device RTL without requiring a testbench:
+
+```bash
+PYTHONPATH=compiler/frontend \
+  PYC_TOOLCHAIN_ROOT=.pycircuit_out/toolchain/install \
+python3 -m pycircuit.cli build \
+  designs/examples/counter/counter.py \
+  --out-dir /tmp/pyc_counter_rtl \
+  --target verilog
+```
+
+An optional XingTian post-Verilog flow can run remote logic synthesis after all
+normal MLIR gates pass:
+
+```bash
+python3 -m pycircuit.cli build design.py \
+  --out-dir build/design \
+  --target verilog \
+  --eda-flow xingtian
+```
+
+Machine-local SDC and SSH paths can be stored in the Git-ignored
+`eda/xingtian/config.local.json`. Public backend documentation, templates,
+scripts, tests, and examples live under `eda/<backend>/`; private credentials
+and generated results remain ignored. See `eda/README.md` and
+`docs/PIPELINE.md`.
+
+For open 45 nm research synthesis, install the pinned Nangate45 Liberty and
+select the local Yosys/ABC adapter:
+
+```bash
+./eda/nangate45/scripts/setup.sh
+cp eda/nangate45/config.example.json eda/nangate45/config.local.json
+python3 -m pycircuit.cli build designs/examples/counter/counter.py \
+  --out-dir eda/nangate45/build/counter \
+  --target verilog \
+  --param width=8 \
+  --eda-flow nangate45
+```
+
+Nangate45 is non-manufacturable and intended for research/flow bring-up.
 
 For more end-to-end commands, see `docs/QUICKSTART.md`.
 

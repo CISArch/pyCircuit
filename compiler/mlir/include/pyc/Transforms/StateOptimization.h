@@ -23,15 +23,6 @@ inline void setI64Attr(mlir::Operation *op, llvm::StringRef name,
                         mlir::IntegerType::get(op->getContext(), 64), value));
 }
 
-inline void setAccumI64Attr(mlir::Operation *op, llvm::StringRef name,
-                            std::int64_t value, bool accumulate = true) {
-  if (accumulate) {
-    if (auto old = op->getAttrOfType<mlir::IntegerAttr>(name))
-      value += old.getInt();
-  }
-  setI64Attr(op, name, value);
-}
-
 inline std::int64_t getI64Attr(mlir::Operation *op, llvm::StringRef name,
                                std::int64_t fallback = 0) {
   if (auto attr = op->getAttrOfType<mlir::IntegerAttr>(name))
@@ -45,9 +36,6 @@ bool isStatefulConsumer(mlir::Operation *op);
 
 /// Semantic hash of a value (resolved through aliases; constants by literal).
 std::size_t semanticValueHash(mlir::Value value);
-
-std::optional<DelayChainMode> parseDelayChainMode(llvm::StringRef value);
-llvm::StringRef stringifyDelayChainMode(DelayChainMode mode);
 
 bool isCycleBalanceGenerated(mlir::Operation *op);
 bool shouldKeepStateOptimization(mlir::Operation *op);
@@ -83,9 +71,6 @@ void remapStateOpIdentity(mlir::OpBuilder &builder, mlir::Operation *oldState,
 mlir::Value stripStateAliases(mlir::Value value);
 bool equivalentStateValue(mlir::Value lhs, mlir::Value rhs);
 
-bool isStateOptimizationCandidate(pyc::RegOp reg, DelayChainMode mode);
-bool isTransparentChainAlias(pyc::AliasOp alias, DelayChainMode mode);
-
 struct StateChainLink {
   pyc::RegOp predecessor;
   llvm::SmallVector<pyc::AliasOp> aliasesFromConsumerToProducer;
@@ -93,16 +78,12 @@ struct StateChainLink {
 
 /// Match a proven serial state chain: `consumer.next` reaches `keyReg`'s q
 /// only through transparent aliases, with equivalent clock/reset/enable/init.
-/// Read-only fanout off intermediate stages is allowed (mode permitting);
-/// the rewrite turns it into fixed-depth delay taps.
+/// Read-only fanout off intermediate stages is allowed; the rewrite turns it
+/// into fixed-depth delay taps.
 std::optional<StateChainLink>
-matchStateChainPredecessor(pyc::RegOp consumer, pyc::RegOp keyReg,
-                           DelayChainMode mode,
-                           bool allowReadOnlyFanout = false);
+matchStateChainPredecessor(pyc::RegOp consumer, pyc::RegOp keyReg);
 
-bool equivalentRegisterState(pyc::RegOp lhs, pyc::RegOp rhs);
 bool equivalentDelayLineState(pyc::DelayLineOp lhs, pyc::DelayLineOp rhs);
-std::size_t registerStateHash(pyc::RegOp reg);
 std::size_t delayLineStateHash(pyc::DelayLineOp delay);
 
 /// Attribute names used to carry lazy probe metadata on IR.
