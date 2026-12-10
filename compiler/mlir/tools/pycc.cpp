@@ -2397,8 +2397,6 @@ int main(int argc, char **argv) {
   }
   pm.addPass(pyc::createCheckFrontendContractPass());
   pm.addPass(pyc::createInlineFunctionsPass());
-  if (wantFlatten)
-    pm.addPass(pyc::createFlattenInstancesPass());
   pm.addPass(pyc::createCheckHierarchyDisciplinePass());
   pm.addPass(createSymbolDCEPass());
   if (inlineDecision.enableInline)
@@ -2423,6 +2421,11 @@ int main(int argc, char **argv) {
   pm.addNestedPass<func::FuncOp>(pyc::createCombCanonicalizePass());
   pm.addPass(pyc::createCheckClockDomainsPass());
   pm.addNestedPass<func::FuncOp>(pyc::createPackI1RegsPass());
+  // Flatten after the semantic state rewrites and retiming so those passes see
+  // module boundaries, but before loop ids / schedules / placement so those
+  // emission-time annotations are built on the flattened IR.
+  if (wantFlatten)
+    pm.addPass(pyc::createFlattenInstancesPass());
   // Loop partition runs after all state rewrites so loops cover the final
   // state set; the C++ emitter reads the ids. fuse-comb only hoists state,
   // keeping its relative order.
