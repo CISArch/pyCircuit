@@ -163,6 +163,12 @@ static llvm::cl::opt<unsigned> cppParallelInstances(
                    "enable it when the run has spare CPUs)"),
     llvm::cl::init(1));
 
+static llvm::cl::opt<std::string> cppBranchlessPoll(
+    "cpp-branchless-poll",
+    llvm::cl::desc("Emit branchless change polls in the generated C++ model: "
+                   "off|tick|publish|all (off keeps the guarded compare-then-assign form)"),
+    llvm::cl::init("off"));
+
 static llvm::cl::opt<std::string> cppManifestPath(
     "cpp-manifest",
     llvm::cl::desc("C++ compile manifest path (default: <out-dir>/cpp_compile_manifest.json)"),
@@ -2127,6 +2133,24 @@ static LogicalResult writeProfileJson(llvm::StringRef outPath, const llvm::json:
   return writeFile(outPath, buf);
 }
 
+static bool applyCppBranchlessPoll(pyc::CppEmitterOptions &opts) {
+  using Mode = pyc::CppEmitterOptions::BranchlessPollMode;
+  if (cppBranchlessPoll == "off")
+    opts.branchlessPoll = Mode::Off;
+  else if (cppBranchlessPoll == "tick")
+    opts.branchlessPoll = Mode::Tick;
+  else if (cppBranchlessPoll == "publish")
+    opts.branchlessPoll = Mode::Publish;
+  else if (cppBranchlessPoll == "all")
+    opts.branchlessPoll = Mode::All;
+  else {
+    llvm::errs() << "error: unknown --cpp-branchless-poll mode: "
+                 << cppBranchlessPoll << " (expected: off|tick|publish|all)\n";
+    return false;
+  }
+  return true;
+}
+
 int main(int argc, char **argv) {
   llvm::InitLLVM y(argc, argv);
   llvm::cl::ParseCommandLineOptions(argc, argv, "pycc\n");
@@ -2707,6 +2731,8 @@ int main(int argc, char **argv) {
       pyc::CppEmitterOptions cppEmitOpts;
       cppEmitOpts.probePlanPath = probePlanPath;
       cppEmitOpts.parallelInstances = cppParallelInstances;
+      if (!applyCppBranchlessPoll(cppEmitOpts))
+        return 1;
 
       // Collect direct dependencies per module for header includes.
       llvm::StringMap<llvm::SmallVector<std::string>> deps;
@@ -3067,6 +3093,8 @@ int main(int argc, char **argv) {
     pyc::CppEmitterOptions cppEmitOpts;
     cppEmitOpts.probePlanPath = probePlanPath;
     cppEmitOpts.parallelInstances = cppParallelInstances;
+    if (!applyCppBranchlessPoll(cppEmitOpts))
+      return 1;
     if (failed(pyc::emitCpp(*module, os, cppEmitOpts)))
       return 1;
     if (failed(writeSingleOutputStats()))

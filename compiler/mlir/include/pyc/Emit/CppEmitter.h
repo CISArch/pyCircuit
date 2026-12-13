@@ -66,6 +66,15 @@ struct CppEmitterOptions {
     Module,
   };
 
+  // Branchless rewrite of the compare-then-assign change polls emitted for
+  // change-driven scheduling. Off keeps the legacy guarded emission.
+  enum class BranchlessPollMode {
+    Off,
+    Tick,
+    Publish,
+    All,
+  };
+
   SplitMode splitMode = SplitMode::None;
   unsigned shardThresholdLines = 120000;
   unsigned shardThresholdBytes = 4 * 1024 * 1024;
@@ -82,6 +91,16 @@ struct CppEmitterOptions {
   // persistent pool).
   unsigned parallelInstances = 1;
   std::string probePlanPath{};
+  BranchlessPollMode branchlessPoll = BranchlessPollMode::Off;
+
+  bool branchlessTickPoll() const {
+    return branchlessPoll == BranchlessPollMode::Tick ||
+           branchlessPoll == BranchlessPollMode::All;
+  }
+  bool branchlessPublish() const {
+    return branchlessPoll == BranchlessPollMode::Publish ||
+           branchlessPoll == BranchlessPollMode::All;
+  }
 };
 
 ::mlir::LogicalResult emitCpp(::mlir::ModuleOp module, ::llvm::raw_ostream &os,
