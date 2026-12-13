@@ -62,7 +62,11 @@ struct PackI1RegsPass : public PassWrapper<PackI1RegsPass, OperationPass<func::F
     auto sameKey = [&](pyc::RegOp r) -> bool {
       if (runRegs.empty())
         return true;
-      return r.getClk() == runClk && r.getRst() == runRst && r.getEn() == runEn;
+      // Packing across original modules would fuse state that loop grouping
+      // keeps apart, so the pack key includes the flatten origin.
+      return r.getClk() == runClk && r.getRst() == runRst &&
+             r.getEn() == runEn &&
+             sameStateOrigin(r.getOperation(), runRegs.front().getOperation());
     };
 
     auto flushRun = [&](Operation *insertBefore) {
@@ -155,6 +159,7 @@ struct PackI1RegsPass : public PassWrapper<PackI1RegsPass, OperationPass<func::F
     Value initPacked = builder.create<pyc::ConcatOp>(loc, packedTy, initInputs).getResult();
     auto packedReg =
         builder.create<pyc::RegOp>(loc, packedTy, first.getClk(), first.getRst(), first.getEn(), nextPacked, initPacked);
+    inheritStateOrigin(first.getOperation(), packedReg.getOperation());
 
     llvm::SmallVector<Value> bits;
     bits.reserve(n);

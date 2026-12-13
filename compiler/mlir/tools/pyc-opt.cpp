@@ -62,6 +62,7 @@ static void forceLinkPycPasses() {
   (void)pyc::createPrunePortsPass();
   (void)pyc::createCppPlacementPass();
   (void)pyc::createFlattenInstancesPass();
+  (void)pyc::createCheckFlattenOriginPass();
   (void)pyc::createEliminateDeadStatePass();
   (void)pyc::createEliminateDeadInstancesPass();
   (void)pyc::createCheckNoDynamicPass();

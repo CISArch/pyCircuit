@@ -110,6 +110,7 @@ static void combineStateChains(func::FuncOp function) {
     if (allGenerated)
       delay->setAttr("pyc.generated",
                      builder.getStringAttr("cycle_balance"));
+    inheritStateOrigin(head.getOperation(), delay.getOperation());
     delay->setAttr(kOptimizedByAttr,
                    builder.getStringAttr(kStructuralCombineDelayChains));
 

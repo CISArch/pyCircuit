@@ -36,6 +36,9 @@ std::unique_ptr<::mlir::Pass> createEliminateDeadInstancesPass();
 std::unique_ptr<::mlir::Pass> createCheckLogicDepthPass(unsigned logicDepth);
 std::unique_ptr<::mlir::Pass> createCollectCompileStatsPass();
 std::unique_ptr<::mlir::Pass> createFlattenInstancesPass();
+/// Gate for --flatten: state ops that take part in state-loop grouping must
+/// carry the `pyc.origin` module that flatten stamped on them.
+std::unique_ptr<::mlir::Pass> createCheckFlattenOriginPass();
 /// C++ emit prep: sets module comb chunk size and runs member placement.
 /// C++ emit prep: sets module comb chunk size and runs member placement.
 /// Named values stay on the struct so probes and VCD sampling keep stable

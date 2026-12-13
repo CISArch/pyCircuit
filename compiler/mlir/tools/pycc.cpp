@@ -2426,6 +2426,9 @@ int main(int argc, char **argv) {
   // Loop partition runs after all state rewrites so loops cover the final
   // state set; the C++ emitter reads the ids. fuse-comb only hoists state,
   // keeping its relative order.
+  // Gate: every rewrite between flatten and here has to keep `pyc.origin`.
+  if (wantFlatten)
+    pm.addPass(pyc::createCheckFlattenOriginPass());
   if (emitKind == "cpp" && stateLoop)
     pm.addNestedPass<func::FuncOp>(pyc::createStateLoopPartitionPass());
   // Demand mode drops undemanded pyc.name after identities were remapped,

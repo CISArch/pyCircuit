@@ -179,6 +179,27 @@ bool equivalentStateValue(Value lhs, Value rhs) {
   return lhsConstant->getAttr("value") == rhsConstant->getAttr("value");
 }
 
+static constexpr llvm::StringLiteral kStateOrigin = "pyc.origin";
+
+llvm::StringRef stateOrigin(Operation *op) {
+  if (!op)
+    return {};
+  if (auto attr = op->getAttrOfType<StringAttr>(kStateOrigin))
+    return attr.getValue();
+  return {};
+}
+
+bool sameStateOrigin(Operation *lhs, Operation *rhs) {
+  return stateOrigin(lhs) == stateOrigin(rhs);
+}
+
+void inheritStateOrigin(Operation *from, Operation *to) {
+  if (!from || !to)
+    return;
+  if (auto attr = from->getAttrOfType<StringAttr>(kStateOrigin))
+    to->setAttr(kStateOrigin, attr);
+}
+
 std::optional<StateChainLink>
 matchStateChainPredecessor(pyc::RegOp consumer, pyc::RegOp keyReg) {
   Value value = consumer.getNext();
@@ -195,7 +216,8 @@ matchStateChainPredecessor(pyc::RegOp consumer, pyc::RegOp keyReg) {
       !equivalentStateValue(predecessor.getClk(), keyReg.getClk()) ||
       !equivalentStateValue(predecessor.getRst(), keyReg.getRst()) ||
       !equivalentStateValue(predecessor.getEn(), keyReg.getEn()) ||
-      !equivalentStateValue(predecessor.getInit(), keyReg.getInit()))
+      !equivalentStateValue(predecessor.getInit(), keyReg.getInit()) ||
+      !sameStateOrigin(predecessor.getOperation(), keyReg.getOperation()))
     return std::nullopt;
 
   Value expectedProducer = predecessor.getQ();
@@ -224,6 +246,7 @@ bool equivalentDelayLineState(pyc::DelayLineOp lhs, pyc::DelayLineOp rhs) {
   auto rhsDepth = rhs.getDepth();
   return lhsDepth && rhsDepth && *lhsDepth == *rhsDepth &&
          lhs.getQ().getType() == rhs.getQ().getType() &&
+         sameStateOrigin(lhs.getOperation(), rhs.getOperation()) &&
          equivalentStateValue(lhs.getClk(), rhs.getClk()) &&
          equivalentStateValue(lhs.getRst(), rhs.getRst()) &&
          equivalentStateValue(lhs.getEn(), rhs.getEn()) &&
@@ -236,6 +259,7 @@ std::size_t delayLineStateHash(pyc::DelayLineOp delay) {
   return static_cast<std::size_t>(llvm::hash_combine(
       opaqueHash(delay.getQ().getType().getAsOpaquePointer()),
       depth.value_or(0),
+      llvm::hash_value(stateOrigin(delay.getOperation())),
       semanticValueHash(delay.getClk()), semanticValueHash(delay.getRst()),
       semanticValueHash(delay.getEn()), semanticValueHash(delay.getNext()),
       semanticValueHash(delay.getInit())));

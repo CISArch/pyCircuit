@@ -70,6 +70,11 @@ void remapStateOpIdentity(mlir::OpBuilder &builder, mlir::Operation *oldState,
 
 mlir::Value stripStateAliases(mlir::Value value);
 bool equivalentStateValue(mlir::Value lhs, mlir::Value rhs);
+/// Original-module tag stamped by --flatten. State rewrites must not fuse
+/// state across it: loop grouping keys on it to keep pre-flatten boundaries.
+llvm::StringRef stateOrigin(mlir::Operation *op);
+bool sameStateOrigin(mlir::Operation *lhs, mlir::Operation *rhs);
+void inheritStateOrigin(mlir::Operation *from, mlir::Operation *to);
 
 struct StateChainLink {
   pyc::RegOp predecessor;

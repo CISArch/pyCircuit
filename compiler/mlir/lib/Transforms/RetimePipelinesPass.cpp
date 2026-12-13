@@ -204,6 +204,10 @@ static ConeMatch matchPipelineLink(pyc::RegOp consumer, pyc::RegOp keyReg) {
   }
 
   link.predecessor = predecessor;
+  // Retiming across an original module boundary would rewrite state that the
+  // hierarchical pipeline could not touch.
+  if (!sameStateOrigin(predecessor.getOperation(), keyReg.getOperation()))
+    return {};
   return {std::move(link)};
 }
 
@@ -418,6 +422,7 @@ matchCommonDelayRegion(Operation *root, RetimeStats &stats) {
     sourceValues.insert(source.q);
   for (const StateSource &source : region.sources) {
     if (source.depth != key.depth ||
+        !sameStateOrigin(source.op, key.op) ||
         !equivalentStateValue(source.clk, key.clk) ||
         !equivalentStateValue(source.rst, key.rst) ||
         !equivalentStateValue(source.en, key.en))
@@ -509,12 +514,14 @@ static void rewriteCommonDelayRegion(CommonDelayRegion &region,
                                           key.clk, key.rst, key.en, movedNext,
                                           init.getResult());
     reg->setAttr("pyc.optimized_by", builder.getStringAttr(kCommonDelaySink));
+    inheritStateOrigin(key.op, reg.getOperation());
     replacement = reg.getQ();
   } else {
     auto delay = builder.create<pyc::DelayLineOp>(
         region.root->getLoc(), resultType, key.clk, key.rst, key.en, movedNext,
         init.getResult(), builder.getI64IntegerAttr(key.depth));
     delay->setAttr("pyc.optimized_by", builder.getStringAttr(kCommonDelaySink));
+    inheritStateOrigin(key.op, delay.getOperation());
     replacement = delay.getQ();
   }
   region.root->getResult(0).replaceAllUsesWith(replacement);
@@ -762,6 +769,7 @@ static void rewriteRegion(PipelineRegion &region, RetimeStats &stats) {
       head.getEn(), head.getNext(), head.getInit(),
       lineBuilder.getI64IntegerAttr(depth));
   line->setAttr("pyc.optimized_by", lineBuilder.getStringAttr(kRetimedBy));
+  inheritStateOrigin(head.getOperation(), line.getOperation());
 
   llvm::SmallVector<llvm::SmallVector<OpOperand *>> externalUses(
       region.regs.size());
@@ -798,6 +806,7 @@ static void rewriteRegion(PipelineRegion &region, RetimeStats &stats) {
           region.regs[i].getLoc(), head.getQ().getType(), line.getQ(),
           builder.getI64IntegerAttr(tapDepth));
       tap->setAttr("pyc.optimized_by", builder.getStringAttr(kRetimedBy));
+      inheritStateOrigin(region.regs[i].getOperation(), tap.getOperation());
       source = tap.getTap();
       ++stats.tapsCreated;
     }

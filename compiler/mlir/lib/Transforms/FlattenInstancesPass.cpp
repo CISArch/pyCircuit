@@ -7,13 +7,18 @@
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/Pass/Pass.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/StringSet.h"
 
 using namespace mlir;
 
 namespace pyc {
 namespace {
 
-static LogicalResult flattenInstance(pyc::InstanceOp inst, func::FuncOp callee) {
+constexpr llvm::StringLiteral kOrigin = "pyc.origin";
+constexpr llvm::StringLiteral kFlattenOrigins = "pyc.flatten.origins";
+
+static LogicalResult flattenInstance(pyc::InstanceOp inst, func::FuncOp callee,
+                                     llvm::StringSet<> &origins) {
   if (!callee)
     return inst.emitError("missing callee for flatten");
   if (!llvm::hasSingleElement(callee.getBody()))
@@ -43,6 +48,7 @@ static LogicalResult flattenInstance(pyc::InstanceOp inst, func::FuncOp callee) 
   for (auto [oldRes, retVal] : llvm::zip(inst.getResults(), ret.getOperands()))
     oldRes.replaceAllUsesWith(mapping.lookup(retVal));
   inst.erase();
+  origins.insert(callee.getSymName());
   return success();
 }
 
@@ -57,7 +63,19 @@ struct FlattenInstancesPass : public PassWrapper<FlattenInstancesPass, Operation
   void runOnOperation() override {
     ModuleOp mod = getOperation();
 
+    // Own state ops belong to this function's module; tag them before any
+    // body is cloned so a clone keeps the innermost origin. Comb ops stay
+    // untagged: only state ops are grouped, and tagging them blocks the
+    // cross-module comb CSE that flattening otherwise keeps.
+    for (func::FuncOp f : mod.getOps<func::FuncOp>())
+      f.walk([&](Operation *op) {
+        if (isa<pyc::RegOp, pyc::DelayLineOp>(op) && !op->hasAttr(kOrigin))
+          op->setAttr(kOrigin,
+                      StringAttr::get(op->getContext(), f.getSymName()));
+      });
+
     llvm::DenseSet<func::FuncOp> inlinedCallees;
+    llvm::StringSet<> origins;
 
     bool changed = true;
     while (changed) {
@@ -82,7 +100,7 @@ struct FlattenInstancesPass : public PassWrapper<FlattenInstancesPass, Operation
             return;
           }
 
-          if (failed(flattenInstance(inst, callee))) {
+          if (failed(flattenInstance(inst, callee, origins))) {
             signalPassFailure();
             return;
           }
@@ -108,6 +126,16 @@ struct FlattenInstancesPass : public PassWrapper<FlattenInstancesPass, Operation
       }
       if (!stillUsed)
         callee.setVisibility(SymbolTable::Visibility::Private);
+    }
+
+    if (!origins.empty()) {
+      llvm::SmallVector<Attribute> names;
+      for (const auto &entry : origins)
+        names.push_back(StringAttr::get(mod.getContext(), entry.getKey()));
+      llvm::sort(names, [](Attribute a, Attribute b) {
+        return cast<StringAttr>(a).getValue() < cast<StringAttr>(b).getValue();
+      });
+      mod->setAttr(kFlattenOrigins, ArrayAttr::get(mod.getContext(), names));
     }
   }
 };

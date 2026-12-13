@@ -212,6 +212,7 @@ private:
     std::string key;
     llvm::raw_string_ostream os(key);
     os << scalarWidth(reg.getQ().getType()).value_or(0) << ':';
+    os << stateOrigin(reg.getOperation()) << ':';
     appendValueKey(os, reg.getNext());
     os << '|';
     appendValueKey(os, reg.getClk());

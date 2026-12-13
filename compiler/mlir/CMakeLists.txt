@@ -87,6 +87,7 @@ add_library(pyc_transforms
   lib/Transforms/EliminateDeadStatePass.cpp
   lib/Transforms/EliminateWiresPass.cpp
   lib/Transforms/FlattenInstancesPass.cpp
+  lib/Transforms/CheckFlattenOriginPass.cpp
   lib/Transforms/InlineFunctionsPass.cpp
   lib/Transforms/PackI1RegsPass.cpp
   lib/Transforms/FuseCombPass.cpp

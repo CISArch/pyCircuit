@@ -29,6 +29,7 @@ namespace {
 constexpr llvm::StringLiteral kLoopId = "pyc.loop_id";
 constexpr llvm::StringLiteral kLoopGroups = "pyc.stats.loop_groups";
 constexpr llvm::StringLiteral kLoopLanes = "pyc.stats.loop_lanes";
+constexpr llvm::StringLiteral kOrigin = "pyc.origin";
 
 struct StateLoopPartitionPass
     : public PassWrapper<StateLoopPartitionPass, OperationPass<func::FuncOp>> {
@@ -73,38 +74,35 @@ struct StateLoopPartitionPass
       return a->isBeforeInBlock(b);
     });
 
-    llvm::DenseMap<Value, int64_t> clkToLoop;
+    // A loop is the set of state ops that share one equivalent clock *and*
+    // originate in the same module, so flattening the hierarchy does not merge
+    // loops that the hierarchical lowering keeps apart.
+    llvm::DenseMap<std::pair<Value, StringRef>, int64_t> clkToLoop;
     int64_t nextLoop = 0;
-    auto resolveLoop = [&](Value clk) -> int64_t {
-      auto it = clkToLoop.find(clk);
-      if (it != clkToLoop.end())
-        return it->second;
+    auto resolveLoop = [&](Value clk, Operation *op) -> int64_t {
       Value canonical = clk;
       if (auto *def = clk.getDefiningOp())
         if (isa<pyc::AliasOp>(def))
           canonical = def->getOperand(0);
-      auto cit = clkToLoop.find(canonical);
-      if (cit != clkToLoop.end()) {
-        const int64_t id = cit->second;  // insertion below may rehash
-        clkToLoop[clk] = id;
-        return id;
-      }
-      const int64_t id = nextLoop++;
-      clkToLoop[canonical] = id;
-      clkToLoop[clk] = id;
-      return id;
+      StringRef origin;
+      if (auto attr = op->getAttrOfType<StringAttr>(kOrigin))
+        origin = attr.getValue();
+      auto [it, inserted] = clkToLoop.try_emplace({canonical, origin}, nextLoop);
+      if (inserted)
+        ++nextLoop;
+      return it->second;
     };
 
     int64_t lanes = 0;
     for (pyc::RegOp reg : regs) {
-      const int64_t loopId = resolveLoop(reg.getClk());
+      const int64_t loopId = resolveLoop(reg.getClk(), reg.getOperation());
       reg->setAttr(kLoopId,
                    IntegerAttr::get(IntegerType::get(reg->getContext(), 64),
                                     loopId));
       ++lanes;
     }
     for (pyc::DelayLineOp delay : delays) {
-      const int64_t loopId = resolveLoop(delay.getClk());
+      const int64_t loopId = resolveLoop(delay.getClk(), delay.getOperation());
       delay->setAttr(kLoopId,
                      IntegerAttr::get(IntegerType::get(delay->getContext(), 64),
                                       loopId));
