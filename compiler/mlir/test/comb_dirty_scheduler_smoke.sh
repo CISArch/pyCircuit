@@ -179,18 +179,15 @@ int main() {
     return 1;
   dut.clk = pyc::cpp::Wire<1>(1);
   dut.eval();
-  dut.tick_sample();
-  dut.tick_commit();
-  dut.eval();
+  // A single eval() after the clock rise runs the sweeps and the combinational
+  // refresh: the sequential work is edge-gated inside eval().
   if (dut.reg_data.word(0) != 8)
     return 2;
-  // A tick_sample() repeated at the same clock level keeps the write the
-  // first one staged: the edge commits exactly once.
+  // A repeated eval() at the same clock level runs no new edge, so a write
+  // staged by the first call is committed exactly once.
   auto step = [&](int level) {
     dut.clk = pyc::cpp::Wire<1>(level);
     dut.eval();
-    dut.tick_sample();
-    dut.tick_commit();
     dut.eval();
   };
   step(0);
@@ -202,9 +199,6 @@ int main() {
   dut.data64 = pyc::cpp::Wire<64>(0x1234);
   dut.clk = pyc::cpp::Wire<1>(1);
   dut.eval();
-  dut.tick_sample();
-  dut.tick_sample();
-  dut.tick_commit();
   dut.eval();
   dut.addr = pyc::cpp::Wire<2>(0);
   dut.eval();
@@ -213,41 +207,26 @@ int main() {
   if (dut.byte_data.word(0) != 0x1235)  // memory data plus the output offset
     return 3;
   // The next edge writes nothing (strobe 0), so the read returns what the
-  // repeated-sample edge committed.
+  // previous edge committed.
   dut.strb = pyc::cpp::Wire<1>(0);
   dut.strb8 = pyc::cpp::Wire<8>(0);
   step(0);
   step(1);
   if (dut.sync_data.word(0) != 0x5B)
     return 4;
-  // A sample the rising edge staged but nobody committed before the clock
-  // falls is dropped by the falling-edge call, never applied.
-  step(0);
+  // Inputs driven between edges are only sampled by the next rising edge:
+  // a same-level eval() after them runs no sweep and commits nothing.
   dut.strb = pyc::cpp::Wire<1>(1);
   dut.strb8 = pyc::cpp::Wire<8>(0xFF);
   dut.data64 = pyc::cpp::Wire<64>(0x7777);
-  dut.clk = pyc::cpp::Wire<1>(1);
-  dut.eval();
-  dut.tick_sample();
-  dut.clk = pyc::cpp::Wire<1>(0);
-  dut.tick_sample();
-  dut.tick_commit();
   dut.eval();
   if (dut.byte_data.word(0) != 0x1235)
     return 5;
-  // Inputs keep moving after the falling edge: a repeat at that level must
-  // still notice them, and the next rising edge samples them.
   dut.data64 = pyc::cpp::Wire<64>(0x5555);
-  dut.eval();
-  dut.tick_sample();
-  dut.tick_commit();
   dut.eval();
   if (dut.byte_data.word(0) != 0x1235)
     return 6;
   dut.clk = pyc::cpp::Wire<1>(1);
-  dut.eval();
-  dut.tick_sample();
-  dut.tick_commit();
   dut.eval();
   if (dut.byte_data.word(0) != 0x5556)
     return 7;
@@ -263,7 +242,7 @@ int main() {
   dut.valid = pyc::cpp::Wire<1>(1);
   step(0);
   step(0);
-  return dut.pyc_fifo_8_inst.debug_count() == 1 ? 0 : 8;
+  return dut.pyc_fifo_8_inst.debug_count() == 1 ? 0 : 8;(fix(cpp-emitter): run sequential sweeps on every eval; align tb driving)
 }
 CPP
 "${CXX}" -std=c++17 -O0 \

@@ -3,8 +3,8 @@
 #include <cstdint>
 #include <cstdio>
 
-// A FIFO advances on every tick_sample() call, so the module-level input poll
-// is what keeps a repeated tick at the same clock level from advancing it.
+// A FIFO advances on a clock toggle; a repeated eval() at the same clock level
+// is steady and must not advance it.
 int main() {
   pyc::gen::fifo_loopback dut;
   dut.clk = pyc::cpp::Wire<1>(0);
@@ -13,18 +13,17 @@ int main() {
   dut.in_data = pyc::cpp::Wire<8>(0);
   dut.out_ready = pyc::cpp::Wire<1>(0);
   dut.eval();
-  dut.tick_sample();
-  dut.tick_commit();
+  dut.clk = pyc::cpp::Wire<1>(1);
+  dut.eval();
 
   dut.rst = pyc::cpp::Wire<1>(0);
   dut.in_valid = pyc::cpp::Wire<1>(1);
   dut.in_data = pyc::cpp::Wire<8>(0xAA);
-  dut.tick_sample();
-  dut.tick_commit();
+  dut.clk = pyc::cpp::Wire<1>(0);
+  dut.eval();
   const unsigned after_change = dut.pyc_fifo_1_inst.debug_count();
 
-  dut.tick_sample();
-  dut.tick_commit();
+  dut.eval();
   const unsigned after_repeat = dut.pyc_fifo_1_inst.debug_count();
 
   if (after_change != 1 || after_repeat != after_change) {

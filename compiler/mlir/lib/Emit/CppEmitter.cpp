@@ -4787,57 +4787,19 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
     }
   }
 
-  // Sequential dispatch: the private sweeps run when one of the module's
-  // owned clocks toggled. The eval gate sits after them so clock edges still
-  // reach the sweeps; it skips only the combinational walk.
+  // The sequential sweeps self-gate on their owned clock edges, so running
+  // them on every eval() call matches the old per-half-step driving contract.
+  // The eval gate sits after them so clock edges still reach the sweeps; it
+  // skips only the combinational walk.
   bool moduleHasTickWork =
       !regs.empty() || !delayLines.empty() || !delayLoopIds.empty() ||
       !phasedRegLoopIds.empty() || !fusedRegLoopIds.empty() || !fifos.empty() ||
       !asyncFifos.empty() || !asyncMemNMs.empty() || !syncMemNMs.empty() ||
       !cdcSyncs.empty();
-  llvm::SmallVector<std::string, 4> tickClkWires;
-  auto trackTickClk = [&](Value clk) {
-    if (!clk)
-      return;
-    std::string name = nt.get(clk);
-    for (const std::string &seen : tickClkWires)
-      if (seen == name)
-        return;
-    tickClkWires.push_back(std::move(name));
-  };
-  for (auto r : regs)
-    trackTickClk(r.getClk());
-  for (auto delay : delayLines)
-    trackTickClk(delay.getClk());
-  for (int64_t loopId : phasedRegLoopIds)
-    for (pyc::RegOp r : regLoopRegs[loopId])
-      trackTickClk(r.getClk());
-  for (int64_t loopId : regLoopIds)
-    for (pyc::RegOp r : regLoopRegs[loopId])
-      trackTickClk(r.getClk());
-  for (int64_t dbk : delayLoopIds)
-    for (pyc::DelayLineOp dl : delayLoopLines[dbk])
-      trackTickClk(dl.getClk());
-  for (auto fifo : fifos)
-    trackTickClk(fifo.getClk());
-  for (auto mem : asyncMemNMs)
-    trackTickClk(mem.getClk());
-  for (auto mem : syncMemNMs)
-    trackTickClk(mem.getClk());
-  for (auto sync : cdcSyncs)
-    trackTickClk(sync.getClk());
-  for (unsigned i = 0; i < instInfos.size(); ++i) {
-    const bool fireable =
-        instInfos[i].ext ||
-        (i < instHasSequentialCallee.size() && instHasSequentialCallee[i]);
-    if (!fireable)
-      continue;
-    moduleHasTickWork = true;
-    auto inst = instInfos[i].op;
-    for (unsigned j = 0; j < inst.getNumOperands(); ++j)
-      if (j < instInfos[i].clockOnlyIn.size() && instInfos[i].clockOnlyIn[j])
-        trackTickClk(inst.getOperand(j));
-  }
+  for (unsigned i = 0; i < instInfos.size(); ++i)
+    if (instInfos[i].ext ||
+        (i < instHasSequentialCallee.size() && instHasSequentialCallee[i]))
+      moduleHasTickWork = true;
   auto ret = dyn_cast_or_null<func::ReturnOp>(f.getBody().front().getTerminator());
   if (!ret)
     return f.emitError("missing return");
@@ -4852,40 +4814,9 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
     }
   };
 
-  os << "  void eval() {\n";
-  if (moduleHasTickWork) {
-    os << "  bool _pyc_tick_steady = true;\n";
-    for (unsigned ci = 0; ci < tickClkWires.size(); ++ci) {
-      const bool prevOwnedByTickSample =
-          fastEdge && tickClkWires[ci] == fastClkName;
-      const std::string prevName =
-          prevOwnedByTickSample ? std::string("_pyc_clk_prev")
-                                : "_pyc_clk_prev_" + std::to_string(ci);
-      os << "  {\n";
-      os << "    const bool _pyc_now = " << tickClkWires[ci] << ".toBool();\n";
-      os << "    const bool _pyc_rise = !" << prevName << " && _pyc_now;\n";
-      os << "    const bool _pyc_fall = " << prevName << " && !_pyc_now;\n";
-      if (!prevOwnedByTickSample)
-        os << "    " << prevName << " = _pyc_now;\n";
-      os << "    if (_pyc_rise || _pyc_fall)\n";
-      os << "      _pyc_tick_steady = false;\n";
-      os << "  }\n";
-    }
-    os << "  if (!_pyc_tick_steady) {\n";
-    os << "    tick_sample();\n";
-    os << "    tick_commit();\n";
-    os << "  }\n";
-  }
-  if (evalGateOn) {
-    os << "    const std::uint64_t _pyc_eval_gate_miss = !_pyc_eval_gate_valid | !_pyc_comb_dirty.empty()";
-    for (unsigned argIndex : evalGateArgs)
-      os << "\n        | (_pyc_eval_gate_in_" << argIndex << " != "
-         << nt.get(f.getArgument(argIndex)) << ")";
-    os << ";\n";
-    os << "    if (_pyc_eval_gate_miss == 0) {\n";
-    emitOutputPublish("      ");
-    os << "      return;\n    }\n";
-  }
+  os << "private:\n";
+  os << "  bool _pyc_comb_seeded = false;\n";
+  os << "  void _pyc_comb_walk() {\n";
   if (parallelInstances) {
     for (unsigned stage = 0; stage < parallelStageCount; ++stage) {
       for (const std::string &methodName : stageEvalMethods[stage])
@@ -4950,16 +4881,37 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
       os << "    eval_fixpoint_fallback_path();\n";
     }
   }
-
   // Connect return values to output ports.
   emitOutputPublish("    ");
+
+  os << "  }\n\n";
+  os << "public:\n";
+  os << "  void eval() {\n";
+  os << "  if (!_pyc_comb_seeded) {\n";
+  os << "    _pyc_comb_seeded = true;\n";
+  os << "    _pyc_comb_walk();\n";
+  os << "  }\n";
+  if (moduleHasTickWork) {
+    os << "    tick_sample();\n";
+    os << "    tick_commit();\n";
+  }
+  if (evalGateOn) {
+    os << "  const std::uint64_t _pyc_eval_gate_miss = !_pyc_eval_gate_valid | !_pyc_comb_dirty.empty()";
+    for (unsigned argIndex : evalGateArgs)
+      os << "\n      | (_pyc_eval_gate_in_" << argIndex << " != "
+         << nt.get(f.getArgument(argIndex)) << ")";
+    os << ";\n";
+    os << "  if (_pyc_eval_gate_miss == 0) {\n";
+    emitOutputPublish("    ");
+    os << "    return;\n  }\n";
+  }
+  os << "  _pyc_comb_walk();\n";
   if (evalGateOn) {
     for (unsigned argIndex : evalGateArgs)
       os << "    _pyc_eval_gate_in_" << argIndex << " = "
          << nt.get(f.getArgument(argIndex)) << ";\n";
     os << "    _pyc_eval_gate_valid = true;\n";
   }
-
   os << "  }\n\n";
 
   // tick_sample/tick_commit: two-phase sequential update (hierarchy-aware).
@@ -5123,10 +5075,6 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
   // The sequential sweeps are private: parents and the root driver only
   // ever call eval(), which classifies the edge and dispatches them.
   os << "private:\n";
-  if (moduleHasTickWork)
-    for (unsigned ci = 0; ci < tickClkWires.size(); ++ci)
-      if (!(fastEdge && tickClkWires[ci] == fastClkName))
-        os << "  bool _pyc_clk_prev_" << ci << " = false;\n";
 
   unsigned subParts = 0;
   if (!instInfos.empty()) {

@@ -117,11 +117,10 @@ public:
 
   void step() {
     // eval() classifies clock edges internally and runs the sequential
-    // sweeps itself; a second call after the toggles lets rise-phase work
-    // run against the new level. Fall sweeps are absorbed by the next call.
-    const bool anyRise = anyClockRisesAt(time_);
-    if (anyRise)
-      detail::maybe_comb(dut_);
+    // sweeps itself; call it around the toggles so rise-phase work runs
+    // against the new level and fall sweeps absorb into the next call.
+    // Designs without clocks still get their combinational walk here.
+    detail::maybe_comb(dut_);
 
     // Toggle all clocks that have an edge on this step.
     for (const auto &c : clocks_) {
@@ -129,8 +128,7 @@ public:
         c.toggle();
     }
 
-    if (anyRise)
-      detail::maybe_comb(dut_);
+    detail::maybe_comb(dut_);
 
     if (shouldDumpVcd(time_))
       vcd_->dump(time_);
@@ -229,9 +227,7 @@ public:
     const std::uint64_t steps_per_cycle = 2u * hp;
     bool traced = false;
     for (std::uint64_t i = 0; i < steps_per_cycle; i++) {
-      const bool anyRise = anyClockRisesAt(time_);
-      if (anyRise)
-        detail::maybe_comb(dut_);
+      detail::maybe_comb(dut_);
 
       // Detect whether the selected clock will have a posedge on this step.
       const bool will_posedge = (!traced) && (c0.clk != nullptr) && c0.shouldToggle(time_) && (!c0.clk->toBool());
@@ -309,15 +305,12 @@ private:
     }
   }
   void stepNoDump() {
-    const bool anyRise = anyClockRisesAt(time_);
-    if (anyRise)
-      detail::maybe_comb(dut_);
+    detail::maybe_comb(dut_);
     for (const auto &c : clocks_) {
       if (c.shouldToggle(time_))
         c.toggle();
     }
-    if (anyRise)
-      detail::maybe_comb(dut_);
+    detail::maybe_comb(dut_);
     time_++;
   }
 

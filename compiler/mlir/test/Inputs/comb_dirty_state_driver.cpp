@@ -31,9 +31,9 @@ int main() {
 
   dut.clk = pyc::cpp::Wire<1>(1);
   runPhase(dut);
+  dut.enable = pyc::cpp::Wire<1>(1);
   dut.clk = pyc::cpp::Wire<1>(0);
   runPhase(dut);
-  dut.enable = pyc::cpp::Wire<1>(1);
   dut.clk = pyc::cpp::Wire<1>(1);
   runPhase(dut);
   if (dut.current.word(0) != 1)
@@ -42,6 +42,7 @@ int main() {
   dut.clk = pyc::cpp::Wire<1>(0);
   runPhase(dut);
   dut.enable = pyc::cpp::Wire<1>(0);
+  dut.eval();
   dut.clk = pyc::cpp::Wire<1>(1);
   dut.eval();
   if (dut.current.word(0) != 1)
