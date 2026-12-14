@@ -166,8 +166,9 @@ static llvm::cl::opt<unsigned> cppParallelInstances(
 static llvm::cl::opt<std::string> cppBranchlessPoll(
     "cpp-branchless-poll",
     llvm::cl::desc("Emit branchless change polls in the generated C++ model: "
-                   "off|tick|publish|all (off keeps the guarded compare-then-assign form)"),
-    llvm::cl::init("off"));
+                   "off|tick|publish|all (all rewrites both poll sites; off keeps the "
+                   "guarded compare-then-assign form)"),
+    llvm::cl::init("all"));
 
 static llvm::cl::opt<std::string> cppManifestPath(
     "cpp-manifest",

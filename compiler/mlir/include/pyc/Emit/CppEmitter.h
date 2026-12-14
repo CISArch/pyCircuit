@@ -67,7 +67,8 @@ struct CppEmitterOptions {
   };
 
   // Branchless rewrite of the compare-then-assign change polls emitted for
-  // change-driven scheduling. Off keeps the legacy guarded emission.
+  // change-driven scheduling. All is the default; Off keeps the legacy
+  // guarded emission.
   enum class BranchlessPollMode {
     Off,
     Tick,
@@ -91,7 +92,7 @@ struct CppEmitterOptions {
   // persistent pool).
   unsigned parallelInstances = 1;
   std::string probePlanPath{};
-  BranchlessPollMode branchlessPoll = BranchlessPollMode::Off;
+  BranchlessPollMode branchlessPoll = BranchlessPollMode::All;
 
   bool branchlessTickPoll() const {
     return branchlessPoll == BranchlessPollMode::Tick ||

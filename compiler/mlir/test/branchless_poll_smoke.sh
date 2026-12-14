@@ -75,14 +75,14 @@ require '|=' "${OUT}/all/branchless_poll.cpp" "all mode kept the guarded polls"
 require "unknown --cpp-branchless-poll mode: bogus" "${OUT}/bogus.log" \
   "bogus mode was not rejected"
 
-# Without the flag the emitter must stay byte-identical to --cpp-branchless-poll=off.
+# Without the flag the emitter must stay byte-identical to --cpp-branchless-poll=all.
 mkdir -p "${OUT}/default"
 for design in "${COUNTER_PY}" "${FIFO_PY}"; do
   python3 -m pycircuit.cli emit "${design}" \
     -o "${OUT}/default/$(basename "${design}" .py).pyc"
 done
 for input in "${DESIGN}" "${OUT}/default/counter.pyc" "${OUT}/default/fifo_loopback.pyc"; do
-  "${PYCC}" "${input}" --emit=cpp --cpp-branchless-poll=off -o "${OUT}/default/tagged.cpp"
+  "${PYCC}" "${input}" --emit=cpp --cpp-branchless-poll=all -o "${OUT}/default/tagged.cpp"
   "${PYCC}" "${input}" --emit=cpp -o "${OUT}/default/plain.cpp"
   cmp "${OUT}/default/tagged.cpp" "${OUT}/default/plain.cpp"
 done
