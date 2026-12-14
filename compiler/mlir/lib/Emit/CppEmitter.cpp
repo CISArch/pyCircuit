@@ -4289,7 +4289,82 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
     }
   }
 
+  // Sequential dispatch: the two private sweeps run exactly when one of the
+  // module's owned clocks toggled. Settle re-evaluations see a steady level
+  // and skip them, mirroring the old per-half-step driving contract.
+  bool moduleHasTickWork =
+      !regs.empty() || !delayLines.empty() || !delayLoopIds.empty() ||
+      !phasedRegLoopIds.empty() || !fusedRegLoopIds.empty() || !fifos.empty() ||
+      !asyncFifos.empty() || !asyncMemNMs.empty() || !syncMemNMs.empty() ||
+      !cdcSyncs.empty();
+  llvm::SmallVector<std::string, 4> tickClkWires;
+  auto trackTickClk = [&](Value clk) {
+    if (!clk)
+      return;
+    std::string name = nt.get(clk);
+    for (const std::string &seen : tickClkWires)
+      if (seen == name)
+        return;
+    tickClkWires.push_back(std::move(name));
+  };
+  for (auto r : regs)
+    trackTickClk(r.getClk());
+  for (auto delay : delayLines)
+    trackTickClk(delay.getClk());
+  for (int64_t loopId : phasedRegLoopIds)
+    for (pyc::RegOp r : regLoopRegs[loopId])
+      trackTickClk(r.getClk());
+  for (int64_t loopId : regLoopIds)
+    for (pyc::RegOp r : regLoopRegs[loopId])
+      trackTickClk(r.getClk());
+  for (int64_t dbk : delayLoopIds)
+    for (pyc::DelayLineOp dl : delayLoopLines[dbk])
+      trackTickClk(dl.getClk());
+  for (auto fifo : fifos)
+    trackTickClk(fifo.getClk());
+  for (auto mem : asyncMemNMs)
+    trackTickClk(mem.getClk());
+  for (auto mem : syncMemNMs)
+    trackTickClk(mem.getClk());
+  for (auto sync : cdcSyncs)
+    trackTickClk(sync.getClk());
+  for (unsigned i = 0; i < instInfos.size(); ++i) {
+    const bool fireable =
+        instInfos[i].ext ||
+        (i < instHasSequentialCallee.size() && instHasSequentialCallee[i]);
+    if (!fireable)
+      continue;
+    moduleHasTickWork = true;
+    auto inst = instInfos[i].op;
+    for (unsigned j = 0; j < inst.getNumOperands(); ++j)
+      if (j < instInfos[i].clockOnlyIn.size() && instInfos[i].clockOnlyIn[j])
+        trackTickClk(inst.getOperand(j));
+  }
+
   os << "  void eval() {\n";
+  if (moduleHasTickWork) {
+    os << "  bool _pyc_tick_steady = true;\n";
+    for (unsigned ci = 0; ci < tickClkWires.size(); ++ci) {
+      const bool prevOwnedByTickSample =
+          fastEdge && tickClkWires[ci] == fastClkName;
+      const std::string prevName =
+          prevOwnedByTickSample ? std::string("_pyc_clk_prev")
+                                : "_pyc_clk_prev_" + std::to_string(ci);
+      os << "  {\n";
+      os << "    const bool _pyc_now = " << tickClkWires[ci] << ".toBool();\n";
+      os << "    const bool _pyc_rise = !" << prevName << " && _pyc_now;\n";
+      os << "    const bool _pyc_fall = " << prevName << " && !_pyc_now;\n";
+      if (!prevOwnedByTickSample)
+        os << "    " << prevName << " = _pyc_now;\n";
+      os << "    if (_pyc_rise || _pyc_fall)\n";
+      os << "      _pyc_tick_steady = false;\n";
+      os << "  }\n";
+    }
+    os << "  if (!_pyc_tick_steady) {\n";
+    os << "    tick_sample();\n";
+    os << "    tick_commit();\n";
+    os << "  }\n";
+  }
   if (parallelInstances) {
     for (unsigned stage = 0; stage < parallelStageCount; ++stage) {
       for (const std::string &methodName : stageEvalMethods[stage])
@@ -4400,7 +4475,8 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
     for (unsigned j = 0; j < inst.getNumOperands(); ++j)
       os << indent << ii.member << "->" << ii.inPorts[j] << " = "
          << nt.get(inst.getOperand(j)) << ";\n";
-    os << indent << ii.member << "->tick_sample();\n";
+    if (ii.ext)
+      os << indent << ii.member << "->tick_sample();\n";
   };
 
   auto emitTickComputePart = [&](unsigned begin, unsigned end, unsigned partIdx) {
@@ -4412,10 +4488,17 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
   };
 
   auto emitTickCommitPart = [&](unsigned begin, unsigned end, unsigned partIdx) {
-    os << "  inline void transfer_part_" << partIdx << "() {\n";
-    // Sub-modules.
-    for (unsigned i = begin; i < end && i < instInfos.size(); ++i)
-      os << "    " << instInfos[i].member << "->tick_commit();\n";
+    os << "  inline void fire_part_" << partIdx << "() {\n";
+    // Stateful generated children re-enter their own eval(), which
+    // classifies the edge internally; comb-only children are driven by the
+    // combinational walks. Ext classes keep their commit verb.
+    for (unsigned i = begin; i < end && i < instInfos.size(); ++i) {
+      if (instInfos[i].ext)
+        os << "    " << instInfos[i].member << "->tick_commit();\n";
+      else if (i < instHasSequentialCallee.size() &&
+               instHasSequentialCallee[i])
+        os << "    " << instInfos[i].member << "->eval();\n";
+    }
     os << "  }\n\n";
   };
 
@@ -4428,12 +4511,24 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
     os << "  inline void tick_inst_" << idx << "() {\n";
     emitChildTick(ii, "    ");
     os << "  }\n\n";
-    os << "  inline void transfer_inst_" << idx << "() {\n";
-    os << "    " << ii.member << "->tick_commit();\n";
+    os << "  inline void fire_inst_" << idx << "() {\n";
+    if (ii.ext)
+      os << "    " << ii.member << "->tick_commit();\n";
+    else if (idx < instHasSequentialCallee.size() &&
+             instHasSequentialCallee[idx])
+      os << "    " << ii.member << "->eval();\n";
     os << "  }\n\n";
   };
 
   // Emit chunked submodule tick helpers.
+  // The sequential sweeps are private: parents and the root driver only
+  // ever call eval(), which classifies the edge and dispatches them.
+  os << "private:\n";
+  if (moduleHasTickWork)
+    for (unsigned ci = 0; ci < tickClkWires.size(); ++ci)
+      if (!(fastEdge && tickClkWires[ci] == fastClkName))
+        os << "  bool _pyc_clk_prev_" << ci << " = false;\n";
+
   unsigned subParts = 0;
   if (!instInfos.empty()) {
     if (parallelInstances) {
@@ -4731,14 +4826,14 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
          << instInfos.size() << ", [&](unsigned _pyc_worker) {\n";
       os << "      switch (_pyc_worker) {\n";
       for (unsigned i = 0; i < instInfos.size(); ++i)
-        os << "        case " << i << "u: transfer_inst_" << i << "(); return;\n";
+        os << "        case " << i << "u: fire_inst_" << i << "(); return;\n";
       os << "      }\n";
       os << "    });\n";
     } else {
       os << "    // Sub-modules.\n";
       unsigned commitParts = (static_cast<unsigned>(instInfos.size()) + kTickChunk - 1) / kTickChunk;
       for (unsigned i = 0; i < commitParts; ++i)
-        os << "    transfer_part_" << i << "();\n";
+        os << "    fire_part_" << i << "();\n";
     }
   }
   os << "    // Local sequential primitives.\n";
