@@ -8,17 +8,12 @@ namespace {
 using Dut = pyc::gen::tick_nopoll_instance;
 
 void posedge(Dut &dut) {
-  dut.eval();
   dut.clock = pyc::cpp::Wire<1>(1);
-  dut.tick_sample();
-  dut.tick_commit();
   dut.eval();
 }
 
 void negedge(Dut &dut) {
   dut.clock = pyc::cpp::Wire<1>(0);
-  dut.tick_sample();
-  dut.tick_commit();
   dut.eval();
 }
 
@@ -88,12 +83,10 @@ int main() {
     }
   }
 
-  // Extra tick_sample() calls at the same clock level must not advance any
+  // Extra eval() calls at the same clock level must not advance any
   // child state: the clocked children see no edge, the comb child is stateless.
   const unsigned q_before = static_cast<unsigned>(dut.q.word(0));
   const unsigned comb_before = static_cast<unsigned>(dut.comb_out.word(0));
-  dut.tick_sample();
-  dut.tick_commit();
   dut.eval();
   if (static_cast<unsigned>(dut.q.word(0)) != q_before ||
       static_cast<unsigned>(dut.comb_out.word(0)) != comb_before) {
