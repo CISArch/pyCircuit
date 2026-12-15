@@ -14,15 +14,20 @@ namespace pyc {
 std::unique_ptr<::mlir::Pass> createCombCanonicalizePass();
 std::unique_ptr<::mlir::Pass> createSelectFoldPass();
 std::unique_ptr<::mlir::Pass> createInlineFunctionsPass();
-enum class FuseCombPartition { Signature, Gsim };
+enum class FuseCombPartition { Signature, Gsim, Essent };
 
 struct FuseCombGsimOptions {
   unsigned maxSupernodeSize = 32;
 };
 
+struct FuseCombEssentOptions {
+  unsigned smallPartCutoff = 20;
+};
+
 struct FuseCombOptions {
   FuseCombPartition partition = FuseCombPartition::Signature;
   FuseCombGsimOptions gsim;
+  FuseCombEssentOptions essent;
 };
 
 llvm::StringRef fuseCombPartitionName(FuseCombPartition partition);

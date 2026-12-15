@@ -276,7 +276,7 @@ static llvm::cl::opt<std::string> emitStructuralMode(
 
 static llvm::cl::opt<std::string> fuseCombPartitionMode(
     "fuse-comb-partition",
-    llvm::cl::desc("Comb run partitioning mode in pyc-fuse-comb: signature|gsim"),
+    llvm::cl::desc("Comb run partitioning mode in pyc-fuse-comb: signature|gsim|essent"),
     llvm::cl::init(std::string(pyc::fuseCombPartitionName(
         pyc::FuseCombOptions{}.partition))));
 
@@ -284,6 +284,11 @@ static llvm::cl::opt<unsigned> fuseCombMaxSupernodeSize(
     "fuse-comb-max-size",
     llvm::cl::desc("Maximum ops per supernode for gsim comb partitioning"),
     llvm::cl::init(pyc::FuseCombGsimOptions{}.maxSupernodeSize));
+
+static llvm::cl::opt<unsigned> fuseCombSmallPartCutoff(
+    "fuse-comb-cutoff",
+    llvm::cl::desc("Small partition size cutoff for ESSENT partitioning in pyc-fuse-comb"),
+    llvm::cl::init(pyc::FuseCombEssentOptions{}.smallPartCutoff));
 
 static llvm::cl::opt<bool> clFlatten(
     "flatten",
@@ -2465,6 +2470,7 @@ int main(int argc, char **argv) {
     pyc::FuseCombOptions fuseCombOptions;
     fuseCombOptions.partition = *fuseCombPartition;
     fuseCombOptions.gsim.maxSupernodeSize = fuseCombMaxSupernodeSize;
+    fuseCombOptions.essent.smallPartCutoff = fuseCombSmallPartCutoff;
     pm.addNestedPass<func::FuncOp>(pyc::createFuseCombPass(fuseCombOptions));
   }
   pm.addPass(std::make_unique<CanonicalizeWorklistPass>());
