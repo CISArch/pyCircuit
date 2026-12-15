@@ -1,8 +1,8 @@
 // 裁剪版 MediumBOOM elaboration 配置。
 //
 // 目标：保留完整 MediumBOOM tile（WithNMediumBooms：fetchWidth=4、2 发射、
-// TAGE-L BPD、FPU、64 项 ROB、80/64 物理寄存器、4 路 I$/D$），裁掉全部
-// v2p v1 无法处理的部分：
+// TAGE-L BPD、FPU、64 项 ROB、80/64 物理寄存器、4 路 I$/D$），裁掉当初
+// Verilog 导入路线（已废弃）无法处理的部分：
 //   - 无 MMIO / Slave AXI 端口、无外部中断（WithNExtTopInterrupts(0)，
 //     消除 IntSyncCrossingSource 跨时钟域中断同步）
 //   - 无 BootROM / MaskROM / Debug（避免 AsyncResetReg / DTM/JTAG）
