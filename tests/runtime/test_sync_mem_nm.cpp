@@ -59,6 +59,47 @@ int main() {
   clk=Wire<1>{0}; om.tick_sample(); om.tick_commit(); ora=Wire<5>{3};
   clk=Wire<1>{1}; om.tick_sample(); om.tick_commit();
   if (ord.value()!=0x55) { printf("FAIL old-next: read %lx, want 0x55\n",(unsigned long)ord.value()); return 1; }
+  // Optional static init is visible before the first edge.
+  static const std::uint64_t initWords[8] = {0x11223344ull, 0, 0, 0, 0, 0, 0, 0x55667788ull};
+  using I = pyc::cpp::pycSyncMemNM<3, 32, 8, 1, 1>;
+  Wire<1> iclk{0}, irv{0}, iwv{0};
+  Wire<3> ira{0}, iwa{0};
+  Wire<32> ird{0}, iwd{0};
+  Wire<4> ist{0};
+  const pyc::cpp::Wire<1> *irens[] = {&irv};
+  const pyc::cpp::Wire<3> *iraddrs[] = {&ira};
+  pyc::cpp::Wire<32> *irdatas[] = {&ird};
+  const pyc::cpp::Wire<1> *iwvs[] = {&iwv};
+  const pyc::cpp::Wire<3> *iwaddrs[] = {&iwa};
+  const pyc::cpp::Wire<32> *iwdatas[] = {&iwd};
+  const pyc::cpp::Wire<4> *iwstrbs[] = {&ist};
+  I im(iclk, irens, iraddrs, irdatas, iwvs, iwaddrs, iwdatas, iwstrbs, initWords);
+  if (im.peekEntry(0) != 0x11223344ull || im.peekEntry(7) != 0x55667788ull) {
+    puts("FAIL init");
+    return 1;
+  }
+  // A write is sampled once per rising edge: a counter kept in memory
+  // advances by one per cycle under two-phase clocking.
+  Wire<1> cclk{0}, cr{1}, cwv{1};
+  Wire<5> caddr{0};
+  Wire<64> crd{0}, cwd{0};
+  Wire<8> cst{0xFF};
+  const pyc::cpp::Wire<1> *crens[] = {&cr};
+  const pyc::cpp::Wire<5> *craddrs[] = {&caddr};
+  pyc::cpp::Wire<64> *crdatas[] = {&crd};
+  const pyc::cpp::Wire<1> *cwvs[] = {&cwv};
+  const pyc::cpp::Wire<5> *cwaddrs[] = {&caddr};
+  const pyc::cpp::Wire<64> *cwdatas[] = {&cwd};
+  const pyc::cpp::Wire<8> *cwstrbs[] = {&cst};
+  pyc::cpp::pycSyncMemNM<5, 64, 32, 1, 1> cm(cclk, crens, craddrs, crdatas, cwvs, cwaddrs, cwdatas, cwstrbs);
+  for (unsigned i = 0; i < 16; ++i) {
+    cwd = Wire<64>{crd.value() + 1};
+    cclk = Wire<1>{1}; cm.tick_sample(); cm.tick_commit();
+    cwd = Wire<64>{crd.value() + 1};
+    cclk = Wire<1>{0}; cm.tick_sample(); cm.tick_commit();
+  }
+  if (crd.value() != 16) { printf("FAIL posedge counter: %lx\n",(unsigned long)crd.value()); return 1; }
+
   puts("SYNC_MEM_NM_TEST_OK");
   return 0;
 }

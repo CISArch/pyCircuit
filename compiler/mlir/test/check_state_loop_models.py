@@ -18,6 +18,8 @@ FIXTURES = (
     ("state_retime_codegen.mlir", "state_retime_model.cpp"),
     # Named stages become lazy tap probes (DelayLoop::TapView registration).
     ("state_loop_probe.mlir", "state_delay_tap_model.cpp"),
+    # State wired through pyc.wire/pyc.assign must stay a dependency.
+    ("state_wire_control.mlir", "state_wire_control_model.cpp"),
 )
 
 
@@ -40,7 +42,7 @@ def main() -> None:
                 if looped != (mode == "loop"):
                     raise AssertionError(f"{source} {mode}: loop lowering={looped}")
                 i = text.find("if (_pyc_fused_rise)")
-                j = text.find("void transfer()")
+                j = text.find("void tick_commit()")
                 if mode == "loop" and i >= 0 and j > i:
                     # The fused commit must stay single-phase and table-
                     # driven: direct_commit() with no per-lane emitted dirty

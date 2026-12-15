@@ -395,15 +395,29 @@ class Design:
         for cm in self._mods.values():
             parts.append(cm.mod.emit_func_mlir())
             parts.append("\n")
+        # External black-box module declarations (docs/external-modules.md).
+        ext_decls = getattr(self, "_ext_module_decls", None)
+        if ext_decls:
+            from .ext import ext_module_mlir
+
+            parts.extend(ext_module_mlir(decl) for decl in ext_decls)
         parts.append("}\n")
         return "".join(parts)
 
     def emit_module_mlir_map(self) -> dict[str, str]:
         """Emit deterministic single-module `.pyc` MLIR text per compiled symbol."""
         out: dict[str, str] = {}
+        # External black-box declarations keep every module .pyc standalone.
+        ext_decls = getattr(self, "_ext_module_decls", None) or []
         for sym in sorted(self._mods.keys()):
             cm = self._mods[sym]
             body = cm.mod.emit_func_mlir()
+            refs = set(self._deps_for_module_mlir(body))
+            ext_text = ""
+            if ext_decls:
+                from .ext import ext_module_mlir
+
+                ext_text = "".join(ext_module_mlir(x) for x in ext_decls if x.name in refs)
             deps = [d for d in self._deps_for_module_mlir(body) if d != sym and d in self._mods]
             dep_decls: list[str] = []
             for dep_sym in deps:
@@ -412,6 +426,7 @@ class Design:
                 f'module attributes {{pyc.top = @{sym}, pyc.frontend.contract = "{FRONTEND_CONTRACT}"}} {{\n'
                 + "".join(dep_decls)
                 + body
+                + ext_text
                 + "\n}\n"
             )
         return out

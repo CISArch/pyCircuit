@@ -149,6 +149,7 @@ for required in \
   'kOutValidChanged' \
   'kOutDataChanged' \
   'pyc_sync_mem_nm' \
+  'pycAsyncMemNM' \
   '_pyc_commit_changed_' \
   '_pyc_comb_dirty.markWordUnchecked'; do
   if ! grep -q "${required}" "${primitive_cpp}"; then
@@ -169,8 +170,8 @@ int main() {
     return 1;
   dut.clk = pyc::cpp::Wire<1>(1);
   dut.eval();
-  dut.tick();
-  dut.transfer();
+  dut.tick_sample();
+  dut.tick_commit();
   dut.eval();
   return dut.reg_data.word(0) == 8 ? 0 : 2;
 }

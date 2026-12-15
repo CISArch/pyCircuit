@@ -8,6 +8,7 @@ include "mlir/IR/OpBase.td"
 include "mlir/IR/CommonAttrConstraints.td"
 include "mlir/Interfaces/SideEffectInterfaces.td"
 include "mlir/Interfaces/InferTypeOpInterface.td"
+include "mlir/IR/SymbolInterfaces.td"
 include "pyc/Dialect/PYC/PYCTypes.td"
 
 class PYC_Op<string mnemonic, list<Trait> traits = []> :
@@ -256,6 +257,41 @@ def PYC_ConcatOp : PYC_Op<"concat", [Pure]> {
   let hasFolder = 1;
 }
 
+def PYC_PrioSelectOp : PYC_Op<"prio_select",
+    [Pure, SameVariadicOperandSize]> {
+  let summary = "Priority select: first high condition wins";
+  let description = [{
+    Selects vals[i] when conds[i] is high, scanning operands in order so the
+    lowest index with a high condition wins; selects default when every
+    condition is low. conds are i1 and conds/vals have equal length.
+  }];
+  let arguments = (ins
+    AnyInteger:$defaultValue,
+    Variadic<I1>:$conds,
+    Variadic<AnyInteger>:$vals
+  );
+  let results = (outs AnyInteger:$result);
+  let hasVerifier = 1;
+  let hasCustomAssemblyFormat = 1;
+}
+
+def PYC_IndexedSelectOp : PYC_Op<"indexed_select", [Pure]> {
+  let summary = "Select from a contiguous table of values by index";
+  let description = [{
+    Selects arms[i] when (index - lo) == i for i in [0, n) and selects
+    default otherwise. lo is the key covered by arms[0].
+  }];
+  let arguments = (ins
+    AnyInteger:$index,
+    AnyInteger:$defaultValue,
+    Variadic<AnyInteger>:$arms,
+    I64Attr:$lo
+  );
+  let results = (outs AnyInteger:$result);
+  let hasVerifier = 1;
+  let hasCustomAssemblyFormat = 1;
+}
+
 def PYC_AliasOp : PYC_Op<"alias", [SameOperandsAndResultType,
     DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let summary = "Alias a value (for naming / debug)";
@@ -285,6 +321,22 @@ def PYC_AssignOp : PYC_Op<"assign", [SameTypeOperands, MemoryEffects<[MemWrite]>
   let assemblyFormat = "$dst `,` $src attr-dict `:` type($dst)";
 }
 
+//===----------------------------------------------------------------------===//
+// Component descriptor attributes (read by the emitters)
+//===----------------------------------------------------------------------===//
+
+// Optional so IR emitted before these declarations keeps parsing; the value
+// ranges are checked by the ODS invariants.
+
+def PYC_OptDepthAttr : OptionalAttr<ConfinedAttr<I64Attr, [IntMinValue<1>]>>;
+def PYC_OptPortCountAttr
+    : OptionalAttr<ConfinedAttr<I64Attr, [IntMinValue<1>, IntMaxValue<64>]>>;
+// Delay-line depths are packed with the loop id as `id * 256 + depth` by the
+// C++ emitter, so they must stay below 256.  Semantic bounds (delay_line > 1,
+// tap <= line depth) stay in the verifier.
+def PYC_DelayDepthAttr
+    : OptionalAttr<ConfinedAttr<I64Attr, [IntMinValue<1>, IntMaxValue<255>]>>;
+
 def PYC_RegOp : PYC_Op<"reg", [MemoryEffects<[MemRead, MemWrite]>, AllTypesMatch<["next", "init", "q"]>]> {
   let summary = "Clocked register with reset + enable";
   let arguments = (ins PYC_ClockType:$clk, PYC_ResetType:$rst, I1:$en, AnyInteger:$next, AnyInteger:$init);
@@ -297,7 +349,7 @@ def PYC_RegOp : PYC_Op<"reg", [MemoryEffects<[MemRead, MemWrite]>, AllTypesMatch
 // may choose an efficient simulator representation, but retain DEPTH states.
 def PYC_DelayLineOp : PYC_Op<"delay_line", [MemoryEffects<[MemRead, MemWrite]>, AllTypesMatch<["next", "init", "q"]>]> {
   let summary = "Fixed-latency delay line with reset + enable";
-  let arguments = (ins PYC_ClockType:$clk, PYC_ResetType:$rst, I1:$en, AnyInteger:$next, AnyInteger:$init);
+  let arguments = (ins PYC_ClockType:$clk, PYC_ResetType:$rst, I1:$en, AnyInteger:$next, AnyInteger:$init, PYC_DelayDepthAttr:$depth);
   let results = (outs AnyInteger:$q);
   let hasVerifier = 1;
   let assemblyFormat = "$clk `,` $rst `,` $en `,` $next `,` $init attr-dict `:` type($q)";
@@ -310,7 +362,7 @@ def PYC_DelayTapOp : PYC_Op<"delay_tap",
     [AllTypesMatch<["line", "tap"]>,
      DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let summary = "Read-only fixed-depth delay-line tap";
-  let arguments = (ins AnyInteger:$line);
+  let arguments = (ins AnyInteger:$line, PYC_DelayDepthAttr:$depth);
   let results = (outs AnyInteger:$tap);
   let hasVerifier = 1;
   let assemblyFormat = "$line attr-dict `:` type($tap)";
@@ -318,25 +370,28 @@ def PYC_DelayTapOp : PYC_Op<"delay_tap",
 
 def PYC_FifoOp : PYC_Op<"fifo", [MemoryEffects<[MemRead, MemWrite]>, AllTypesMatch<["in_data", "out_data"]>]> {
   let summary = "Ready/valid FIFO (single-clock, strict handshake)";
-  let arguments = (ins PYC_ClockType:$clk, PYC_ResetType:$rst, I1:$in_valid, AnyInteger:$in_data, I1:$out_ready);
+  let arguments = (ins PYC_ClockType:$clk, PYC_ResetType:$rst, I1:$in_valid, AnyInteger:$in_data, I1:$out_ready, PYC_OptDepthAttr:$depth);
   let results = (outs I1:$in_ready, I1:$out_valid, AnyInteger:$out_data);
   let hasVerifier = 1;
   let assemblyFormat = "$clk `,` $rst `,` $in_valid `,` $in_data `,` $out_ready attr-dict `:` type($in_data)";
 }
 
-def PYC_ByteMemOp : PYC_Op<"byte_mem", [MemoryEffects<[MemRead, MemWrite]>,
-                                       AllTypesMatch<["raddr", "waddr"]>,
-                                       AllTypesMatch<["wdata", "rdata"]>]> {
-  let summary = "Byte-addressed memory (async read, sync write, prototype)";
-  let arguments = (ins PYC_ClockType:$clk,
-                       AnyInteger:$raddr,
-                       I1:$wvalid,
-                       AnyInteger:$waddr,
-                       AnyInteger:$wdata,
-                       AnyInteger:$wstrb);
-  let results = (outs AnyInteger:$rdata);
+def PYC_AsyncMemNMOp : PYC_Op<"async_mem_nm", [MemoryEffects<[MemRead, MemWrite]>, AttrSizedOperandSegments]> {
+  let summary = "Byte-addressed N-read x M-write memory (combinational read, synchronous write; higher write index wins same-address conflicts; reads see pre-write data)";
+  let arguments = (ins Variadic<I1>:$rens,
+                        Variadic<AnyInteger>:$raddrs,
+                        Variadic<I1>:$wvalids,
+                        Variadic<AnyInteger>:$waddrs,
+                        Variadic<AnyInteger>:$wdatas,
+                        Variadic<AnyInteger>:$wstrbs,
+                        PYC_ClockType:$clk,
+                        OptionalAttr<StrAttr>:$init,
+                        PYC_OptDepthAttr:$depth,
+                        PYC_OptPortCountAttr:$rd_ports,
+                        PYC_OptPortCountAttr:$wr_ports,
+                        OptionalAttr<StrAttr>:$name);
+  let results = (outs Variadic<AnyInteger>:$rdatas);
   let hasVerifier = 1;
-  let assemblyFormat = "$clk `,` $raddr `,` $wvalid `,` $waddr `,` $wdata `,` $wstrb attr-dict `:` type($raddr) `,` type($rdata) `,` type($wstrb)";
 }
 
 def PYC_SyncMemNMOp : PYC_Op<"sync_mem_nm", [MemoryEffects<[MemRead, MemWrite]>, AttrSizedOperandSegments]> {
@@ -348,7 +403,12 @@ def PYC_SyncMemNMOp : PYC_Op<"sync_mem_nm", [MemoryEffects<[MemRead, MemWrite]>,
                         Variadic<AnyInteger>:$wdatas,
                         Variadic<AnyInteger>:$wstrbs,
                         PYC_ClockType:$clk,
-                        DefaultValuedStrAttr<StrAttr, "forward">:$read_mode);
+                        DefaultValuedStrAttr<StrAttr, "forward">:$read_mode,
+                        OptionalAttr<StrAttr>:$init,
+                        PYC_OptDepthAttr:$depth,
+                        PYC_OptPortCountAttr:$rd_ports,
+                        PYC_OptPortCountAttr:$wr_ports,
+                        OptionalAttr<StrAttr>:$name);
   let results = (outs Variadic<AnyInteger>:$rdatas);
   let hasVerifier = 1;
 }
@@ -361,7 +421,8 @@ def PYC_AsyncFifoOp : PYC_Op<"async_fifo", [MemoryEffects<[MemRead, MemWrite]>, 
                        PYC_ResetType:$out_rst,
                        I1:$in_valid,
                        AnyInteger:$in_data,
-                       I1:$out_ready);
+                       I1:$out_ready,
+                       PYC_OptDepthAttr:$depth);
   let results = (outs I1:$in_ready, I1:$out_valid, AnyInteger:$out_data);
   let hasVerifier = 1;
   let assemblyFormat = "$in_clk `,` $in_rst `,` $out_clk `,` $out_rst `,` $in_valid `,` $in_data `,` $out_ready attr-dict `:` type($in_data)";
@@ -373,6 +434,21 @@ def PYC_CdcSyncOp : PYC_Op<"cdc_sync", [MemoryEffects<[MemRead, MemWrite]>, AllT
   let results = (outs AnyInteger:$out);
   let hasVerifier = 1;
   let assemblyFormat = "$clk `,` $rst `,` $in attr-dict `:` type($out)";
+}
+
+// External black-box module declaration (docs/external-modules.md): the symbol
+// has no body; its semantics live in user backend artifacts. InstanceOp may
+// reference it, and analyses stop at that boundary instead of traversing.
+def PYC_ExtModuleOp : PYC_Op<"ext_module", [Symbol]> {
+  let summary = "External black-box module declaration";
+  let arguments = (ins SymbolNameAttr:$sym_name,
+                      TypeAttrOf<FunctionType>:$function_type,
+                      OptionalAttr<StrAttr>:$verilog_top,
+                      OptionalAttr<ArrayAttr>:$arg_names,
+                      OptionalAttr<ArrayAttr>:$result_names,
+                      OptionalAttr<DictionaryAttr>:$comb_cut);
+  let hasVerifier = 1;
+  let assemblyFormat = "$sym_name attr-dict `:` $function_type";
 }
 
 def PYC_InstanceOp : PYC_Op<"instance", []> {

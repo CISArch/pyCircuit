@@ -2,6 +2,7 @@
 
 #include "pyc/Dialect/PYC/PYCDialect.h"
 #include "pyc/Dialect/PYC/PYCTypes.h"
+#include "pyc/Dialect/PYC/MemInitAttr.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -17,6 +18,8 @@
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/raw_ostream.h"
 
+#include <cstdint>
+#include <limits>
 #include <optional>
 
 using namespace mlir;
@@ -758,10 +761,10 @@ LogicalResult DelayLineOp::verify() {
     return emitOpError("init type must match next type");
   if (getQ().getType() != nextTy)
     return emitOpError("result type must match next type");
-  auto depthAttr = (*this)->getAttrOfType<IntegerAttr>("depth");
-  if (!depthAttr)
+  auto depth = getDepth();
+  if (!depth)
     return emitOpError("requires integer attribute `depth`");
-  if (depthAttr.getValue().getSExtValue() <= 1)
+  if (*depth <= 1)
     return emitOpError("depth must be > 1");
   return success();
 }
@@ -778,17 +781,13 @@ LogicalResult DelayTapOp::verify() {
   auto delay = line.getDefiningOp<DelayLineOp>();
   if (!delay)
     return emitOpError("line must be defined by pyc.delay_line");
-  auto depthAttr = delay->getAttrOfType<IntegerAttr>("depth");
-  if (!depthAttr)
+  auto lineDepth = delay.getDepth();
+  if (!lineDepth)
     return emitOpError("line delay_line is missing integer attribute `depth`");
-  auto tapAttr = (*this)->getAttrOfType<IntegerAttr>("depth");
-  if (!tapAttr)
+  auto tapDepth = getDepth();
+  if (!tapDepth)
     return emitOpError("requires integer attribute `depth`");
-  int64_t tapDepth = tapAttr.getInt();
-  int64_t lineDepth = depthAttr.getInt();
-  if (tapDepth <= 0)
-    return emitOpError("tap depth must be > 0");
-  if (tapDepth > lineDepth)
+  if (*tapDepth > *lineDepth)
     return emitOpError("tap depth must not exceed delay_line depth");
   return success();
 }
@@ -798,64 +797,99 @@ LogicalResult FifoOp::verify() {
   auto outTy = getOutData().getType();
   if (inTy != outTy)
     return emitOpError("out_data type must match in_data type");
-  auto depthAttr = (*this)->getAttrOfType<IntegerAttr>("depth");
-  if (!depthAttr)
+  auto depth = getDepth();
+  if (!depth)
     return emitOpError("requires integer attribute `depth`");
-  if (depthAttr.getValue().getSExtValue() <= 0)
-    return emitOpError("depth must be > 0");
   return success();
 }
 
-LogicalResult ByteMemOp::verify() {
-  auto addrTy = dyn_cast<IntegerType>(getRaddr().getType());
-  auto waddrTy = dyn_cast<IntegerType>(getWaddr().getType());
-  if (!addrTy || !waddrTy)
+static LogicalResult verifyMemInit(Operation *op, StringRef init,
+                                   std::uint64_t expectedBytes) {
+  auto bytes = decodeMemInitBytes(init);
+  if (!bytes)
+    return op->emitOpError("init must be a non-empty even-length hex string");
+  if (bytes->size() != expectedBytes)
+    return op->emitOpError("init length must be ")
+           << expectedBytes << " bytes (got " << bytes->size() << ")";
+  return success();
+}
+
+LogicalResult AsyncMemNMOp::verify() {
+  auto rdPorts = getRdPorts();
+  auto wrPorts = getWrPorts();
+  if (!rdPorts || !wrPorts)
+    return emitOpError("requires integer attributes `rd_ports`/`wr_ports`");
+  int64_t R = static_cast<int64_t>(*rdPorts);
+  int64_t W = static_cast<int64_t>(*wrPorts);
+  if ((int64_t)getRens().size() != R || (int64_t)getRaddrs().size() != R)
+    return emitOpError("rens/raddrs sizes must equal rd_ports");
+  if ((int64_t)getResultTypes().size() != R)
+    return emitOpError("result count must equal rd_ports");
+  if ((int64_t)getWvalids().size() != W || (int64_t)getWaddrs().size() != W ||
+      (int64_t)getWdatas().size() != W || (int64_t)getWstrbs().size() != W)
+    return emitOpError("write operand group sizes must equal wr_ports");
+
+  auto addrTy = dyn_cast<IntegerType>(getRaddrs()[0].getType());
+  if (!addrTy)
     return emitOpError("only supports integer address types");
-  if (addrTy != waddrTy)
-    return emitOpError("waddr type must match raddr type");
+  for (auto v : getRaddrs())
+    if (v.getType() != addrTy)
+      return emitOpError("all raddrs must share one type");
+  for (auto v : getWaddrs())
+    if (v.getType() != addrTy)
+      return emitOpError("all waddrs must match raddr type");
 
-  auto dataTy = dyn_cast<IntegerType>(getWdata().getType());
-  auto rdataTy = dyn_cast<IntegerType>(getRdata().getType());
-  if (!dataTy || !rdataTy)
+  auto dataTy = dyn_cast<IntegerType>(getWdatas()[0].getType());
+  if (!dataTy)
     return emitOpError("only supports integer data types");
-  if (dataTy != rdataTy)
-    return emitOpError("rdata type must match wdata type");
-
   unsigned dataW = dataTy.getWidth();
-  if (dataW == 0)
-    return emitOpError("data width must be >= 1");
+  if (dataW == 0 || (dataW % 8) != 0)
+    return emitOpError("byte-addressed data width must be a multiple of 8");
+  for (auto v : getWdatas())
+    if (v.getType() != dataTy)
+      return emitOpError("all wdatas must share one type");
+  for (auto ty : getResultTypes())
+    if (ty != dataTy)
+      return emitOpError("all rdatas must match wdata type");
 
-  auto strbTy = dyn_cast<IntegerType>(getWstrb().getType());
+  auto strbTy = dyn_cast<IntegerType>(getWstrbs()[0].getType());
   if (!strbTy)
     return emitOpError("only supports integer wstrb types");
-  if (strbTy.getWidth() != ((dataW + 7) / 8))
-    return emitOpError("wstrb width must be ceil(data_width / 8)");
+  if (strbTy.getWidth() != (dataW / 8))
+    return emitOpError("wstrb width must be data_width / 8");
+  for (auto v : getWstrbs())
+    if (v.getType() != strbTy)
+      return emitOpError("all wstrbs must share one type");
 
-  auto depthAttr = (*this)->getAttrOfType<IntegerAttr>("depth");
+  auto depthAttr = getDepth();
   if (!depthAttr)
     return emitOpError("requires integer attribute `depth` (bytes)");
-  if (depthAttr.getValue().getSExtValue() <= 0)
+  int64_t depth = static_cast<int64_t>(*depthAttr);
+  if (depth <= 0)
     return emitOpError("depth must be > 0");
 
-  if (auto nameAttr = (*this)->getAttrOfType<StringAttr>("name")) {
-    if (nameAttr.getValue().empty())
+  if (auto nameAttr = getName()) {
+    if (nameAttr->empty())
       return emitOpError("name must be non-empty when provided");
+  }
+
+  if (auto init = getInit()) {
+    if (depth > (int64_t)(std::numeric_limits<std::uint64_t>::max() / 2))
+      return emitOpError("depth is too large for init");
+    if (failed(verifyMemInit(*this, *init, (std::uint64_t)depth)))
+      return failure();
   }
 
   return success();
 }
 
 LogicalResult SyncMemNMOp::verify() {
-  auto rdAttr = (*this)->getAttrOfType<IntegerAttr>("rd_ports");
-  auto wrAttr = (*this)->getAttrOfType<IntegerAttr>("wr_ports");
-  if (!rdAttr || !wrAttr)
+  auto rdPorts = getRdPorts();
+  auto wrPorts = getWrPorts();
+  if (!rdPorts || !wrPorts)
     return emitOpError("requires integer attributes `rd_ports`/`wr_ports`");
-  int64_t R = rdAttr.getValue().getSExtValue();
-  int64_t W = wrAttr.getValue().getSExtValue();
-  if (R <= 0 || R > 64)
-    return emitOpError("rd_ports must be in 1..64");
-  if (W <= 0)
-    return emitOpError("wr_ports must be > 0");
+  int64_t R = static_cast<int64_t>(*rdPorts);
+  int64_t W = static_cast<int64_t>(*wrPorts);
   if ((int64_t)getRens().size() != R || (int64_t)getRaddrs().size() != R)
     return emitOpError("rens/raddrs sizes must equal rd_ports");
   if ((int64_t)getResultTypes().size() != R)
@@ -900,15 +934,24 @@ LogicalResult SyncMemNMOp::verify() {
     if (v.getType() != strbTy)
       return emitOpError("all wstrbs must share one type");
 
-  auto depthAttr = (*this)->getAttrOfType<IntegerAttr>("depth");
+  auto depthAttr = getDepth();
   if (!depthAttr)
     return emitOpError("requires integer attribute `depth` (entries)");
-  if (depthAttr.getValue().getSExtValue() <= 0)
+  int64_t depth = static_cast<int64_t>(*depthAttr);
+  if (depth <= 0)
     return emitOpError("depth must be > 0");
 
-  if (auto nameAttr = (*this)->getAttrOfType<StringAttr>("name")) {
-    if (nameAttr.getValue().empty())
+  if (auto nameAttr = getName()) {
+    if (nameAttr->empty())
       return emitOpError("name must be non-empty when provided");
+  }
+
+  if (auto init = getInit()) {
+    std::uint64_t entryBytes = (dataW + 7) / 8;
+    if (depth > (int64_t)(std::numeric_limits<std::uint64_t>::max() / entryBytes))
+      return emitOpError("depth is too large for init");
+    if (failed(verifyMemInit(*this, *init, (std::uint64_t)depth * entryBytes)))
+      return failure();
   }
   return success();
 }
@@ -918,10 +961,10 @@ LogicalResult AsyncFifoOp::verify() {
   auto outTy = getOutData().getType();
   if (inTy != outTy)
     return emitOpError("out_data type must match in_data type");
-  auto depthAttr = (*this)->getAttrOfType<IntegerAttr>("depth");
+  auto depthAttr = getDepth();
   if (!depthAttr)
     return emitOpError("requires integer attribute `depth`");
-  std::int64_t depth = depthAttr.getValue().getSExtValue();
+  std::int64_t depth = static_cast<std::int64_t>(*depthAttr);
   if (depth < 2)
     return emitOpError("depth must be >= 2");
   // Prototype async FIFO assumes a power-of-two depth for gray-code pointers.
@@ -955,11 +998,13 @@ LogicalResult InstanceOp::verify() {
     return emitOpError("must be contained in an MLIR module");
 
   Operation *sym = SymbolTable::lookupSymbolIn(module, calleeAttr);
-  auto callee = dyn_cast_or_null<func::FuncOp>(sym);
-  if (!callee)
-    return emitOpError("callee must reference a func.func");
-
-  FunctionType ft = callee.getFunctionType();
+  FunctionType ft;
+  if (auto ext = dyn_cast_or_null<ExtModuleOp>(sym))
+    ft = ext.getFunctionType();
+  else if (auto callee = dyn_cast_or_null<func::FuncOp>(sym))
+    ft = callee.getFunctionType();
+  else
+    return emitOpError("callee must reference a func.func or pyc.ext_module");
   if (ft.getNumInputs() != getNumOperands())
     return emitOpError("operand count does not match callee signature");
   if (ft.getNumResults() != getNumResults())
@@ -981,6 +1026,39 @@ LogicalResult InstanceOp::verify() {
       return emitOpError("name must be non-empty when provided");
   }
 
+  return success();
+}
+
+LogicalResult ExtModuleOp::verify() {
+  FunctionType ft = getFunctionType();
+  if (auto names = getArgNames(); names && names->size() != ft.getNumInputs())
+    return emitOpError("arg_names arity must match input count");
+  if (auto names = getResultNames(); names && names->size() != ft.getNumResults())
+    return emitOpError("result_names arity must match result count");
+  if (auto cut = getCombCut()) {
+    auto argNames = getArgNames();
+    auto resultNames = getResultNames();
+    auto has = [](std::optional<ArrayAttr> names, StringRef s) {
+      if (!names)
+        return false;
+      return llvm::any_of(*names, [&](Attribute a) {
+        auto str = dyn_cast<StringAttr>(a);
+        return str && str.getValue() == s;
+      });
+    };
+    for (NamedAttribute entry : *cut) {
+      if (!has(argNames, entry.getName().getValue()))
+        return emitOpError("comb_cut key must name an input port: ") << entry.getName().getValue();
+      auto outs = dyn_cast<ArrayAttr>(entry.getValue());
+      if (!outs)
+        return emitOpError("comb_cut value must be an array of output port names");
+      for (Attribute o : outs) {
+        auto str = dyn_cast<StringAttr>(o);
+        if (!str || !has(resultNames, str.getValue()))
+          return emitOpError("comb_cut value must name an output port: ") << o;
+      }
+    }
+  }
   return success();
 }
 
@@ -1092,6 +1170,109 @@ DEFINE_COMPARE_BINARY_VERIFY(UltOp)
 DEFINE_COMPARE_BINARY_VERIFY(SltOp)
 
 #undef DEFINE_COMPARE_BINARY_VERIFY
+
+
+
+ParseResult PrioSelectOp::parse(OpAsmParser &parser, OperationState &result) {
+  SmallVector<OpAsmParser::UnresolvedOperand> condOperands, valOperands;
+  OpAsmParser::UnresolvedOperand defaultOperand;
+  Type payloadTy;
+  auto condItem = [&]() -> ParseResult {
+    OpAsmParser::UnresolvedOperand c;
+    if (parser.parseOperand(c))
+      return failure();
+    condOperands.push_back(c);
+    return success();
+  };
+  auto valItem = [&]() -> ParseResult {
+    OpAsmParser::UnresolvedOperand v;
+    if (parser.parseOperand(v))
+      return failure();
+    valOperands.push_back(v);
+    return success();
+  };
+  if (parser.parseOperand(defaultOperand) || parser.parseComma() ||
+      parser.parseCommaSeparatedList(OpAsmParser::Delimiter::Square, condItem) ||
+      parser.parseComma() ||
+      parser.parseCommaSeparatedList(OpAsmParser::Delimiter::Square, valItem) ||
+      parser.parseOptionalAttrDict(result.attributes) ||
+      parser.parseColonType(payloadTy) ||
+      parser.resolveOperand(defaultOperand, payloadTy, result.operands) ||
+      parser.resolveOperands(condOperands, parser.getBuilder().getI1Type(),
+                             result.operands) ||
+      parser.resolveOperands(valOperands, payloadTy, result.operands))
+    return failure();
+  result.addTypes(payloadTy);
+  return success();
+}
+
+void PrioSelectOp::print(OpAsmPrinter &p) {
+  p << " " << getDefaultValue() << ", [";
+  llvm::interleaveComma(getConds(), p);
+  p << "], [";
+  llvm::interleaveComma(getVals(), p);
+  p << "]";
+  p.printOptionalAttrDict((*this)->getAttrs());
+  p << " : " << getDefaultValue().getType();
+}
+
+LogicalResult PrioSelectOp::verify() {
+  if (getConds().empty())
+    return emitOpError("needs at least one condition");
+  if (getConds().size() != getVals().size())
+    return emitOpError("conds and vals must have equal length");
+  Type payload = getDefaultValue().getType();
+  if (getResult().getType() != payload)
+    return emitOpError("result type must match the default type");
+  for (Value v : getVals())
+    if (v.getType() != payload)
+      return emitOpError("vals must match the default type");
+  return success();
+}
+
+ParseResult IndexedSelectOp::parse(OpAsmParser &parser,
+                                   OperationState &result) {
+  OpAsmParser::UnresolvedOperand indexOperand, defaultOperand;
+  SmallVector<OpAsmParser::UnresolvedOperand> armOperands;
+  Type indexTy, payloadTy;
+  auto armItem = [&]() -> ParseResult {
+    OpAsmParser::UnresolvedOperand a;
+    if (parser.parseOperand(a))
+      return failure();
+    armOperands.push_back(a);
+    return success();
+  };
+  if (parser.parseOperand(indexOperand) || parser.parseComma() ||
+      parser.parseOperand(defaultOperand) || parser.parseComma() ||
+      parser.parseCommaSeparatedList(OpAsmParser::Delimiter::Square, armItem) ||
+      parser.parseOptionalAttrDict(result.attributes) ||
+      parser.parseColonType(indexTy) || parser.parseComma() ||
+      parser.parseType(payloadTy) ||
+      parser.resolveOperand(indexOperand, indexTy, result.operands) ||
+      parser.resolveOperand(defaultOperand, payloadTy, result.operands) ||
+      parser.resolveOperands(armOperands, payloadTy, result.operands))
+    return failure();
+  result.addTypes(payloadTy);
+  return success();
+}
+
+void IndexedSelectOp::print(OpAsmPrinter &p) {
+  p << " " << getIndex() << ", " << getDefaultValue() << ", [";
+  llvm::interleaveComma(getArms(), p);
+  p << "]";
+  p.printOptionalAttrDict((*this)->getAttrs());
+  p << " : " << getIndex().getType() << ", " << getDefaultValue().getType();
+}
+
+LogicalResult IndexedSelectOp::verify() {
+  Type payload = getDefaultValue().getType();
+  if (getResult().getType() != payload)
+    return emitOpError("result type must match the default type");
+  for (Value arm : getArms())
+    if (arm.getType() != payload)
+      return emitOpError("arms must match the default type");
+  return success();
+}
 
 
 #define GET_OP_CLASSES
