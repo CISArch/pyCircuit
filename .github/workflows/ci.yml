@@ -94,6 +94,9 @@ jobs:
           python flows/tools/test_cpp_pch_headers.py
           python flows/tools/test_cpp_pch_cache.py
 
+      - name: Test two-stage PGO build support
+        run: python flows/tools/test_build_cpp_manifest_pgo.py
+
   build-linux:
     name: "G0: Build Toolchain (Linux)"
     runs-on: ubuntu-24.04
@@ -236,6 +239,8 @@ jobs:
             bash compiler/mlir/test/comb_dirty_scheduler_smoke.sh
           PYCC="$PYC_TOOLCHAIN_ROOT/bin/pycc" \
             bash compiler/mlir/test/comb_false_cycle_smoke.sh
+          PYCC="$PYC_TOOLCHAIN_ROOT/bin/pycc" \
+            bash compiler/mlir/test/tick_nopoll_smoke.sh
           PYCC="$PYC_TOOLCHAIN_ROOT/bin/pycc" \
             bash compiler/mlir/test/instance_vector_cache_smoke.sh
           bash tests/runtime/run_change_scheduler.sh
