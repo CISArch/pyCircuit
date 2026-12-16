@@ -19,16 +19,15 @@ void posedge(pycDelayLine<8, 2> &delay, Wire<1> &clk) {
 }
 
 void testScalarCommitReportsTailChange() {
-  Wire<1> clk{}, rst{}, en{};
+  Wire<1> clk{}, rst{};
   Wire<8> d{}, init{}, q{};
-  pycDelayLine<8, 2> delay(clk, rst, en, d, init, q);
+  pycDelayLine<8, 2> delay(clk, rst, d, init, q);
 
   // No pending edge: no wake for anyone.
   assert(!delay.has_pending());
   assert(!delay.tick_commit());
 
   rst = Wire<1>(1);
-  en = Wire<1>(0);
   init = Wire<8>(0);
   posedge(delay, clk);
   // The commit advances state, so tap consumers must wake (has_pending);
@@ -39,7 +38,6 @@ void testScalarCommitReportsTailChange() {
   assert(q.value() == 0);
 
   rst = Wire<1>(0);
-  en = Wire<1>(1);
   d = Wire<8>(7);
   posedge(delay, clk);
   // Tail q is still 0, but tap(1) shifted from 0 to 7: tick_commit reports

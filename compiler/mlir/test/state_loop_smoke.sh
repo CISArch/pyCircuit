@@ -34,6 +34,12 @@ trap 'rm -rf "${TMP_DIR}"' EXIT
 "${FILECHECK_BIN}" "${TEST}/state_loop_partition.mlir" \
   --input-file="${TMP_DIR}/partition.mlir"
 
+"${PYC_OPT}" "${TEST}/state_loop_partition.mlir" \
+  --pass-pipeline='builtin.module(func.func(pyc-state-loop-partition, pyc-state-loop-partition))' \
+  -o "${TMP_DIR}/partition_twice.mlir"
+"${FILECHECK_BIN}" "${TEST}/state_loop_partition.mlir" --check-prefix=TWICE \
+  --input-file="${TMP_DIR}/partition_twice.mlir"
+
 python3 "${TEST}/check_state_loop_models.py" \
   --pycc "${PYCC}" --cxx "${CXX:-c++}"
 
