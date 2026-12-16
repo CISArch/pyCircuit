@@ -1345,7 +1345,7 @@ struct RetimePipelinesPass
       *this, "forward",
       llvm::cl::desc("Push registers as far downstream as possible instead "
                      "of the local pipeline rewrites"),
-      llvm::cl::init(false)};
+      llvm::cl::init(true)};
 
   StringRef getArgument() const override { return "pyc-retime-pipelines"; }
   StringRef getDescription() const override {

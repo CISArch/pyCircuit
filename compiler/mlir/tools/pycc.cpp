@@ -195,7 +195,7 @@ static llvm::cl::opt<bool> retimeForward(
     "retime-forward",
     llvm::cl::desc("Push registers as far downstream as possible in "
                    "pyc-state-optimize (C++ emit only)"),
-    llvm::cl::init(false));
+    llvm::cl::init(true));
 
 static llvm::cl::opt<std::string> targetKind("target", llvm::cl::desc("Target: default|fpga"),
                                              llvm::cl::init("default"));

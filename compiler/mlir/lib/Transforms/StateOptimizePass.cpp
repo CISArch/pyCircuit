@@ -51,7 +51,7 @@ struct StateOptimizePass
   Option<bool> forward{
       *this, "forward",
       llvm::cl::desc("Push registers as far downstream as possible"),
-      llvm::cl::init(false)};
+      llvm::cl::init(true)};
 
   StringRef getArgument() const override { return "pyc-state-optimize"; }
   StringRef getDescription() const override {
