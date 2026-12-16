@@ -2424,10 +2424,11 @@ int main(int argc, char **argv) {
   pm.addPass(pyc::createCheckClockDomainsPass());
   pm.addNestedPass<func::FuncOp>(pyc::createPackI1RegsPass());
   // Loop partition runs after all state rewrites so loops cover the final
-  // state set; the C++ emitter reads the ids. fuse-comb only hoists state,
-  // keeping its relative order.
-  if (emitKind == "cpp" && stateLoop)
-    pm.addNestedPass<func::FuncOp>(pyc::createStateLoopPartitionPass());
+  // state set. Its enable fold is required by the C++ runtime, which has no
+  // enable input; the ids are read only when state loops are enabled.
+  if (emitKind == "cpp")
+    pm.addNestedPass<func::FuncOp>(
+        pyc::createStateLoopPartitionPass(stateLoop));
   // Demand mode drops undemanded pyc.name after identities were remapped,
   // before fuse-comb treats leftover names as barriers.
   if (emitKind == "cpp")

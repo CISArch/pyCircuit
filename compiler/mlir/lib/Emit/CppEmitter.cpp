@@ -1469,6 +1469,10 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
       return f.emitError(
           "C++ member placement missing; run pyc-cpp-placement before emit");
 
+  if (!f.isDeclaration() && !f->hasAttr("pyc.state_hold_folded"))
+    return f.emitError(
+        "state enable not folded; run pyc-state-loop-partition before emit");
+
   if (!llvm::hasSingleElement(f.getBody()))
     return f.emitError("C++ emitter currently supports single-block functions only");
   auto schedule = readEmissionSchedule(f);
@@ -1654,8 +1658,7 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
   llvm::DenseSet<Operation *> fusedRegOps;
   if (tickFuseSingleClock && !tickFuseClk.empty())
     for (auto r : regs)
-      if (!dependsOnState(r.getNext()) && !dependsOnState(r.getRst()) &&
-          !dependsOnState(r.getEn()))
+      if (!dependsOnState(r.getNext()) && !dependsOnState(r.getRst()))
         fusedRegOps.insert(r.getOperation());
 
   // RegLoop grouping: scalar regs carrying pyc.loop_id lower into per-loop
@@ -1664,13 +1667,11 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
   llvm::DenseSet<int64_t> fusedRegLoops; // loops whose lanes are all fused
   llvm::DenseMap<int64_t, llvm::SmallVector<pyc::RegOp>> regLoopRegs;
   llvm::SmallVector<pyc::RegOp> unloopedRegs;
-  // Control refinement: lanes share one RegLoop only when their (rst, en)
-  // wires match too (clk is already the loop id), so every emitted loop has
-  // uniform control pointers and the runtime sharedCtrl_ fast path always
-  // applies. Groups are numbered by first appearance; the rewritten
-  // pyc.loop_id below keeps every consumer consistent.
-  std::map<std::tuple<int64_t, const void *, const void *>, int64_t>
-      regCtrlGroups;
+  // Control refinement: lanes share one RegLoop only when their rst wires
+  // match too (clk is already the loop id), so every emitted loop has one
+  // uniform control pointer. Groups are numbered by first appearance; the
+  // rewritten pyc.loop_id below keeps every consumer consistent.
+  std::map<std::tuple<int64_t, const void *>, int64_t> regCtrlGroups;
   for (pyc::RegOp r : regs) {
     auto idAttr = r->getAttrOfType<IntegerAttr>("pyc.loop_id");
     if (!idAttr) {
@@ -1681,8 +1682,8 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
     // Fused (single-phase) and phased lanes live in separate loops; widths
     // mix inside one width-erased RegLoopDyn (per-lane word count).
     const bool fused = fusedRegOps.count(r.getOperation());
-    const auto cgKey = std::make_tuple(
-        id, r.getRst().getAsOpaquePointer(), r.getEn().getAsOpaquePointer());
+    const auto cgKey =
+        std::make_tuple(id, r.getRst().getAsOpaquePointer());
     const auto [git, inserted] = regCtrlGroups.try_emplace(
         cgKey, static_cast<int64_t>(regCtrlGroups.size()));
     const int64_t key = git->second * 2 + fused;
@@ -1710,12 +1711,11 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
   // DelayLoop buckets: key = (loop_id, depth); width is per-lane now.
   llvm::DenseMap<int64_t, llvm::SmallVector<pyc::DelayLineOp>> delayLoopLines;
   llvm::SmallVector<pyc::DelayLineOp> unloopedDelays;
-  // Same control refinement as RegLoop: (rst, en) must match within one
+  // Same control refinement as RegLoop: rst must match within one
   // DelayLoop. The rewritten pyc.loop_id carries the refined group id, so
   // every raw*256+depth recomputation downstream stays consistent.  The
   // dialect caps depth at 255, so these packed keys cannot alias.
-  std::map<std::tuple<int64_t, const void *, const void *>, int64_t>
-      delayCtrlGroups;
+  std::map<std::tuple<int64_t, const void *>, int64_t> delayCtrlGroups;
   for (pyc::DelayLineOp dl : delayLines) {
     auto idAttr = dl->getAttrOfType<IntegerAttr>("pyc.loop_id");
     auto depthAttr = dl.getDepth();
@@ -1724,8 +1724,8 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
       continue;
     }
     const int64_t raw = idAttr.getValue().getSExtValue();
-    const auto cgKey = std::make_tuple(
-        raw, dl.getRst().getAsOpaquePointer(), dl.getEn().getAsOpaquePointer());
+    const auto cgKey =
+        std::make_tuple(raw, dl.getRst().getAsOpaquePointer());
     const auto [git, inserted] = delayCtrlGroups.try_emplace(
         cgKey, static_cast<int64_t>(delayCtrlGroups.size()));
     dl->setAttr("pyc.loop_id",
@@ -1772,11 +1772,14 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
     }
     return {inst, inst + "->pending", inst + "->qNext"};
   };
+  // The data path holds a disabled reg, so only write-intent probes need it.
+  llvm::DenseSet<Operation *> writeIntentRegs;
   // Probe write-intent binding for a scalar reg: either its pycReg inst
   // (unlooped) or the owning RegLoop's lane storage. Returns the C++ text
   // for `&...pending` and the write-data storage. RegLoop lanes report q
   // itself (read after commit); unlooped regs keep the two-phase qNext.
   auto probePendingNext = [&](pyc::RegOp r) -> std::pair<std::string, std::string> {
+    writeIntentRegs.insert(r.getOperation());
     if (auto idAttr = r->getAttrOfType<IntegerAttr>("pyc.loop_id")) {
       const int64_t id = idAttr.getValue().getSExtValue();
       // Lane index within the loop = position in regLoopRegs[id].
@@ -1796,7 +1799,8 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
       // standard-layout storage as the value (a scalar Wire<W>).
       const std::string valTy = "pyc::cpp::Wire<" +
                                std::to_string(bitWidth(r.getQ().getType())) + ">";
-      return {loop + ".lane_pending(" + std::to_string(lane) + "u)",
+      return {loop + ".lane_pending(" + std::to_string(lane) + "u, &" +
+                  nt.get(r.getEn()) + ")",
               "reinterpret_cast<" + valTy + " *>(" + loop +
                   ".lane_write_data(" + std::to_string(lane) + "u))"};
     }
@@ -2951,8 +2955,12 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
     if (w == 0)
       return r.emitError("invalid reg width");
     os << "    " << nt.get(r.getQ()) << "_inst = new pyc::cpp::pycReg<" << w << ">(";
-    os << nt.get(r.getClk()) << ", " << nt.get(r.getRst()) << ", " << nt.get(r.getEn()) << ", "
-       << nt.get(r.getNext()) << ", " << nt.get(r.getInit()) << ", " << nt.get(r.getQ()) << ");\n";
+    os << nt.get(r.getClk()) << ", " << nt.get(r.getRst()) << ", "
+       << nt.get(r.getNext()) << ", " << nt.get(r.getInit()) << ", "
+       << nt.get(r.getQ());
+    if (writeIntentRegs.count(r.getOperation()))
+      os << ", &" << nt.get(r.getEn());
+    os << ");\n";
   }
   for (int64_t loopId : regLoopIds) {
     // Very large constructors (flatten mode collapses every module into one)
@@ -2969,7 +2977,7 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
       const Type qTy = r.getQ().getType();
       os << "{" << firstLeafData(qTy, nt.get(r.getQ())) << ", "
          << firstLeafData(r.getNext().getType(), nt.get(r.getNext()))
-         << ", &" << nt.get(r.getRst()) << ", &" << nt.get(r.getEn())
+         << ", &" << nt.get(r.getRst())
          << ", " << firstLeafData(r.getInit().getType(), nt.get(r.getInit()))
          << ", " << planeWords(qTy) << "u}";
     }
@@ -2987,7 +2995,7 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
       const unsigned words =
           (bitWidth(dl.getQ().getType()) + 63u) / 64u;
       os << "{" << nt.get(dl.getQ()) << ".data(), " << nt.get(dl.getNext())
-         << ".data(), &" << nt.get(dl.getRst()) << ", &" << nt.get(dl.getEn())
+         << ".data(), &" << nt.get(dl.getRst())
          << ", " << nt.get(dl.getInit()) << ".data(), "
          << *da << "u, " << words << "u}";
     }
@@ -2998,7 +3006,7 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
     auto depth = *delay.getDepth();
     os << "    " << nt.get(delay.getQ()) << "_inst = new pyc::cpp::pycDelayLine<" << w << ", " << depth
        << ">(";
-    os << nt.get(delay.getClk()) << ", " << nt.get(delay.getRst()) << ", " << nt.get(delay.getEn()) << ", "
+    os << nt.get(delay.getClk()) << ", " << nt.get(delay.getRst()) << ", "
        << nt.get(delay.getNext()) << ", " << nt.get(delay.getInit()) << ", " << nt.get(delay.getQ()) << ");\n";
   }
   for (auto mem : syncMemNMs) {

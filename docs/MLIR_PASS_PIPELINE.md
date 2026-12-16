@@ -37,7 +37,7 @@
 | 18 | `pyc-check-comb-cycles` | module | 构建组合依赖图并拒绝组合环。 | 始终 |
 | 19 | `pyc-check-clock-domains` | module | 检查跨时钟域连接、时钟/复位使用和 CDC 合法性。 | 始终 |
 | 20 | `pyc-pack-i1-regs` | function | 将可合并的标量 `i1` 寄存器压缩为 packed 寄存器，并把被删寄存器的外部可读身份挂到 packed bit alias。 | 始终 |
-| 21 | `pyc-state-loop-partition` | function | 分析 pass（仅 C++）：给同时钟域的标量 `pyc.reg` / `pyc.delay_line` 打 `pyc.loop_id`，供 emitter 生成每域一个更新循环。 | `--emit=cpp` 且 `--state-loop`（默认开） |
+| 21 | `pyc-state-loop-partition` | function | 仅 C++：先把带信号使能的 `pyc.delay_line` 拆回级联寄存器、把寄存器的信号使能折进数据端（`next' = en ? next : q`，函数带 `pyc.state_hold_folded`），再给同时钟域的标量 `pyc.reg` / `pyc.delay_line` 打 `pyc.loop_id`，供 emitter 按 (loop_id, rst) 生成更新循环。 | `--emit=cpp`（分配 loop id 需 `--state-loop`，默认开） |
 | 22 | `pyc-apply-observation-demand` | module | 状态优化重映射身份之后按观测需求处理 `pyc.name`：trace 侧声明（`--trace-codegen-plan`、`trace*` / `debug_keep` / `observable`）保持急切；probe 侧声明（`@probe` source、`probe*`）的 ≤64b 标量标懒查找（`pyc.observe_lazy` + 存储切片描述），懒名字不钉 struct、不每拍抄，但 `findByPath` 仍可按名读；未被认领的名字连同 alias op 删除，下游折叠看到未切断的链。 | `--emit=cpp` |
 | 23 | `pyc-fuse-comb` | function | 将连续组合逻辑融合为 `pyc.comb` 区域，减少 emitter 调度开销；仍带稳定名字或观测属性的 op 是 fusion barrier。 | 默认启用；仅当同时设置 `--sim-mode=cpp-only` 与 `--cpp-only-preserve-ops` 时跳过 |
 | 24 | `canonicalize` | module | 对前面 lowering/fusion 产生的新模式再次规范化。 | 始终 |

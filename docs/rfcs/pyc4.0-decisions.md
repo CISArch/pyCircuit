@@ -3361,3 +3361,33 @@ contract.
   `pyc.async_mem_nm` with one read port.
 - Large inline init grows generated sources; the async primitive keeps
   `INIT_MEMH` for external images.
+
+## Decision 0151: C++ state has no enable input; holds are folded into the data path
+
+**Status:** Accepted
+
+**Context / Goal**
+Every C++ `RegLoop` lane and `pycReg` read an enable wire, so the emitter had
+to group registers by `(clock, reset, enable)` and a design with per-register enables
+ended up with one loop per register. The enable only selects between "take
+`next`" and "hold", which is data-path logic.
+
+**Decision (strong constraint / required changes)**
+- `pyc-state-loop-partition` (C++ path) first expands a `pyc.delay_line` with a
+  signal enable into its chain of registers, then folds every register's signal
+  enable into its data input: `next' = en ? next : q`. The IR keeps the `en` operand,
+  the function carries `pyc.state_hold_folded` and the pass is idempotent. Constant
+  enables are left alone, so a delay line with a constant enable keeps its
+  compact form.
+- The C++ runtime (`pycReg`, `RegLoop`, `pycDelayLine`, `DelayLoop`) has no
+  enable input: state commits on every rising edge and holds through its data.
+  The emitter groups lanes by `(loop_id, reset)` and rejects a function without
+  `pyc.state_hold_folded`.
+- Write-intent validity is unchanged (Decisions 0049/0053/0148): a probed register
+  passes its enable to `lane_pending(i, en)` / `pycReg`, so the flag still reports
+  "a write happened" independently of a value change.
+
+**Implications**
+- Hard break for generated C++ and for any runtime user that constructed these
+  primitives with an enable.
+- The Verilog backend and the IR ops are unchanged.

@@ -57,10 +57,11 @@ void runEliminateDeadState(::mlir::func::FuncOp function);
 /// pass that runs the state rewrites in a fixed order.
 std::unique_ptr<::mlir::Pass> createStateOptimizePass();
 
-/// Analysis-only: tag each pyc.reg / scalar pyc.delay_line with
-/// `pyc.loop_id` (one loop per equivalent clock domain) plus function-level
-/// stats; the C++ emitter lowers each loop into one pyc::cpp::RegLoop /
-/// DelayLoop update loop.
-std::unique_ptr<::mlir::Pass> createStateLoopPartitionPass();
+/// Fold signal enables into the state data path, then tag each pyc.reg /
+/// scalar pyc.delay_line with `pyc.loop_id` (one loop per equivalent clock
+/// domain) plus function-level stats; the C++ emitter lowers each loop into
+/// one pyc::cpp::RegLoop / DelayLoop update loop.
+std::unique_ptr<::mlir::Pass>
+createStateLoopPartitionPass(bool partition = true);
 
 } // namespace pyc
