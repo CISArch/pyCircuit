@@ -53,39 +53,10 @@ static std::optional<llvm::APInt> constantValue(Value value) {
   return std::nullopt;
 }
 
-// Looks through aliases and single-driver wires.
-static Value resolve(Value value) {
-  llvm::SmallPtrSet<Operation *, 8> seen;
-  while (value) {
-    Operation *def = value.getDefiningOp();
-    if (!def || !seen.insert(def).second)
-      return value;
-    if (auto alias = dyn_cast<pyc::AliasOp>(def)) {
-      value = alias.getIn();
-      continue;
-    }
-    if (!isa<pyc::WireOp>(def))
-      return value;
-    Value src;
-    unsigned drivers = 0;
-    for (Operation *user : value.getUsers()) {
-      auto assign = dyn_cast<pyc::AssignOp>(user);
-      if (!assign || assign.getDst() != value)
-        continue;
-      src = assign.getSrc();
-      ++drivers;
-    }
-    if (drivers != 1)
-      return value;
-    value = src;
-  }
-  return value;
-}
-
 // Value::print is not thread-safe under the parallel function-pass scheduler,
 // so real values key on pointer identity rather than their printed form.
 static void appendValueKey(llvm::raw_ostream &os, Value value) {
-  Value resolved = resolve(value);
+  Value resolved = resolveStateValue(value);
   if (auto constant = constantValue(resolved)) {
     os << "c" << constant->getBitWidth() << "x" << *constant;
     return;
@@ -111,7 +82,7 @@ static bool coneReadsOwnQ(pyc::RegOp reg) {
   llvm::DenseSet<Value> seen;
   llvm::SmallVector<Value, 8> work{reg.getNext()};
   while (!work.empty()) {
-    Value value = resolve(work.pop_back_val());
+    Value value = resolveStateValue(work.pop_back_val());
     if (value == q)
       return true;
     if (!seen.insert(value).second)
@@ -166,7 +137,7 @@ public:
       // state passes interact over one producer with several former
       // consumers, which crashes the pipeline. Constants, function inputs and
       // bare register q's are state, not cones, and are safe.
-      Operation *dataDef = resolve(reg.getNext()).getDefiningOp();
+      Operation *dataDef = resolveStateValue(reg.getNext()).getDefiningOp();
       if (dataDef && !isa<pyc::ConstantOp, pyc::RegOp>(dataDef))
         continue;
       if (reachesStateConsumer(reg.getQ()))
