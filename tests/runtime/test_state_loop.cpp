@@ -41,17 +41,18 @@ int main() {
   Wire<1> clk{0}, rst{0}, en{1};
 
   std::vector<Wire<8>> rd(kRegLanes), rinit(kRegLanes), rqRef(kRegLanes),
-      rqLoop(kRegLanes), rqFused(kRegLanes);
+      rqLoop(kRegLanes), rqFused(kRegLanes), rdEff(kRegLanes), rdLoop(kRegLanes),
+      rdFused(kRegLanes);
   std::vector<pycReg<8>> regRef;
   regRef.reserve(kRegLanes);
   RegLoop regLoop, fusedLoop;  // fusedLoop: tick-fuse single-phase lanes
   for (unsigned i = 0; i < kRegLanes; ++i) {
     rd[i] = Wire<8>{i * 7 + 3};
     rinit[i] = Wire<8>{i + 1};
-    regRef.emplace_back(clk, rst, en, rd[i], rinit[i], rqRef[i]);
-    regLoop.add_lanes({{rqLoop[i].data(), rd[i].data(), &rst, &en,
+    regRef.emplace_back(clk, rst, rdEff[i], rinit[i], rqRef[i], &en);
+    regLoop.add_lanes({{rqLoop[i].data(), rdLoop[i].data(), &rst,
                           rinit[i].data(), 1u}});
-    fusedLoop.add_lanes({{rqFused[i].data(), rd[i].data(), &rst, &en,
+    fusedLoop.add_lanes({{rqFused[i].data(), rdFused[i].data(), &rst,
                            rinit[i].data(), 1u}});
   }
 
@@ -62,9 +63,9 @@ int main() {
   DelayLoop delayLoop;
   for (unsigned i = 0; i < kDelayLanes; ++i) {
     dd[i] = Wire<8>{i * 3 + 1};
-    delayRef.emplace_back(clk, rst, en, dd[i], dinit[i], dqRef[i]);
-    delayLoop.add_lanes({{dqLoop[i].data(), dd[i].data(), &rst, &en,
-                          dinit[i].data(), 4u, 1u}});
+    delayRef.emplace_back(clk, rst, dd[i], dinit[i], dqRef[i]);
+    delayLoop.add_lanes({{dqLoop[i].data(), dd[i].data(), &rst,
+                           dinit[i].data(), 4u, 1u}});
   }
 
   // Write-intent flags are materialized from the first lane_pending access on
@@ -72,8 +73,8 @@ int main() {
   // tick — exactly like pyc_register_probes. The write data a probe reads is
   // the lane's own q, after commit, so nothing else has to be bound.
   for (unsigned i = 0; i < kRegLanes; ++i) {
-    fusedLoop.lane_pending(i);
-    regLoop.lane_pending(i);
+    fusedLoop.lane_pending(i, &en);
+    regLoop.lane_pending(i, &en);
   }
   bool prev = false;
   Sum ref, loop;
@@ -86,6 +87,13 @@ int main() {
       if (rng() % 3 == 0) rd[i] = Wire<8>{rng() & 0xFFu};
     for (unsigned i = 0; i < kDelayLanes; ++i)
       if (rng() % 3 == 0) dd[i] = Wire<8>{rng() & 0xFFu};
+    // The enable is folded into the data path: a disabled lane reads its own
+    // q, so it commits without changing.
+    for (unsigned i = 0; i < kRegLanes; ++i) {
+      rdEff[i] = en.toBool() ? rd[i] : rqRef[i];
+      rdLoop[i] = en.toBool() ? rd[i] : rqLoop[i];
+      rdFused[i] = en.toBool() ? rd[i] : rqFused[i];
+    }
 
     const bool rise = (!prev) & now, fall = prev & (!now);
     prev = now;
@@ -138,7 +146,7 @@ int main() {
       const bool wrote = rst.toBool() | en.toBool();
       for (unsigned i = 0; i < kRegLanes; ++i) {
         if (*regLoop.lane_pending(i) != wrote ||
-            *fusedLoop.lane_pending(i) != wrote) {
+            *fusedLoop.lane_pending(i) != wrote || regRef[i].pending != wrote) {
           std::fprintf(stderr, "PENDING LOST AFTER COMMIT cycle %u lane %u\n",
                        c, i);
           return 1;

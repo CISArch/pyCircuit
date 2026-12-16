@@ -1,6 +1,6 @@
 // direct_commit_marked() contract: the caller marks the lanes whose next value
 // changed, and the edge handler forces a full walk in the three situations where a lane
-// can change with no comb activity at all -- first edge, reset, and an en 0->1
+// can change with no comb activity at all -- first edge, reset, and an unmarked
 // transition. These cases pin that contract.
 #include <cstdint>
 #include <cstdio>
@@ -28,7 +28,7 @@ void check(bool ok, const char *what) {
 
 struct Fixture {
   std::vector<std::uint64_t> q, d, init;
-  Wire<1> rst{0}, en{1};
+  Wire<1> rst{0};
   RegLoop loop;
 
   Fixture() {
@@ -41,7 +41,7 @@ struct Fixture {
     }
     loop.add_lanes(std::initializer_list<RegLoop::Lane>{});
     for (unsigned i = 0; i < kLanes; ++i)
-      loop.add_lanes({{&q[i], &d[i], &rst, &en, &init[i], 1u}});
+      loop.add_lanes({{&q[i], &d[i], &rst, &init[i], 1u}});
   }
 
   std::vector<std::uint64_t> marks(std::initializer_list<unsigned> lanes) const {
@@ -97,23 +97,18 @@ int main() {
     check(f.q[3] == 0x1003, "reset edge with full marks publishes init");
   }
 
-  // (3) en 0->1: an edge that does not publish leaves q stale, so the next edge
-  //     must fall back to a full walk.
+  // (3) an edge without marks publishes nothing; q is never stale behind it,
+  //     because every direct_commit() edge publishes every lane.
   {
     Fixture f;
-    std::vector<std::uint64_t> full = f.full_marks();
-    f.loop.direct_commit_marked(full.data(), full.size());
-    f.en = Wire<1>(0);
-    f.loop.direct_commit();
-    check(f.q[7] == kSeed + 7, "en=0 edge does not publish");
-    f.en = Wire<1>(1);
-    f.d[7] = 0x4444;
     std::vector<std::uint64_t> empty = f.no_marks();
     f.loop.direct_commit_marked(empty.data(), empty.size());
-    check(f.q[7] == kSeed + 7,
-          "marked walk after en 0->1 with empty marks leaves q stale");
-    f.loop.direct_commit_marked(full.data(), full.size());
-    check(f.q[7] == 0x4444, "full walk after en 0->1 publishes the new d");
+    check(f.q[7] == 0, "empty mark set publishes nothing");
+    f.d[7] = 0x4444;
+    f.loop.direct_commit_marked(empty.data(), empty.size());
+    check(f.q[7] == 0, "a second empty walk still publishes nothing");
+    f.loop.direct_commit();
+    check(f.q[7] == 0x4444, "direct_commit publishes every lane");
   }
 
   // (4) tail-word shape: marks covering only the lanes of the last (partial)
