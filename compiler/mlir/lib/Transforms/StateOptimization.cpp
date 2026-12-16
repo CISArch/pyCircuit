@@ -3,6 +3,7 @@
 #include "mlir/IR/BuiltinAttributes.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/Hashing.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/MemoryBuffer.h"
@@ -162,6 +163,35 @@ void remapStateOpIdentity(OpBuilder &builder, Operation *oldState,
 Value stripStateAliases(Value value) {
   while (auto alias = value.getDefiningOp<pyc::AliasOp>())
     value = alias.getIn();
+  return value;
+}
+
+// Looks through aliases and single-driver wires.
+Value resolveStateValue(Value value) {
+  llvm::SmallPtrSet<Operation *, 8> seen;
+  while (value) {
+    Operation *def = value.getDefiningOp();
+    if (!def || !seen.insert(def).second)
+      return value;
+    if (auto alias = dyn_cast<pyc::AliasOp>(def)) {
+      value = alias.getIn();
+      continue;
+    }
+    if (!isa<pyc::WireOp>(def))
+      return value;
+    Value src;
+    unsigned drivers = 0;
+    for (Operation *user : value.getUsers()) {
+      auto assign = dyn_cast<pyc::AssignOp>(user);
+      if (!assign || assign.getDst() != value)
+        continue;
+      src = assign.getSrc();
+      ++drivers;
+    }
+    if (drivers != 1)
+      return value;
+    value = src;
+  }
   return value;
 }
 

@@ -45,6 +45,37 @@ def main() -> None:
             f"{cycles} cycles (checksum={checksum})"
         )
 
+        # Forward retiming must keep every module output cycle-exact.
+        forward_cpp = temp / "forward.hpp"
+        forward_stats = emit(args.pycc, source, forward_cpp, "--retime-forward")
+        if forward_stats.get("retime_forward_pushes", 0) <= 0:
+            raise AssertionError(f"cpp: forward retiming pushed nothing: {forward_stats}")
+        compile_cpp(args.cxx, forward_cpp, temp / "forward_bin", driver)
+        if result([str(temp / "forward_bin")]) != (cycles, checksum):
+            raise AssertionError("cpp: forward retiming changed the model outputs")
+
+    # Fanout, reconvergence, enable mismatch and a loadable counter: the
+    # retimed model must hash identically to the unretimed one every cycle.
+    source = HERE / "state_retime_forward_codegen.mlir"
+    driver = HERE / "state_retime_forward_model.cpp"
+    with tempfile.TemporaryDirectory(prefix="pyc-retime-fwd-", dir="/tmp") as path:
+        temp = Path(path)
+        base_cpp = temp / "base.hpp"
+        emit(args.pycc, source, base_cpp)
+        compile_cpp(args.cxx, base_cpp, temp / "base_bin", driver)
+        base = result([str(temp / "base_bin")])
+        forward_cpp = temp / "forward.hpp"
+        stats = emit(args.pycc, source, forward_cpp, "--retime-forward")
+        compile_cpp(args.cxx, forward_cpp, temp / "forward_bin", driver)
+        forward = result([str(temp / "forward_bin")])
+        if forward != base:
+            raise AssertionError(
+                f"forward retiming changed outputs: base={base} forward={forward}")
+        print(
+            "forward retiming verified: serial/fanout/reconverge/mismatch/loop "
+            f"outputs matched for {forward[0]} cycles (checksum={forward[1]}, "
+            f"pushes={stats.get('retime_forward_pushes')})")
+
 
 if __name__ == "__main__":
     main()
