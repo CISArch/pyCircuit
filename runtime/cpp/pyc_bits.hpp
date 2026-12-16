@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <initializer_list>
 #include <limits>
+#include <type_traits>
 
 #if defined(__aarch64__) || defined(_M_ARM64)
 #include <arm_neon.h>
@@ -108,26 +109,30 @@ class Bits {
 public:
   static_assert(Width > 0, "pyc::cpp::Bits requires Width > 0");
 
-  using word_type = std::uint64_t;
+  // Storage element: the smallest integer type that holds Width bits.
+  using word_type = std::conditional_t<
+      Width <= 8, std::uint8_t,
+      std::conditional_t<Width <= 16, std::uint16_t,
+                          std::conditional_t<Width <= 32, std::uint32_t, std::uint64_t>>>;
   static constexpr unsigned kWidth = Width;
-  static constexpr unsigned kWordBits = 64;
+  static constexpr unsigned kWordBits = sizeof(word_type) * 8;
   static constexpr unsigned kWords = (Width + kWordBits - 1) / kWordBits;
 
   constexpr Bits() = default;
 
-  constexpr explicit Bits(word_type low) {
+  constexpr explicit Bits(std::uint64_t low) {
     if constexpr (kWords == 1) {
-      words_[0] = low & topMask();
+      words_[0] = static_cast<word_type>(low & topMask());
       return;
     }
     words_.fill(0);
-    words_[0] = low;
+    words_[0] = static_cast<word_type>(low);
     maskTop();
   }
 
-  constexpr explicit Bits(std::initializer_list<word_type> words) {
+  constexpr explicit Bits(std::initializer_list<std::uint64_t> words) {
     unsigned i = 0;
-    for (word_type w : words) {
+    for (std::uint64_t w : words) {
       if (i >= kWords)
         break;
       words_[i++] = w;
@@ -135,11 +140,11 @@ public:
     maskTop();
   }
 
-  constexpr word_type value() const { return words_[0]; }
+  constexpr std::uint64_t value() const { return words_[0]; }
   constexpr bool toBool() const { return (words_[0] & 1u) != 0; }
 
-  constexpr word_type word(unsigned i) const { return (i < kWords) ? words_[i] : word_type{0}; }
-  constexpr void setWord(unsigned i, word_type w) {
+  constexpr std::uint64_t word(unsigned i) const { return (i < kWords) ? words_[i] : 0u; }
+  constexpr void setWord(unsigned i, std::uint64_t w) {
     if (i >= kWords)
       return;
     if (i + 1u == kWords) {
@@ -160,10 +165,10 @@ public:
   word_type *data() { return words_.data(); }
   const word_type *data() const { return words_.data(); }
 
-  static constexpr word_type mask() {
+  static constexpr std::uint64_t mask() {
     if constexpr (Width >= 64)
-      return ~word_type{0};
-    return (word_type{1} << Width) - 1;
+      return ~std::uint64_t{0};
+    return (std::uint64_t{1} << Width) - 1;
   }
 
   static constexpr Bits ones() {
@@ -177,7 +182,9 @@ public:
   friend constexpr Bits operator+(Bits a, Bits b) {
     Bits out;
     if constexpr (kWords == 1) {
-      out.words_[0] = (a.words_[0] + b.words_[0]) & topMask();
+      out.words_[0] = static_cast<word_type>(
+          (static_cast<std::uint64_t>(a.words_[0]) +
+           static_cast<std::uint64_t>(b.words_[0])) & topMask());
       return out;
     }
     word_type carry = 0;
@@ -194,7 +201,9 @@ public:
   friend constexpr Bits operator-(Bits a, Bits b) {
     Bits out;
     if constexpr (kWords == 1) {
-      out.words_[0] = (a.words_[0] - b.words_[0]) & topMask();
+      out.words_[0] = static_cast<word_type>(
+          (static_cast<std::uint64_t>(a.words_[0]) -
+           static_cast<std::uint64_t>(b.words_[0])) & topMask());
       return out;
     }
     word_type borrow = 0;
@@ -212,7 +221,9 @@ public:
   friend inline Bits operator*(Bits a, Bits b) {
     Bits out;
     if constexpr (kWords == 1) {
-      out.words_[0] = (a.words_[0] * b.words_[0]) & topMask();
+      out.words_[0] = static_cast<word_type>(
+          (static_cast<std::uint64_t>(a.words_[0]) *
+           static_cast<std::uint64_t>(b.words_[0])) & topMask());
       return out;
     }
     out.words_.fill(0);
@@ -234,7 +245,9 @@ public:
   friend Bits operator&(Bits a, Bits b) {
     Bits out;
     if constexpr (kWords == 1) {
-      out.words_[0] = (a.words_[0] & b.words_[0]) & topMask();
+      out.words_[0] = static_cast<word_type>(
+          (static_cast<std::uint64_t>(a.words_[0]) &
+           static_cast<std::uint64_t>(b.words_[0])) & topMask());
       return out;
     }
 #if PYC_SIMD_NEON
@@ -253,7 +266,9 @@ public:
   friend Bits operator|(Bits a, Bits b) {
     Bits out;
     if constexpr (kWords == 1) {
-      out.words_[0] = (a.words_[0] | b.words_[0]) & topMask();
+      out.words_[0] = static_cast<word_type>(
+          (static_cast<std::uint64_t>(a.words_[0]) |
+           static_cast<std::uint64_t>(b.words_[0])) & topMask());
       return out;
     }
 #if PYC_SIMD_NEON
@@ -272,7 +287,9 @@ public:
   friend Bits operator^(Bits a, Bits b) {
     Bits out;
     if constexpr (kWords == 1) {
-      out.words_[0] = (a.words_[0] ^ b.words_[0]) & topMask();
+      out.words_[0] = static_cast<word_type>(
+          (static_cast<std::uint64_t>(a.words_[0]) ^
+           static_cast<std::uint64_t>(b.words_[0])) & topMask());
       return out;
     }
 #if PYC_SIMD_NEON
@@ -291,7 +308,8 @@ public:
   friend Bits operator~(Bits a) {
     Bits out;
     if constexpr (kWords == 1) {
-      out.words_[0] = (~a.words_[0]) & topMask();
+      out.words_[0] = static_cast<word_type>(
+          ~static_cast<std::uint64_t>(a.words_[0]) & topMask());
       return out;
     }
 #if PYC_SIMD_NEON
@@ -341,10 +359,10 @@ public:
   friend constexpr bool operator>=(Bits a, Bits b) { return !(a < b); }
 
 private:
-  static constexpr word_type topMask() {
+  static constexpr std::uint64_t topMask() {
     if constexpr ((Width % kWordBits) == 0)
-      return ~word_type{0};
-    return (word_type{1} << (Width % kWordBits)) - 1;
+      return ~std::uint64_t{0};
+    return (std::uint64_t{1} << (Width % kWordBits)) - 1;
   }
 
   constexpr void maskTop() { words_[kWords - 1] &= topMask(); }

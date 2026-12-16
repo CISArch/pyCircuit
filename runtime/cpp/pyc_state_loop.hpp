@@ -2,6 +2,7 @@
 
 #include <cassert>
 #include <cstdint>
+#include <cstring>
 #include <initializer_list>
 #include <vector>
 
@@ -47,6 +48,35 @@ protected:
   bool clkPrev_ = false;
 };
 
+namespace detail {
+template <typename T>
+inline bool copy_lane_as(std::uint8_t *dst, const std::uint8_t *src) {
+  T v, o;
+  std::memcpy(&v, src, sizeof(T));
+  std::memcpy(&o, dst, sizeof(T));
+  if (o == v)
+    return false;
+  std::memcpy(dst, &v, sizeof(T));
+  return true;
+}
+} // namespace detail
+
+// Copies one lane value and reports whether dst changed.
+inline bool copy_lane(std::uint8_t *dst, const std::uint8_t *src, unsigned bytes) {
+  switch (bytes) {
+  case 1: return detail::copy_lane_as<std::uint8_t>(dst, src);
+  case 2: return detail::copy_lane_as<std::uint16_t>(dst, src);
+  case 4: return detail::copy_lane_as<std::uint32_t>(dst, src);
+  case 8: return detail::copy_lane_as<std::uint64_t>(dst, src);
+  default: {
+    bool changed = false;
+    for (unsigned k = 0; k < bytes; k += 8)
+      changed |= detail::copy_lane_as<std::uint64_t>(dst + k, src + k);
+    return changed;
+  }
+  }
+}
+
 // RegLoop: lanes of different widths share one loop, so the
 // emitter groups by (loop id, fused) instead of (loop id, width, fused).
 // Lane values are raw words (Wire<W>::data()). Phased lanes park their
@@ -59,9 +89,9 @@ protected:
 class RegLoop : public BaseLoop {
   // State the per-edge walks read, ahead of the lane tables. A loop of one
   // lane (nearly every loop) resolves that lane through the inline pointers.
-  std::uint64_t *q0_ = nullptr;           // lane 0 q
-  const std::uint64_t *d0_ = nullptr;     // lane 0 next
-  const std::uint64_t *init0_ = nullptr;  // lane 0 reset value
+  std::uint8_t *q0_ = nullptr;             // lane 0 q
+  const std::uint8_t *d0_ = nullptr;       // lane 0 next
+  const std::uint8_t *init0_ = nullptr;    // lane 0 reset value
   Wire<1> *rst_ = nullptr;  // one per loop: lanes are grouped by (clk, rst, en)
   Wire<1> *en_ = nullptr;
   std::uint64_t *marks0_ = nullptr;  // lane mark word; nullptr: no comb fanout
@@ -69,7 +99,7 @@ class RegLoop : public BaseLoop {
   const std::pair<unsigned, std::uint64_t> *wake0End_ = nullptr;
   std::uint64_t *fusedPending_ = nullptr;
   std::uint64_t fusedPendingMask_ = 0;
-  unsigned words0_ = 0;      // lane 0 word count
+  unsigned bytes0_ = 0;      // lane 0 storage size
   bool single_ = false;      // exactly one lane
   bool always0_ = false;     // lane 0 next value has no comb producer
   bool fusedStale_ = true;
@@ -78,12 +108,20 @@ class RegLoop : public BaseLoop {
 
 public:
   struct Lane {
-    std::uint64_t *q;
-    std::uint64_t *d;
+    std::uint8_t *q;
+    const std::uint8_t *d;
     Wire<1> *rst;
     Wire<1> *en;
-    const std::uint64_t *init;
-    unsigned words;  // ceil(width / 64), from the emitting reg
+    const std::uint8_t *init;
+    unsigned bytes;  // storage size of one lane value
+
+    template <typename T>
+    Lane(T *q, const T *d, Wire<1> *rst, Wire<1> *en, const T *init,
+         unsigned words)
+        : q(reinterpret_cast<std::uint8_t *>(q)),
+          d(reinterpret_cast<const std::uint8_t *>(d)), rst(rst), en(en),
+          init(reinterpret_cast<const std::uint8_t *>(init)),
+          bytes(static_cast<unsigned>(words * sizeof(T))) {}
   };
 
   // Lane data pointers are stored structure-of-arrays: the hot sampling
@@ -103,9 +141,9 @@ public:
       q_.push_back(lane.q);
       d_.push_back(lane.d);
       init_.push_back(lane.init);
-      words_.push_back(lane.words);
+      bytes_.push_back(lane.bytes);
       laneOff_.push_back(qStore_.size());
-      qStore_.resize(qStore_.size() + lane.words, 0);
+      qStore_.resize(qStore_.size() + lane.bytes, 0);
       pending_.push_back(0);
     }
     dirty_.assign(loop_word_count(q_.size()), 0);
@@ -115,14 +153,14 @@ public:
       q0_ = q_[0];
       d0_ = d_[0];
       init0_ = init_[0];
-      words0_ = words_[0];
+      bytes0_ = bytes_[0];
     }
     n_ = q_.size();
     pendingBase_ = pendingLanes_.data();
     pendingCount_ = pendingLanes_.size();
     oneWord_ = n_ >= 1 && n_ <= 64;
     for (std::size_t i = 0; oneWord_ && i < n_; ++i)
-      oneWord_ = words_[i] == 1;
+      oneWord_ = bytes_[i] <= 8;
   }
 
   std::size_t size() const { return q_.size(); }
@@ -154,20 +192,12 @@ public:
     if (!go)
       return;
     // Base pointers hoisted out of the walk (same shape as commit()).
-    const std::uint64_t *const *const srcs = r ? init_.data() : d_.data();
-    const unsigned *const words = words_.data();
+    const std::uint8_t *const *const srcs = r ? init_.data() : d_.data();
+    const unsigned *const bytes = bytes_.data();
     const std::size_t *const laneOff = laneOff_.data();
-    std::uint64_t *const store = qStore_.data();
-    for (std::size_t i = 0; i < n; ++i) {
-      const std::uint64_t *src = srcs[i];
-      std::uint64_t *next = store + laneOff[i];
-      if (words[i] == 1) {
-        next[0] = src[0];
-      } else {
-        for (unsigned w = 0; w < words[i]; ++w)
-          next[w] = src[w];
-      }
-    }
+    std::uint8_t *const store = qStore_.data();
+    for (std::size_t i = 0; i < n; ++i)
+      copy_lane(store + laneOff[i], srcs[i], bytes[i]);
   }
 
   // Applies pending updates, writes back through the lane's q pointer, and
@@ -190,14 +220,7 @@ public:
     if (n == 0 || !go_)
       return dirty_;
     for (std::size_t i = 0; i < n; ++i) {
-      std::uint64_t *q = q_[i];
-      const std::uint64_t *next = qStore_.data() + laneOff_[i];
-      bool changed = false;
-      for (unsigned w = 0; w < words_[i]; ++w) {
-        changed |= q[w] != next[w];
-        q[w] = next[w];
-      }
-      if (changed)
+      if (copy_lane(q_[i], qStore_.data() + laneOff_[i], bytes_[i]))
         mark_bit(dirty_.data(), i);
     }
     return dirty_;
@@ -397,19 +420,8 @@ public:
       // selected by a stale loop (its last visit found it disabled), by an
       // always-marked next value or by a lane mark set since the last visit.
       if (!fanout || fusedStale_ || r || always0_ || (marked & 1)) {
-        const std::uint64_t *const src = r ? init0_ : d0_;
-        std::uint64_t *const q = q0_;
-        bool changed;
-        if (__builtin_expect(words0_ == 1, 1)) {
-          changed = q[0] != src[0];
-          q[0] = src[0];
-        } else {
-          changed = false;
-          for (unsigned w = 0; w < words0_; ++w) {
-            changed |= q[w] != src[w];
-            q[w] = src[w];
-          }
-        }
+        const std::uint8_t *const src = r ? init0_ : d0_;
+        const bool changed = copy_lane(q0_, src, bytes0_);
         if (changed && fanout)
           for (const auto *k = wake0_; k != wake0End_; ++k)
             comb.markWordUnchecked(k->first, k->second);
@@ -458,29 +470,25 @@ public:
 private:
   // One-word lanes that fit a single dirty word: the walk needs no width or
   // block bookkeeping, just the source table selected once by the caller.
-  void commit_one_word(const std::uint64_t *const *src) {
-    std::uint64_t *const *const qp = q_.data();
+  void commit_one_word(const std::uint8_t *const *src) {
+    std::uint8_t *const *const qp = q_.data();
+    const unsigned *const bytes = bytes_.data();
     std::uint64_t mask = 0;
-    for (std::size_t i = 0; i < n_; ++i) {
-      const std::uint64_t v = src[i][0];
-      std::uint64_t *q = qp[i];
-      mask |= static_cast<std::uint64_t>(q[0] != v) << i;
-      q[0] = v;
-    }
+    for (std::size_t i = 0; i < n_; ++i)
+      mask |= static_cast<std::uint64_t>(copy_lane(qp[i], src[i], bytes[i])) << i;
     dirty_[0] |= mask;
   }
 
   void commit_one_word_marked(std::uint64_t bits,
-                              const std::uint64_t *const *src) {
-    std::uint64_t *const *const qp = q_.data();
+                              const std::uint8_t *const *src) {
+    std::uint8_t *const *const qp = q_.data();
+    const unsigned *const bytes = bytes_.data();
     std::uint64_t mask = 0;
     while (bits != 0) {
       const unsigned bit = static_cast<unsigned>(__builtin_ctzll(bits));
       bits &= bits - 1;
-      const std::uint64_t v = src[bit][0];
-      std::uint64_t *q = qp[bit];
-      mask |= static_cast<std::uint64_t>(q[0] != v) << bit;
-      q[0] = v;
+      mask |= static_cast<std::uint64_t>(copy_lane(qp[bit], src[bit], bytes[bit]))
+              << bit;
     }
     dirty_[0] |= mask;
   }
@@ -489,29 +497,15 @@ private:
   // outside the lane loop. Out of line so the walks above keep their hot
   // path free of the general walk's register pressure.
   __attribute__((noinline)) void commit_general(bool r) {
-    const std::uint64_t *const *const src = r ? init_.data() : d_.data();
-    std::uint64_t *const *const qp = q_.data();
-    const unsigned *const words = words_.data();
+    const std::uint8_t *const *const src = r ? init_.data() : d_.data();
+    std::uint8_t *const *const qp = q_.data();
+    const unsigned *const bytes = bytes_.data();
     for (std::size_t base = 0; base < n_; base += 64) {
       const std::size_t end = (base + 64 < n_) ? base + 64 : n_;
       std::uint64_t mask = 0;
-      for (std::size_t i = base; i < end; ++i) {
-        const std::uint64_t *s = src[i];
-        std::uint64_t *q = qp[i];
-        if (words[i] == 1) {
-          const std::uint64_t v = s[0];
-          mask |= static_cast<std::uint64_t>(q[0] != v) << (i - base);
-          q[0] = v;
-        } else {
-          std::uint64_t changed = 0;
-          for (unsigned w = 0; w < words[i]; ++w) {
-            const std::uint64_t v = s[w];
-            changed |= q[w] != v;
-            q[w] = v;
-          }
-          mask |= changed << (i - base);
-        }
-      }
+      for (std::size_t i = base; i < end; ++i)
+        mask |= static_cast<std::uint64_t>(copy_lane(qp[i], src[i], bytes[i]))
+                << (i - base);
       or_word(dirty_.data(), base >> 6, mask);
     }
   }
@@ -521,9 +515,9 @@ private:
   // lane tables and the walk needs no bounds check.
   __attribute__((noinline)) void commit_marked_general(
       const std::uint64_t *marks, std::size_t words, bool r) {
-    std::uint64_t *const *const qp = q_.data();
-    const std::uint64_t *const *const src = r ? init_.data() : d_.data();
-    const unsigned *const laneWords = words_.data();
+    std::uint8_t *const *const qp = q_.data();
+    const std::uint8_t *const *const src = r ? init_.data() : d_.data();
+    const unsigned *const laneBytes = bytes_.data();
     std::size_t base = 0;
     for (std::size_t w = 0; w < words; ++w) {
       std::uint64_t bits = marks[w];
@@ -532,21 +526,8 @@ private:
         const unsigned bit = static_cast<unsigned>(__builtin_ctzll(bits));
         bits &= bits - 1;
         const std::size_t i = base + bit;
-        const std::uint64_t *s = src[i];
-        std::uint64_t *q = qp[i];
-        if (laneWords[i] == 1) {
-          const std::uint64_t v = s[0];
-          mask |= static_cast<std::uint64_t>(q[0] != v) << bit;
-          q[0] = v;
-        } else {
-          std::uint64_t changed = 0;
-          for (unsigned k = 0; k < laneWords[i]; ++k) {
-            const std::uint64_t v = s[k];
-            changed |= q[k] != v;
-            q[k] = v;
-          }
-          mask |= changed << bit;
-        }
+        mask |= static_cast<std::uint64_t>(copy_lane(qp[i], src[i], laneBytes[i]))
+                << bit;
       }
       dirty_[w] |= mask;
       base += 64;
@@ -565,11 +546,11 @@ private:
       p[i] = 0;
   }
 
-  std::vector<std::uint64_t *> q_;
-  std::vector<std::uint64_t *> d_;
-  std::vector<const std::uint64_t *> init_;
-  std::vector<unsigned> words_;
-  std::vector<std::uint64_t> qStore_;
+  std::vector<std::uint8_t *> q_;
+  std::vector<const std::uint8_t *> d_;
+  std::vector<const std::uint8_t *> init_;
+  std::vector<unsigned> bytes_;
+  std::vector<std::uint8_t> qStore_;
   std::vector<std::size_t> laneOff_;
   std::vector<char> pending_;
   std::vector<std::size_t> pendingLanes_;  // lanes bound via lane_pending()
@@ -579,7 +560,7 @@ private:
   std::size_t n_ = 0;
   std::size_t pendingCount_ = 0;
   const std::size_t *pendingBase_ = nullptr;
-  bool oneWord_ = false;  // one dirty word, every lane one word wide
+  bool oneWord_ = false;  // one dirty word, every lane fits one word
   std::uint64_t *fusedMarks_ = nullptr;
   const std::pair<unsigned, std::uint64_t> *fusedAlways_ = nullptr;
   unsigned fusedAlwaysCount_ = 0;
@@ -588,19 +569,27 @@ private:
 
 // Width-erased DelayLoop: lanes of different widths share one loop (the
 // emitter groups by clock and depth only). Per-lane depth and width vary,
-// so stage rings, sampled and qNext are per-lane word vectors of
-// lane.words entries; tap reads build a Wire<W> on the fly via the
+// so stage rings, sampled and qNext are per-lane byte vectors of
+// lane.bytes entries; tap reads build a Wire<W> on the fly via the
 // explicit template argument the emitter knows.
 class DelayLoop : public BaseLoop {
 public:
   struct Lane {
-    std::uint64_t *q;
-    std::uint64_t *d;
+    std::uint8_t *q;
+    const std::uint8_t *d;
     Wire<1> *rst;
     Wire<1> *en;
-    const std::uint64_t *init;
+    const std::uint8_t *init;
     unsigned depth;  // verifier-guaranteed > 1
-    unsigned words;  // ceil(width / 64)
+    unsigned bytes;  // storage size of one lane value
+
+    template <typename T>
+    Lane(T *q, const T *d, Wire<1> *rst, Wire<1> *en, const T *init,
+         unsigned depth, unsigned words)
+        : q(reinterpret_cast<std::uint8_t *>(q)),
+          d(reinterpret_cast<const std::uint8_t *>(d)), rst(rst), en(en),
+          init(reinterpret_cast<const std::uint8_t *>(init)), depth(depth),
+          bytes(static_cast<unsigned>(words * sizeof(T))) {}
   };
 
   void add_lanes(std::initializer_list<Lane> lanes) {
@@ -609,10 +598,10 @@ public:
                               lane.en != lanes_.front().en))
         sharedCtrl_ = false;
       lanes_.push_back(lane);
-      stages_.emplace_back(std::size_t(lane.depth) * lane.words, 0);
+      stages_.emplace_back(std::size_t(lane.depth) * lane.bytes, 0);
       head_.push_back(0);
-      sampled_.emplace_back(lane.words, 0);
-      qNext_.emplace_back(lane.words, 0);
+      sampled_.emplace_back(lane.bytes, 0);
+      qNext_.emplace_back(lane.bytes, 0);
       pendingReset_.push_back(0);
       pending_.push_back(0);
     }
@@ -636,40 +625,20 @@ public:
       const bool e = lanes_[0].en->toBool();
       const bool go = r | e;
       for (std::size_t i = 0; i < n; ++i) {
-        const Lane &lane = lanes_[i];
         pendingReset_[i] = r;
         pending_[i] = static_cast<char>(go);
-        if (r) {
-          for (unsigned w = 0; w < lane.words; ++w)
-            qNext_[i][w] = lane.init[w];
-        } else if (e) {
-          for (unsigned w = 0; w < lane.words; ++w)
-            sampled_[i][w] = lane.d[w];
-          const std::uint64_t *stage =
-              stages_[i].data() + std::size_t(next_head(i, lane.depth)) * lane.words;
-          for (unsigned w = 0; w < lane.words; ++w)
-            qNext_[i][w] = stage[w];
-        }
+        if (go)
+          sample_lane(i, r);
       }
       return;
     }
     for (std::size_t i = 0; i < n; ++i) {
-      const Lane &lane = lanes_[i];
-      const bool r = lane.rst->toBool();
-      const bool e = lane.en->toBool();
+      const bool r = lanes_[i].rst->toBool();
+      const bool e = lanes_[i].en->toBool();
       pendingReset_[i] = r;
       pending_[i] = static_cast<char>(r | e);
-      if (r) {
-        for (unsigned w = 0; w < lane.words; ++w)
-          qNext_[i][w] = lane.init[w];
-      } else if (e) {
-        for (unsigned w = 0; w < lane.words; ++w)
-          sampled_[i][w] = lane.d[w];
-        const std::uint64_t *stage =
-            stages_[i].data() + std::size_t(next_head(i, lane.depth)) * lane.words;
-        for (unsigned w = 0; w < lane.words; ++w)
-          qNext_[i][w] = stage[w];
-      }
+      if (r | e)
+        sample_lane(i, r);
     }
   }
 
@@ -685,23 +654,15 @@ public:
     for (std::size_t i = 0; i < n; ++i) {
       if (__builtin_expect(pending_[i] != 0, 0)) {
         const Lane &lane = lanes_[i];
-        std::uint64_t *q = lane.q;
-        const std::uint64_t *next = qNext_[i].data();
-        bool changed = false;
-        for (unsigned w = 0; w < lane.words; ++w) {
-          changed |= q[w] != next[w];
-          q[w] = next[w];
-        }
+        const bool changed = copy_lane(lane.q, qNext_[i].data(), lane.bytes);
         if (pendingReset_[i]) {
           for (unsigned s = 0; s < lane.depth; ++s)
-            for (unsigned w = 0; w < lane.words; ++w)
-              stages_[i][std::size_t(s) * lane.words + w] = lane.init[w];
+            std::memcpy(stages_[i].data() + std::size_t(s) * lane.bytes, lane.init,
+                        lane.bytes);
           head_[i] = 0;
         } else {
-          std::uint64_t *stage =
-              stages_[i].data() + std::size_t(head_[i]) * lane.words;
-          for (unsigned w = 0; w < lane.words; ++w)
-            stage[w] = sampled_[i][w];
+          std::memcpy(stages_[i].data() + std::size_t(head_[i]) * lane.bytes,
+                      sampled_[i].data(), lane.bytes);
           head_[i] = next_head(i, lane.depth);
         }
         pending_[i] = 0;
@@ -716,7 +677,7 @@ public:
   bool *lane_pending(std::size_t i) {
     return reinterpret_cast<bool *>(&pending_[i]);
   }
-  // Per-lane segment of lane.words entries; callers reinterpret it as
+  // Per-lane segment of the lane's storage size; callers reinterpret it as
   // Wire<W> (Bits is standard-layout with words_ as its only member).
   void *lane_qnext_raw(std::size_t i) { return qNext_[i].data(); }
 
@@ -725,7 +686,7 @@ public:
   template <unsigned Width>
   Wire<Width> lane_tap(std::size_t i, unsigned depth) const {
     Wire<Width> out;
-    tapWords(i, depth, out.data());
+    std::memcpy(out.data(), tap_ptr(i, depth), sizeof(Wire<Width>));
     return out;
   }
 
@@ -736,33 +697,43 @@ public:
     const Lane &lane = lanes_[i];
     if (pendingReset_[i]) {
       Wire<Width> out;
-      for (unsigned w = 0; w < lane.words; ++w)
-        out.data()[w] = lane.init[w];
+      std::memcpy(out.data(), lane.init, sizeof(Wire<Width>));
       return out;
     }
     if (!pending_[i])
       return lane_tap<Width>(i, depth);
     if (depth == 1) {
       Wire<Width> out;
-      for (unsigned w = 0; w < lane.words; ++w)
-        out.data()[w] = sampled_[i][w];
+      std::memcpy(out.data(), sampled_[i].data(), sizeof(Wire<Width>));
       return out;
     }
     return lane_tap<Width>(i, depth - 1);
   }
 
 private:
-  void tapWords(std::size_t i, unsigned depth, std::uint64_t *out) const {
+  // qNext for lane i: init on reset, else d when enabled, else the stage
+  // about to roll out (exactly the per-object pycDelayLine::sample).
+  void sample_lane(std::size_t i, bool r) {
+    const Lane &lane = lanes_[i];
+    if (r) {
+      std::memcpy(qNext_[i].data(), lane.init, lane.bytes);
+      return;
+    }
+    std::memcpy(sampled_[i].data(), lane.d, lane.bytes);
+    std::memcpy(qNext_[i].data(), stage_ptr(i, next_head(i, lane.depth)),
+                lane.bytes);
+  }
+  const std::uint8_t *stage_ptr(std::size_t i, unsigned idx) const {
+    const Lane &lane = lanes_[i];
+    if (idx >= lane.depth)
+      idx -= lane.depth;
+    return stages_[i].data() + std::size_t(idx) * lane.bytes;
+  }
+  const std::uint8_t *tap_ptr(std::size_t i, unsigned depth) const {
     const Lane &lane = lanes_[i];
     // Caller passes 1..Depth (verifier-guaranteed); ring layout matches
     // pycDelayLine::stages/head.
-    unsigned idx = head_[i] + lane.depth - depth;
-    if (idx >= lane.depth)
-      idx -= lane.depth;
-    const std::uint64_t *stage =
-        stages_[i].data() + std::size_t(idx) * lane.words;
-    for (unsigned w = 0; w < lane.words; ++w)
-      out[w] = stage[w];
+    return stage_ptr(i, head_[i] + lane.depth - depth);
   }
   unsigned next_head(std::size_t i, unsigned depth) const {
     unsigned h = head_[i] + 1u;
@@ -779,10 +750,10 @@ private:
   }
 
   std::vector<Lane> lanes_;
-  std::vector<std::vector<std::uint64_t>> stages_;
+  std::vector<std::vector<std::uint8_t>> stages_;
   std::vector<unsigned> head_;
-  std::vector<std::vector<std::uint64_t>> sampled_;
-  std::vector<std::vector<std::uint64_t>> qNext_;
+  std::vector<std::vector<std::uint8_t>> sampled_;
+  std::vector<std::vector<std::uint8_t>> qNext_;
   std::vector<char> pending_;       // 0/1, stable address via lane_pending
   std::vector<char> pendingReset_;  // 0/1
   std::vector<std::uint64_t> dirty_;
