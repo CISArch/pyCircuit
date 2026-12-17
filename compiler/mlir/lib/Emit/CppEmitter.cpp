@@ -4579,14 +4579,19 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
           os << indent << "}\n";
           return;
         }
-        // The module edge check already saw the clock change, so on an edge
-        // the call is due regardless: only refresh the snapshots.
-        os << indent << "if (_pyc_tick_edge | !" << key
+        // The module edge check already saw the clock change, so on a rising
+        // edge the call is due regardless: only refresh the snapshots.
+        // The falling edge still reaches the primitive (it drops what the
+        // rise staged) but keeps the rising-edge snapshots: nothing is
+        // staged after it, so a repeat at that level only re-polls.
+        os << indent << "if (_pyc_rise_edge | !" << key
            << "_tick_inputs_valid) {\n";
         for (unsigned index : inputs)
           os << indent << "  " << key << "_tick_input_" << index << " = "
              << nt.get(operands[index]) << ";\n";
         os << indent << "  " << key << "_tick_inputs_valid = true;\n";
+        emitCall((indent + "  ").str());
+        os << indent << "} else if (_pyc_fall_edge) {\n";
         emitCall((indent + "  ").str());
         os << indent << "}";
         if (inputs.empty()) {
@@ -4737,13 +4742,15 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
     if (!fusedRegLoopIds.empty())
       os << "    bool _pyc_fused_rise = false;\n";
     if (tickEdgeUsed)
-      os << "    bool _pyc_tick_edge = false;\n";
+      os << "    bool _pyc_rise_edge = false;\n"
+            "    bool _pyc_fall_edge = false;\n";
     os << "    {\n";
     os << "      bool _pyc_now = " << fastClkName << ".toBool();\n";
     os << "      bool _pyc_rise = !_pyc_clk_prev && _pyc_now;\n";
     os << "      bool _pyc_fall = _pyc_clk_prev && !_pyc_now;\n";
     if (tickEdgeUsed)
-      os << "      _pyc_tick_edge = _pyc_rise | _pyc_fall;\n";
+      os << "      _pyc_rise_edge = _pyc_rise;\n"
+         "      _pyc_fall_edge = _pyc_fall;\n";
     os << "      _pyc_clk_prev = _pyc_now;\n";
     os << "      if (_pyc_rise) {\n";
     if (!fusedRegLoopIds.empty())
