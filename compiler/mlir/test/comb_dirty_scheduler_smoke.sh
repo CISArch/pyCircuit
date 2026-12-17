@@ -171,9 +171,6 @@ int main() {
     return 1;
   dut.clk = pyc::cpp::Wire<1>(1);
   dut.eval();
-  dut.tick_sample();
-  dut.tick_commit();
-  dut.eval();
   return dut.reg_data.word(0) == 8 ? 0 : 2;
 }
 CPP

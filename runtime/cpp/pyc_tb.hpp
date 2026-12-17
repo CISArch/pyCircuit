@@ -54,25 +54,6 @@ struct has_eval : std::false_type {};
 template <typename T>
 struct has_eval<T, std::void_t<decltype(std::declval<T &>().eval())>> : std::true_type {};
 
-template <typename T, typename = void>
-struct has_tick_commit : std::false_type {};
-
-template <typename T>
-struct has_tick_commit<T, std::void_t<decltype(std::declval<T &>().tick_commit())>> : std::true_type {};
-
-// DUT may provide split posedge/negedge tick for faster simulation.
-template <typename T, typename = void>
-struct has_tick_posedge : std::false_type {};
-
-template <typename T>
-struct has_tick_posedge<T, std::void_t<decltype(std::declval<T &>().tick_posedge())>> : std::true_type {};
-
-template <typename T, typename = void>
-struct has_tick_negedge : std::false_type {};
-
-template <typename T>
-struct has_tick_negedge<T, std::void_t<decltype(std::declval<T &>().tick_negedge())>> : std::true_type {};
-
 template <typename T>
 inline void maybe_comb(T &dut) {
   if constexpr (has_comb<T>::value) {
@@ -82,30 +63,6 @@ inline void maybe_comb(T &dut) {
   }
 }
 
-template <typename T>
-inline void maybe_tick_commit(T &dut) {
-  if constexpr (has_tick_commit<T>::value) {
-    dut.tick_commit();
-  }
-}
-
-template <typename T>
-inline void maybe_tick_posedge(T &dut) {
-  if constexpr (has_tick_posedge<T>::value) {
-    dut.tick_posedge();
-  } else {
-    dut.tick_sample();
-  }
-}
-
-template <typename T>
-inline void maybe_tick_negedge(T &dut) {
-  if constexpr (has_tick_negedge<T>::value) {
-    dut.tick_negedge();
-  } else {
-    dut.tick_sample();
-  }
-}
 
 } // namespace detail
 
@@ -159,7 +116,10 @@ public:
   void clearVcdWindow() { vcd_window_.reset(); }
 
   void step() {
-    // Drive combinational logic before clock edges.
+    // eval() classifies clock edges internally and runs the sequential
+    // sweeps itself; call it around the toggles so rise-phase work runs
+    // against the new level and fall sweeps absorb into the next call.
+    // Designs without clocks still get their combinational walk here.
     detail::maybe_comb(dut_);
 
     // Toggle all clocks that have an edge on this step.
@@ -168,11 +128,6 @@ public:
         c.toggle();
     }
 
-    // Sequential update (modules detect posedges internally).
-    dut_.tick_sample();
-    detail::maybe_tick_commit(dut_);
-
-    // Re-evaluate combinational logic after state updates.
     detail::maybe_comb(dut_);
 
     if (shouldDumpVcd(time_))
@@ -252,9 +207,7 @@ public:
       detail::maybe_comb(dut_);
       trace->writeCombPhase(cycle);
       c.set(true);
-      dut_.tick_sample();
       trace->writeTickPhase(cycle);
-      detail::maybe_tick_commit(dut_);
       detail::maybe_comb(dut_);
       trace->writeCommitPhase(cycle);
       if (shouldDumpVcd(time_))
@@ -263,8 +216,6 @@ public:
 
       // Negedge bookkeeping (no extra combinational settle needed here).
       c.set(false);
-      dut_.tick_sample();
-      detail::maybe_tick_commit(dut_);
       if (shouldDumpVcd(time_))
         vcd_->dump(time_);
       time_++;
@@ -276,7 +227,6 @@ public:
     const std::uint64_t steps_per_cycle = 2u * hp;
     bool traced = false;
     for (std::uint64_t i = 0; i < steps_per_cycle; i++) {
-      // Drive combinational logic before clock edges.
       detail::maybe_comb(dut_);
 
       // Detect whether the selected clock will have a posedge on this step.
@@ -290,12 +240,8 @@ public:
           c.toggle();
       }
 
-      // Sequential update (modules detect posedges internally).
-      dut_.tick_sample();
       if (will_posedge)
         trace->writeTickPhase(cycle);
-
-      detail::maybe_tick_commit(dut_);
 
       // Re-evaluate combinational logic after state updates.
       detail::maybe_comb(dut_);
@@ -318,6 +264,13 @@ public:
   }
 
 private:
+  bool anyClockRisesAt(std::uint64_t step) const {
+    for (const auto &c : clocks_)
+      if (c.shouldToggle(step) && c.clk && !c.clk->toBool())
+        return true;
+    return false;
+  }
+
   void runPosedgeCyclesFast(std::uint64_t cycles) {
     if (cycles == 0)
       return;
@@ -328,8 +281,6 @@ private:
         // Posedge phase.
         detail::maybe_comb(dut_);
         c.set(true);
-        detail::maybe_tick_posedge(dut_);
-        detail::maybe_tick_commit(dut_);
         detail::maybe_comb(dut_);
         if (shouldDumpVcd(time_))
           vcd_->dump(time_);
@@ -337,8 +288,6 @@ private:
 
         // Negedge bookkeeping (no extra combinational settle needed here).
         c.set(false);
-        detail::maybe_tick_negedge(dut_);
-        detail::maybe_tick_commit(dut_);
         if (shouldDumpVcd(time_))
           vcd_->dump(time_);
         time_++;
@@ -349,13 +298,9 @@ private:
     for (std::uint64_t i = 0; i < cycles; i++) {
       detail::maybe_comb(dut_);
       c.set(true);
-      detail::maybe_tick_posedge(dut_);
-      detail::maybe_tick_commit(dut_);
       detail::maybe_comb(dut_);
       time_++;
       c.set(false);
-      detail::maybe_tick_negedge(dut_);
-      detail::maybe_tick_commit(dut_);
       time_++;
     }
   }
@@ -365,8 +310,6 @@ private:
       if (c.shouldToggle(time_))
         c.toggle();
     }
-    dut_.tick_sample();
-    detail::maybe_tick_commit(dut_);
     detail::maybe_comb(dut_);
     time_++;
   }

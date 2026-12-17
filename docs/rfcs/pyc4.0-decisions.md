@@ -3361,3 +3361,49 @@ contract.
   `pyc.async_mem_nm` with one read port.
 - Large inline init grows generated sources; the async primitive keeps
   `INIT_MEMH` for external images.
+
+## Decision 0150: Generated modules expose a single public `eval()`; the sequential sweeps become private implementation
+
+**Status:** Accepted
+
+**Context / Goal**
+The generated module surface was `eval()` + `tick_sample()` + `tick_commit()`, and
+both the root driver and every parent module had to call all three verbs in the
+right half-phase. That three-verb protocol is an implementation detail of the
+two-phase (sample-then-commit) update; exposing it forced every hand-written
+driver to reimplement the driving order and gave parents two extra cross-class
+call forms per child per half-step.
+
+**Decision (strong constraint / required changes)**
+- A generated module exposes exactly one public entry: `eval()`. It classifies
+  its owned clocks, runs `tick_sample()` then `tick_commit()` (both private)
+  when any clock toggled, and finishes with the combinational settle walk.
+- Parents fire stateful children by calling `child->eval()` in the commit sweep;
+  the child classifies its own edge. Child input ports are snapshotted in the
+  sampling sweep, before any child can commit, which preserves the
+  sample-before-publish barrier across the hierarchy.
+- Ext modules keep the user-facing three-verb ABI unchanged: the parent calls
+  the `eval()/tick_sample()/tick_commit()` triple once per half-phase exactly as
+  before (last_clk discipline preserved).
+- The root driver contract becomes two `eval()` calls per posedge step
+  (pre-toggle: fall sweeps + comb; post-toggle: rise sweeps + settle). Falling
+  half-steps toggle clocks only. The `tick_posedge()`/`tick_negedge()` trait
+  surface and `maybe_tick_*` helpers are removed.
+- Leaf runtime components (registers, delay lines, loops, FIFOs, memories, CDC)
+  keep their three-verb protocol; they are runtime-internal and driven by the
+  generated sweeps.
+- No compatibility alias: the old public verbs disappear in the pyc4.0 hard
+  break (Decision 0001). Hand-written drivers migrate to `eval()` driving.
+
+**Implications**
+- Inter-module calls collapse to one form (`eval()`); parent/child call count
+  drops from six verb invocations to two per child per cycle.
+- The fall-edge sweeps (level sync, fall staging/commit) move from the driver's
+  negedge step into the next cycle's first `eval()`; the visible operation order
+  is unchanged.
+- The instance eval cache keeps working because stateful children are cache-
+  invalidated by every commit sweep, and their private sweeps self-gate on the
+  edge classification, so cache-hit comb walks never skip an edge.
+- Trace phase labels are static per probe observation point and stay valid; the
+  driver-side phase markers keep their positions relative to the toggles.
+

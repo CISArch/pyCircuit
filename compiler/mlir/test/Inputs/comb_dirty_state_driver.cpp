@@ -14,9 +14,6 @@ int fail(const char *message) {
 
 void runPhase(Dut &dut) {
   dut.eval();
-  dut.tick_sample();
-  dut.tick_commit();
-  dut.eval();
 }
 
 } // namespace
@@ -34,9 +31,9 @@ int main() {
 
   dut.clk = pyc::cpp::Wire<1>(1);
   runPhase(dut);
+  dut.enable = pyc::cpp::Wire<1>(1);
   dut.clk = pyc::cpp::Wire<1>(0);
   runPhase(dut);
-  dut.enable = pyc::cpp::Wire<1>(1);
   dut.clk = pyc::cpp::Wire<1>(1);
   runPhase(dut);
   if (dut.current.word(0) != 1)
@@ -45,10 +42,8 @@ int main() {
   dut.clk = pyc::cpp::Wire<1>(0);
   runPhase(dut);
   dut.enable = pyc::cpp::Wire<1>(0);
-  dut.clk = pyc::cpp::Wire<1>(1);
   dut.eval();
-  dut.tick_sample();
-  dut.tick_commit();
+  dut.clk = pyc::cpp::Wire<1>(1);
   dut.eval();
   if (dut.current.word(0) != 1)
     return fail("same-value register commit changed the visible output");
