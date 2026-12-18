@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <optional>
 
 using namespace mlir;
@@ -67,6 +68,18 @@ struct PipelineRegion {
   int64_t stateBitsRemoved = 0;
 };
 
+struct ForwardStats {
+  int64_t pushes = 0;
+  int64_t sourcesRemoved = 0;
+  int64_t blockedOperand = 0;
+  int64_t blockedClass = 0;
+  int64_t blockedInit = 0;
+  int64_t blockedOp = 0;
+  int64_t stateBitsBefore = 0;
+  int64_t stateBitsAfter = 0;
+  int64_t unsettled = 0;
+};
+
 struct RetimeStats {
   int64_t regionsRetimed = 0;
   int64_t regsRetimed = 0;
@@ -79,6 +92,7 @@ struct RetimeStats {
   int64_t stateBitsRemoved = 0;
   int64_t blockedInit = 0;
   int64_t blockedCost = 0;
+  ForwardStats forward;
 };
 
 static bool isAllowedConeOp(Operation *op) {
@@ -612,6 +626,418 @@ static void runCommonDelaySinking(func::FuncOp function, RetimeStats &stats) {
   }
 }
 
+constexpr llvm::StringLiteral kForwardRetimed = "retime_forward";
+
+// Forward retiming moves a register one stage at a time across a downstream
+// combinational op v: v reads each source's next value, a new register after v
+// serves v's former readers, and sources left without readers are deleted.
+
+static constexpr unsigned kUnreached = std::numeric_limits<unsigned>::max();
+
+static bool isConstantLike(Operation *op) {
+  return op && op->hasTrait<OpTrait::ConstantLike>();
+}
+
+// Results no upstream logic can be retimed across.
+static bool isForwardSource(Operation *op) {
+  return isa<pyc::DelayTapOp, pyc::ResetActiveOp, pyc::InstanceOp, pyc::FifoOp,
+             pyc::AsyncFifoOp, pyc::CdcSyncOp, pyc::AsyncMemNMOp,
+             pyc::SyncMemNMOp>(op);
+}
+
+static bool isForwardCandidate(Operation *op) {
+  return op->getNumResults() == 1 && op->getNumRegions() == 0 &&
+         isa<IntegerType>(op->getResult(0).getType()) &&
+         !isConstantLike(op) &&
+         !(isa<pyc::RegOp, pyc::DelayLineOp, pyc::AliasOp, pyc::WireOp,
+              pyc::AssignOp>(op) ||
+           isForwardSource(op));
+}
+
+static Operation *stateSourceOf(Value value) {
+  Operation *def = value.getDefiningOp();
+  if (def && (isa<pyc::RegOp, pyc::DelayLineOp>(def)) &&
+      def->getResult(0) == value)
+    return def;
+  return nullptr;
+}
+
+// Same clock, reset and enable: only then can stages move together.
+static bool sameControl(Operation *lhs, Operation *rhs) {
+  for (unsigned i = 0; i < 3; ++i)
+    if (!equivalentStateValue(resolveStateValue(lhs->getOperand(i)),
+                              resolveStateValue(rhs->getOperand(i))))
+      return false;
+  return true;
+}
+
+static unsigned stageDistance(Value value,
+                              const llvm::DenseMap<Operation *, unsigned> &lag) {
+  Operation *def = resolveStateValue(value).getDefiningOp();
+  if (!def)
+    return 0;
+  auto it = lag.find(def);
+  return it == lag.end() ? kUnreached : it->second;
+}
+
+// Fewest register stages on any path from a source to each result. Results no
+// source reaches (closed loops) end at 0 and are never pushed across.
+static void computeStageLag(Block &block,
+                            llvm::DenseMap<Operation *, unsigned> &lag) {
+  lag.clear();
+  for (Operation &op : block)
+    if (op.getNumResults() != 0)
+      lag[&op] = isForwardSource(&op) ? 0 : kUnreached;
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    for (Operation &op : block) {
+      if (op.getNumResults() == 0 || isForwardSource(&op))
+        continue;
+      unsigned next = kUnreached;
+      if (isa<pyc::RegOp, pyc::DelayLineOp>(op)) {
+        unsigned base = stageDistance(op.getOperand(3), lag);
+        int64_t depth = isa<pyc::DelayLineOp>(op)
+                            ? cast<pyc::DelayLineOp>(op).getDepth().value_or(1)
+                            : 1;
+        next = base == kUnreached ? kUnreached
+                                  : base + static_cast<unsigned>(depth);
+      } else {
+        bool constrained = false;
+        for (OpOperand &operand : op.getOpOperands()) {
+          if (isConstantLike(resolveStateValue(operand.get()).getDefiningOp()) ||
+              !isa<IntegerType>(operand.get().getType()))
+            continue;
+          constrained = true;
+          next = std::min(next, stageDistance(operand.get(), lag));
+        }
+        if (!constrained)
+          next = 0;
+      }
+      if (next < lag[&op]) {
+        lag[&op] = next;
+        changed = true;
+      }
+    }
+  }
+  for (auto &entry : lag)
+    if (entry.second == kUnreached)
+      entry.second = 0;
+}
+
+// Visits every op that reads `value`, following aliases and driven wires.
+template <typename Fn> static void forEachReader(Value value, Fn &&fn) {
+  llvm::SmallVector<Value, 8> stack{value};
+  llvm::SmallDenseSet<Value, 16> seen;
+  while (!stack.empty()) {
+    Value current = stack.pop_back_val();
+    if (!seen.insert(current).second)
+      continue;
+    for (Operation *user : current.getUsers()) {
+      if (auto alias = dyn_cast<pyc::AliasOp>(user)) {
+        stack.push_back(alias.getResult());
+        continue;
+      }
+      auto assign = dyn_cast<pyc::AssignOp>(user);
+      if (assign && assign.getSrc() == current) {
+        stack.push_back(assign.getDst());
+        continue;
+      }
+      fn(user);
+    }
+  }
+}
+
+static Value stageTap(pyc::DelayLineOp line, int64_t depth) {
+  for (Operation *user : line.getQ().getUsers())
+    if (auto tap = dyn_cast<pyc::DelayTapOp>(user))
+      if (static_cast<int64_t>(*tap.getDepth()) == depth)
+        return tap.getTap();
+  OpBuilder builder(line);
+  builder.setInsertionPointAfter(line);
+  return builder
+      .create<pyc::DelayTapOp>(line.getLoc(), line.getQ().getType(),
+                               line.getQ(), builder.getI64IntegerAttr(depth))
+      .getTap();
+}
+
+struct ForwardConstants {
+  llvm::SmallVector<pyc::ConstantOp, 16> all;
+  llvm::SmallDenseSet<Operation *, 16> created;
+};
+
+static void eraseIfUnused(Operation *state, ForwardConstants &constants,
+                          ForwardStats &stats) {
+  Value q = state->getResult(0);
+  if (stateHasExternalObservation(state, q))
+    return;
+  Operation *init = state->getOperand(4).getDefiningOp();
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    llvm::SmallVector<pyc::AliasOp, 8> aliases;
+    llvm::SmallVector<Value, 8> stack{q};
+    llvm::SmallDenseSet<Value, 16> seen;
+    while (!stack.empty()) {
+      Value current = stack.pop_back_val();
+      if (!seen.insert(current).second)
+        continue;
+      for (Operation *user : current.getUsers())
+        if (auto alias = dyn_cast<pyc::AliasOp>(user)) {
+          aliases.push_back(alias);
+          stack.push_back(alias.getResult());
+        }
+    }
+    for (pyc::AliasOp alias : llvm::reverse(aliases))
+      if (alias.getResult().use_empty()) {
+        alias.erase();
+        changed = true;
+      }
+  }
+  if (!q.use_empty())
+    return;
+  state->erase();
+  ++stats.sourcesRemoved;
+  if (constants.created.count(init) && init->use_empty()) {
+    auto it = constants.all.begin();
+    for (; it != constants.all.end() && *it != init; ++it)
+      ;
+    if (it != constants.all.end())
+      constants.all.erase(it);
+    constants.created.erase(init);
+    init->erase();
+  }
+}
+
+// Removes one stage from `operand`'s source so the operand reads what that
+// stage sampled. Returns false when the operand now reads a delay tap.
+static bool peelSource(OpOperand &operand, Operation *source, bool repeated,
+                       ForwardConstants &constants, ForwardStats &stats) {
+  if (auto reg = dyn_cast<pyc::RegOp>(source)) {
+    operand.set(reg.getNext());
+    eraseIfUnused(reg, constants, stats);
+    return true;
+  }
+  auto line = cast<pyc::DelayLineOp>(source);
+  const int64_t depth = *line.getDepth();
+  // A tail stage that is still read elsewhere stays; read the stage below it.
+  bool shared = repeated;
+  forEachReader(line.getQ(), [&](Operation *reader) {
+    if (reader == operand.getOwner())
+      return;
+    if (auto tap = dyn_cast<pyc::DelayTapOp>(reader))
+      shared |= static_cast<int64_t>(*tap.getDepth()) == depth;
+    else
+      shared = true;
+  });
+  if (shared) {
+    operand.set(stageTap(line, depth - 1));
+    return false;
+  }
+  llvm::SmallVector<pyc::DelayTapOp, 4> taps;
+  for (Operation *user : line.getQ().getUsers())
+    if (auto tap = dyn_cast<pyc::DelayTapOp>(user))
+      if (static_cast<int64_t>(*tap.getDepth()) == depth - 1)
+        taps.push_back(tap);
+  for (pyc::DelayTapOp tap : taps) {
+    tap.getTap().replaceAllUsesWith(line.getQ());
+    tap.erase();
+  }
+  if (depth > 2) {
+    line.setDepthAttr(
+        IntegerAttr::get(IntegerType::get(line.getContext(), 64), depth - 1));
+    return true;
+  }
+  // A single remaining stage is a plain register.
+  OpBuilder builder(line);
+  auto reg = builder.create<pyc::RegOp>(line.getLoc(), line.getQ().getType(),
+                                        line.getClk(), line.getRst(),
+                                        line.getEn(), line.getNext(),
+                                        line.getInit());
+  reg->setAttrs(line->getAttrDictionary());
+  reg->removeAttr("depth");
+  line.getQ().replaceAllUsesWith(reg.getQ());
+  line.erase();
+  return true;
+}
+
+static void runForwardRetiming(func::FuncOp function, ForwardStats &stats) {
+  if (!function.getBody().hasOneBlock())
+    return;
+  Block &block = function.getBody().front();
+
+  auto stateBits = [](Operation *op) {
+    auto width = integerWidth(op->getResult(0).getType());
+    int64_t depth = isa<pyc::DelayLineOp>(op)
+                        ? cast<pyc::DelayLineOp>(op).getDepth().value_or(1)
+                        : 1;
+    return width ? static_cast<int64_t>(*width) * depth : 0;
+  };
+  for (Operation &op : block)
+    if (isa<pyc::RegOp, pyc::DelayLineOp>(op))
+      stats.stateBitsBefore += stateBits(&op);
+
+  llvm::DenseMap<Operation *, unsigned> lag;
+  computeStageLag(block, lag);
+
+  ForwardConstants constants;
+  for (Operation &op : block)
+    if (auto constant = dyn_cast<pyc::ConstantOp>(&op))
+      constants.all.push_back(constant);
+  auto constantFor = [&](OpBuilder &builder, Location loc, IntegerType type,
+                         const llvm::APInt &value, Operation *anchor) {
+    for (pyc::ConstantOp constant : constants.all)
+      if (constant.getResult().getType() == type &&
+          constant.getValueAttr().getValue() == value &&
+          constant->isBeforeInBlock(anchor))
+        return constant.getResult();
+    auto created = builder.create<pyc::ConstantOp>(
+        loc, type, IntegerAttr::get(type, value));
+    constants.all.push_back(created);
+    constants.created.insert(created);
+    return created.getResult();
+  };
+
+  llvm::SmallVector<Operation *, 64> queue;
+  llvm::SmallDenseSet<Operation *, 64> queued, settled;
+  auto enqueue = [&](Operation *op) {
+    if (!op || !isForwardCandidate(op) || queued.count(op) ||
+        settled.count(op) || lag.lookup(op) == 0)
+      return;
+    queued.insert(op);
+    queue.push_back(op);
+  };
+  auto enqueueReaders = [&](Value value) {
+    forEachReader(value, [&](Operation *reader) { enqueue(reader); });
+  };
+  for (Operation &op : block)
+    enqueue(&op);
+
+  for (unsigned cursor = 0; cursor < queue.size(); ++cursor) {
+    Operation *v = queue[cursor];
+    queued.erase(v);
+    auto settle = [&]() {
+      settled.insert(v);
+      enqueueReaders(v->getResult(0));
+    };
+    if (settled.count(v) || lag.lookup(v) == 0 || v->getResult(0).use_empty()) {
+      settle();
+      continue;
+    }
+
+    llvm::SmallVector<Operation *, 4> sources;
+    llvm::SmallDenseSet<Operation *, 4> repeated;
+    Operation *producer = nullptr;
+    bool crossed = true;
+    for (OpOperand &operand : v->getOpOperands()) {
+      Value resolved = resolveStateValue(operand.get());
+      Operation *source = stateSourceOf(resolved);
+      if (!source && !isConstantLike(resolved.getDefiningOp())) {
+        // A value still waiting on its producer is revisited afterwards.
+        Operation *def = resolved.getDefiningOp();
+        if (def && isForwardCandidate(def) && lag.lookup(def) > 0 &&
+            !settled.count(def))
+          producer = def;
+        crossed = false;
+        break;
+      }
+      if (source) {
+        if (llvm::is_contained(sources, source))
+          repeated.insert(source);
+        sources.push_back(source);
+      }
+    }
+    // Sources must dominate v for their next values to be readable in place.
+    if (crossed)
+      for (Operation *source : sources)
+        if (!source->isBeforeInBlock(v))
+          crossed = false;
+    if (!crossed) {
+      if (producer)
+        continue;
+      ++stats.blockedOperand;
+      settle();
+      continue;
+    }
+
+    Operation *key = nullptr;
+    for (Operation *source : sources)
+      key = source;
+    bool sameClass = key != nullptr;
+    for (Operation *source : sources)
+      sameClass &= !source || sameControl(source, key);
+    if (!sameClass) {
+      ++stats.blockedClass;
+      settle();
+      continue;
+    }
+
+    llvm::DenseMap<Value, llvm::APInt> inits;
+    bool constantInits = true;
+    for (unsigned i = 0; i < sources.size(); ++i) {
+      if (!sources[i])
+        continue;
+      auto init = constantValue(sources[i]->getOperand(4));
+      if (!init) {
+        constantInits = false;
+        break;
+      }
+      inits.try_emplace(v->getOperand(i), *init);
+    }
+    std::optional<llvm::APInt> init;
+    if (constantInits)
+      init = evaluateConeOp(v, inits);
+    if (!init) {
+      if (constantInits)
+        ++stats.blockedOp;
+      else
+        ++stats.blockedInit;
+      settle();
+      continue;
+    }
+
+    // The new register carries v's former output, so it takes over the
+    // readers of v; v itself moves one cycle earlier onto the sources' next.
+    auto resultType = cast<IntegerType>(v->getResult(0).getType());
+    OpBuilder builder(v);
+    builder.setInsertionPointAfter(v);
+    Value initValue = constantFor(builder, v->getLoc(), resultType, *init, v);
+    auto reg = builder.create<pyc::RegOp>(v->getLoc(), resultType,
+                                          key->getOperand(0),
+                                          key->getOperand(1),
+                                          key->getOperand(2), v->getResult(0),
+                                          initValue);
+    reg->setAttr("pyc.optimized_by", builder.getStringAttr(kForwardRetimed));
+    llvm::SmallVector<OpOperand *, 8> readers;
+    for (OpOperand &use : v->getResult(0).getUses())
+      readers.push_back(&use);
+    for (OpOperand *use : readers)
+      if (use->getOwner() != reg)
+        use->set(reg.getQ());
+    bool retimable = true;
+    for (unsigned i = 0; i < sources.size(); ++i)
+      if (sources[i])
+        retimable &= peelSource(v->getOpOperand(i), sources[i],
+                                repeated.count(sources[i]), constants, stats);
+    ++stats.pushes;
+    if (retimable && --lag[v] > 0)
+      enqueue(v);
+    else
+      settle();
+    enqueueReaders(reg.getQ());
+  }
+
+  // Fixpoint self-check: nothing reachable may remain pushable.
+  computeStageLag(block, lag);
+  for (Operation &op : block) {
+    if (isForwardCandidate(&op) && lag.lookup(&op) > 0 && !settled.count(&op))
+      ++stats.unsettled;
+    if (isa<pyc::RegOp, pyc::DelayLineOp>(op))
+      stats.stateBitsAfter += stateBits(&op);
+  }
+}
+
+
 static bool needsRebuiltView(PipelineRegion &region, unsigned index) {
   pyc::RegOp reg = region.regs[index];
   if (stateHasExternalObservation(reg.getOperation(), reg.getQ()))
@@ -831,8 +1257,12 @@ static void rewriteRegion(PipelineRegion &region, RetimeStats &stats) {
   stats.stateBitsRemoved += region.stateBitsRemoved;
 }
 
-static RetimeStats runRetiming(func::FuncOp function) {
+static RetimeStats runRetiming(func::FuncOp function, bool forward) {
   RetimeStats stats;
+  if (forward) {
+    runForwardRetiming(function, stats.forward);
+    return stats;
+  }
   runCommonDelaySinking(function, stats);
   llvm::SmallVector<pyc::RegOp> regs;
   function.walk([&](pyc::RegOp reg) { regs.push_back(reg); });
@@ -866,7 +1296,8 @@ static RetimeStats runRetiming(func::FuncOp function) {
   return stats;
 }
 
-static void writeStats(func::FuncOp function, const RetimeStats &stats) {
+static void writeStats(func::FuncOp function, const RetimeStats &stats,
+                       bool forward) {
   setI64Attr(function, "pyc.stats.retime_regions_rewritten",
              stats.regionsRetimed);
   setI64Attr(function, "pyc.stats.retime_regs_rewritten", stats.regsRetimed);
@@ -883,6 +1314,24 @@ static void writeStats(func::FuncOp function, const RetimeStats &stats) {
              stats.stateBitsRemoved);
   setI64Attr(function, "pyc.stats.retime_blocked_init", stats.blockedInit);
   setI64Attr(function, "pyc.stats.retime_blocked_cost", stats.blockedCost);
+  if (!forward)
+    return;
+  const ForwardStats &f = stats.forward;
+  setI64Attr(function, "pyc.stats.retime_forward_pushes", f.pushes);
+  setI64Attr(function, "pyc.stats.retime_forward_sources_removed",
+             f.sourcesRemoved);
+  setI64Attr(function, "pyc.stats.retime_forward_blocked_operand",
+             f.blockedOperand);
+  setI64Attr(function, "pyc.stats.retime_forward_blocked_class",
+             f.blockedClass);
+  setI64Attr(function, "pyc.stats.retime_forward_blocked_init",
+             f.blockedInit);
+  setI64Attr(function, "pyc.stats.retime_forward_blocked_op", f.blockedOp);
+  setI64Attr(function, "pyc.stats.retime_forward_state_bits_before",
+             f.stateBitsBefore);
+  setI64Attr(function, "pyc.stats.retime_forward_state_bits_after",
+             f.stateBitsAfter);
+  setI64Attr(function, "pyc.stats.retime_forward_unsettled", f.unsettled);
 }
 
 struct RetimePipelinesPass
@@ -892,6 +1341,12 @@ struct RetimePipelinesPass
   RetimePipelinesPass() = default;
   RetimePipelinesPass(const RetimePipelinesPass &other) : PassWrapper(other) {}
 
+  Option<bool> forward{
+      *this, "forward",
+      llvm::cl::desc("Push registers as far downstream as possible instead "
+                     "of the local pipeline rewrites"),
+      llvm::cl::init(false)};
+
   StringRef getArgument() const override { return "pyc-retime-pipelines"; }
   StringRef getDescription() const override {
     return "Collapse proven pure-combinational register pipelines into delay "
@@ -900,8 +1355,8 @@ struct RetimePipelinesPass
   }
 
   void runOnOperation() override {
-    RetimeStats stats = runRetiming(getOperation());
-    writeStats(getOperation(), stats);
+    RetimeStats stats = runRetiming(getOperation(), forward);
+    writeStats(getOperation(), stats, forward);
   }
 };
 
@@ -911,9 +1366,9 @@ std::unique_ptr<::mlir::Pass> createRetimePipelinesPass() {
   return std::make_unique<RetimePipelinesPass>();
 }
 
-void runRetimePipelines(func::FuncOp function) {
-  RetimeStats stats = runRetiming(function);
-  writeStats(function, stats);
+void runRetimePipelines(func::FuncOp function, bool forward) {
+  RetimeStats stats = runRetiming(function, forward);
+  writeStats(function, stats, forward);
 }
 
 static PassRegistration<RetimePipelinesPass> retimePass;
