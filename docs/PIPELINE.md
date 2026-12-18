@@ -74,6 +74,17 @@ See [cpp_member_placement.md](cpp_member_placement.md).
 
 See [cpp_device_pch.md](cpp_device_pch.md).
 
+### Branchless change polls
+
+`--cpp-branchless-poll=<off|tick|publish|all>` rewrites the emitted
+`if (cache != value) { cache = value; mark; }` polls into a branchless
+`flag |= (cache != value); cache = value;` form. Large models execute tens of
+thousands of these polls per cycle and the branches overflow the branch target
+buffer, so the guarded form pays a mispredict almost every time. `all` (default)
+rewrites both the tick-input and comb-publish polls; `tick` and `publish`
+select one site class, and `off` keeps the guarded emission — prefer `off`
+for designs whose branch misprediction rate is already low.
+
 ## CLI entrypoints
 
 Emit a single `.pyc`:

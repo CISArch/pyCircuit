@@ -1065,23 +1065,42 @@ static void collectFanoutWordMasks(
   }
 }
 
+// Branchless rewrites may only assign a plain emitted name (a Wire member or a
+// local); dereferences, calls and other side-effecting lvalues are left guarded.
+static bool isPlainEmittedName(llvm::StringRef name) {
+  return !name.empty() &&
+         (llvm::isAlpha(name.front()) || name.front() == '_') &&
+         llvm::all_of(name, [](char c) {
+           return llvm::isAlnum(c) || c == '_';
+         });
+}
+
+static std::string selectMaskSuffix(llvm::StringRef changedExpr) {
+  if (changedExpr.empty())
+    return std::string();
+  return " & (0ull - (unsigned long long)(" + changedExpr.str() + "))";
+}
+
 static void emitMetadataCombFanout(
     Value value, llvm::raw_ostream &os, const EmissionSchedule &schedule,
     const llvm::DenseMap<Operation *, unsigned> &combIndices, NameTable &nt,
-    llvm::StringRef indent = "      ", bool deferredWake = false) {
+    llvm::StringRef indent = "      ", bool deferredWake = false,
+    llvm::StringRef changedExpr = llvm::StringRef()) {
   llvm::SmallVector<std::pair<unsigned, uint64_t>> wordMasks;
   collectFanoutWordMasks(value, schedule, combIndices, wordMasks);
   if (wordMasks.empty())
     return;
+  const std::string maskSuffix = selectMaskSuffix(changedExpr);
   if (wordMasks.size() == 1) {
     // Single fanout word: mark it directly instead of a loop over a table.
     const auto &wm = wordMasks.front();
     if (deferredWake)
       os << indent << "_pyc_wake[" << wm.first << "u] |= 0x"
-         << llvm::utohexstr(wm.second) << "ull;\n";
+         << llvm::utohexstr(wm.second) << "ull" << maskSuffix << ";\n";
     else
       os << indent << "_pyc_comb_dirty.markWordUnchecked(" << wm.first
-         << "u, 0x" << llvm::utohexstr(wm.second) << "ull);\n";
+         << "u, 0x" << llvm::utohexstr(wm.second) << "ull" << maskSuffix
+         << ");\n";
     return;
   }
   std::string fanoutName = "_pyc_direct_fanout_" + sanitizeId(nt.get(value));
@@ -1093,9 +1112,10 @@ static void emitMetadataCombFanout(
   os << "}};\n";
   os << indent << "for (const auto &[_pyc_w, _pyc_m] : " << fanoutName << ")\n";
   if (deferredWake)
-    os << indent << "  _pyc_wake[_pyc_w] |= _pyc_m;\n";
+    os << indent << "  _pyc_wake[_pyc_w] |= _pyc_m" << maskSuffix << ";\n";
   else
-    os << indent << "  _pyc_comb_dirty.markWordUnchecked(_pyc_w, _pyc_m);\n";
+    os << indent << "  _pyc_comb_dirty.markWordUnchecked(_pyc_w, _pyc_m"
+       << maskSuffix << ");\n";
 }
 
 static bool isDirtyDrivenInput(Value input) {
@@ -1110,7 +1130,8 @@ static bool hasDirtyPolledBoundaryInput(pyc::CombOp comb) {
 }
 
 static void emitCombInputGuard(
-    pyc::CombOp comb, llvm::raw_ostream &os, NameTable &nt, unsigned idx) {
+    pyc::CombOp comb, llvm::raw_ostream &os, NameTable &nt, unsigned idx,
+    bool branchless) {
   os << "    bool _pyc_comb_should_eval = _pyc_comb_dirty.take(" << idx
      << "u);\n";
   os << "    bool _pyc_comb_inputs_changed = _pyc_comb_should_eval;\n";
@@ -1119,6 +1140,12 @@ static void emitCombInputGuard(
       continue;
     std::string cacheName = "_pyc_comb_" + std::to_string(idx) + "_input_" +
                             std::to_string(inputIndex);
+    if (branchless && isPlainEmittedName(nt.get(input))) {
+      os << "    _pyc_comb_inputs_changed |= (" << cacheName
+         << " != " << nt.get(input) << ");\n";
+      os << "    " << cacheName << " = " << nt.get(input) << ";\n";
+      continue;
+    }
     os << "    if (" << cacheName << " != " << nt.get(input) << ") {\n";
     os << "      " << cacheName << " = " << nt.get(input) << ";\n";
     os << "      _pyc_comb_inputs_changed = true;\n";
@@ -1156,10 +1183,26 @@ static void emitCombResultPublish(
     pyc::CombOp comb, unsigned resultIndex, Value candidate,
     llvm::raw_ostream &os, NameTable &nt, const EmissionSchedule &schedule,
     const llvm::DenseMap<Operation *, unsigned> &combIndices,
-    const llvm::SmallVector<LaneMark> *laneMarks = nullptr) {
+    const llvm::SmallVector<LaneMark> *laneMarks = nullptr,
+    bool branchless = false) {
   Value result = comb.getResult(resultIndex);
   std::string resultName = nt.get(result);
   const std::string &candName = nt.get(candidate);
+  if (branchless && isPlainEmittedName(resultName) &&
+      (!laneMarks || laneMarks->empty())) {
+    llvm::SmallVector<std::pair<unsigned, uint64_t>> wordMasks;
+    collectFanoutWordMasks(result, schedule, combIndices, wordMasks);
+    if (wordMasks.size() == 1) {
+      os << "    {\n";
+      os << "      const bool _pyc_publish_changed = (" << resultName
+         << " != " << candName << ");\n";
+      os << "      " << resultName << " = " << candName << ";\n";
+      emitMetadataCombFanout(result, os, schedule, combIndices, nt, "      ",
+                             false, "_pyc_publish_changed");
+      os << "    }\n";
+      return;
+    }
+  }
   os << "    if (" << resultName << " != " << candName << ") {\n";
   os << "      " << resultName << " = " << candName << ";\n";
   emitMetadataCombFanout(result, os, schedule, combIndices, nt);
@@ -1227,7 +1270,7 @@ static LogicalResult emitCombMethod(pyc::CombOp comb,
     }
 
     os << "  inline void eval_comb_" << idx << "() {\n";
-    emitCombInputGuard(comb, os, nt, idx);
+    emitCombInputGuard(comb, os, nt, idx, opts.branchlessTickPoll());
     for (const std::string &partName : partMethods)
       os << "    " << partName << "();\n";
 
@@ -1245,7 +1288,8 @@ static LogicalResult emitCombMethod(pyc::CombOp comb,
           resultMarks = &it->second;
       }
       emitCombResultPublish(comb, static_cast<unsigned>(i), v, os, nt,
-                             schedule, combIndices, resultMarks);
+                             schedule, combIndices, resultMarks,
+                             opts.branchlessPublish());
     }
     os << "  }\n\n";
     return success();
@@ -1254,7 +1298,7 @@ static LogicalResult emitCombMethod(pyc::CombOp comb,
   std::string methodName = "eval_comb_" + std::to_string(idx);
   os << "  inline void " << methodName << "() {\n";
   placement.beginMethod(methodName);
-  emitCombInputGuard(comb, os, nt, idx);
+  emitCombInputGuard(comb, os, nt, idx, opts.branchlessTickPoll());
   for (Operation *op : combOps) {
     if (failed(emitCombAssign(*op, os, nt, &placement, delayLoopLines, structName)))
       return failure();
@@ -1274,7 +1318,8 @@ static LogicalResult emitCombMethod(pyc::CombOp comb,
         resultMarks = &it->second;
     }
     emitCombResultPublish(comb, static_cast<unsigned>(i), v, os, nt,
-                          schedule, combIndices, resultMarks);
+                          schedule, combIndices, resultMarks,
+                          opts.branchlessPublish());
   }
   os << "  }\n\n";
   return success();
@@ -3693,6 +3738,17 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
       Value result = inst.getResult(i);
       std::string resultName = nt.get(result);
       std::string childOutput = ii.member + "->" + ii.outPorts[i];
+      if (opts.branchlessPublish() && isPlainEmittedName(resultName)) {
+        os << "    {\n";
+        os << "      const bool _pyc_inst_result_changed = (" << resultName
+           << " != " << childOutput << ");\n";
+        os << "      " << resultName << " = " << childOutput << ";\n";
+        os << "      _pyc_inst_output_changed |= _pyc_inst_result_changed;\n";
+        emitMetadataCombFanout(result, os, *schedule, combIndex, nt, "      ",
+                               parallelInstances, "_pyc_inst_result_changed");
+        os << "    }\n";
+        continue;
+      }
       os << "    if (" << resultName << " != " << childOutput << ") {\n";
       os << "      " << resultName << " = " << childOutput << ";\n";
       os << "      _pyc_inst_output_changed = true;\n";
@@ -4525,9 +4581,14 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
   auto ret = dyn_cast_or_null<func::ReturnOp>(f.getBody().front().getTerminator());
   if (!ret)
     return f.emitError("missing return");
-  for (auto [i, v] : llvm::enumerate(ret.getOperands()))
+  for (auto [i, v] : llvm::enumerate(ret.getOperands())) {
+    if (opts.branchlessPublish() && isPlainEmittedName(outNames[i])) {
+      os << "    " << outNames[i] << " = " << nt.get(v) << ";\n";
+      continue;
+    }
     os << "    if (" << outNames[i] << " != " << nt.get(v) << ") "
        << outNames[i] << " = " << nt.get(v) << ";\n";
+  }
 
   os << "  }\n\n";
 
@@ -4547,6 +4608,13 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
           os << ind << "bool " << dirty << " = " << start << ";\n";
           for (unsigned index : inputs) {
             std::string input = nt.get(operands[index]);
+            if (opts.branchlessTickPoll() && isPlainEmittedName(input)) {
+              os << ind << dirty << " |= (" << key << "_tick_input_" << index
+                 << " != " << input << ");\n";
+              os << ind << key << "_tick_input_" << index << " = " << input
+                 << ";\n";
+              continue;
+            }
             os << ind << "if (" << key << "_tick_input_" << index
                << " != " << input << ") {\n";
             os << ind << "  " << key << "_tick_input_" << index << " = "
