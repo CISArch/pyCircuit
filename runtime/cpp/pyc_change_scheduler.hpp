@@ -99,6 +99,12 @@ public:
     words_[word] |= mask;
   }
 
+  // Bulk clear of one word, for marks a consumer reads once and drops.
+  void clearWordUnchecked(std::size_t word) noexcept {
+    assert(word < kWords && "dirty word index exceeds fixed capacity");
+    words_[word] = 0;
+  }
+
   // True when no rank in [word*64, word*64+64) is dirty. Generated guard
   // groups test this once to skip up to 64 per-comb checks.
   bool wordClean(std::size_t word) const noexcept {
