@@ -244,7 +244,7 @@ int main() {
   dut.valid = pyc::cpp::Wire<1>(1);
   step(0);
   step(0);
-  return dut.pyc_fifo_8_inst.debug_count() == 1 ? 0 : 8;(fix(cpp-emitter): run sequential sweeps on every eval; align tb driving)
+  return dut.pyc_fifo_8_inst.debug_count() == 1 ? 0 : 8;
 }
 CPP
 "${CXX}" -std=c++17 -O0 \
