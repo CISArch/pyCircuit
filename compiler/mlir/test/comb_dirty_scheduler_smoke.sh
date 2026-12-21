@@ -437,6 +437,17 @@ test "$(printf '%s\n' "${word_pass}" | grep -c '^    eval_comb_[0-9]*();$')" -eq
 test "$(grep -c 'bool _pyc_comb_inputs_changed = _pyc_comb_dirty.take(' "${word_cpp}")" -eq 3
 # The child's identity out comb: take without poll, publishes carry the mask.
 test "$(grep -c '(void)_pyc_comb_dirty.take(0u);' "${word_cpp}")" -eq 1
+# A result nothing subscribes to (no comb reads it, no register lane is armed
+# by it) publishes as the bare store: the change mask would be computed and
+# dropped. The child's out comb feeds only the module output, so it is the
+# plain form; six results in this design qualify in all.
+child_out="$(sed -n '/^  inline void eval_comb_1() {$/,/^  }$/p' "${word_cpp}" | head -n 4)"
+printf '%s\n' "${child_out}" | grep -q '^    pyc_comb_4 = pyc_add_5;$'
+if printf '%s\n' "${child_out}" | grep -q '_pyc_ch'; then
+  echo "fail: a result with no subscriber still computes a change mask" >&2
+  exit 1
+fi
+test "$(grep -c '^    pyc_comb_[0-9]* = pyc_[a-z]*_[0-9]*;$' "${word_cpp}")" -eq 6
 if grep -q '_pyc_comb_should_eval' "${word_cpp}"; then
   echo "fail: a dispatched comb still takes its own dirty bit at entry" >&2
   exit 1

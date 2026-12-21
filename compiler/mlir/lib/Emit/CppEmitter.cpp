@@ -1292,8 +1292,20 @@ static void emitCombResultPublish(
   Value result = comb.getResult(resultIndex);
   std::string resultName = nt.get(result);
   const std::string &candName = nt.get(candidate);
-  // Branchless publish: the change mask gates every mark instead of a branch.
+  llvm::SmallVector<std::pair<unsigned, uint64_t>> wordMasks;
+  collectFanoutWordMasks(result, schedule, combIndices, wordMasks);
+  if (wordMasks.empty() && !laneMarks) {
+    // Nothing subscribes to this result's change: no comb reads it and no
+    // register lane is armed by it, so the change mask would be computed and
+    // dropped. Publish is the idempotent store alone. The optimiser already
+    // folds the masked form down to this; emitting it directly keeps the
+    // generated comb free of a dead compare. Rocket under ESSENT: 162 of 851
+    // publishes.
+    os << "    " << resultName << " = " << candName << ";\n";
+    return;
+  }
   os << "    {\n";
+  // Branchless publish: the change mask gates every mark instead of a branch.
   os << "      const std::uint64_t _pyc_ch = 0 - static_cast<std::uint64_t>("
      << resultName << " != " << candName << ");\n";
   os << "      " << resultName << " = " << candName << ";\n";
