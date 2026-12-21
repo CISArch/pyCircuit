@@ -4790,13 +4790,15 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
     }
   }
 
-  // Connect return values to output ports.
+  // Connect return values to output ports. An unconditional store: nothing
+  // downstream is woken from here, so a change check would only add a load
+  // and a branch per port (Rocket: 303 ports every cycle). The store is a
+  // plain register-to-register move for every width.
   auto ret = dyn_cast_or_null<func::ReturnOp>(f.getBody().front().getTerminator());
   if (!ret)
     return f.emitError("missing return");
   for (auto [i, v] : llvm::enumerate(ret.getOperands()))
-    os << "    if (" << outNames[i] << " != " << nt.get(v) << ") "
-       << outNames[i] << " = " << nt.get(v) << ";\n";
+    os << "    " << outNames[i] << " = " << nt.get(v) << ";\n";
 
   os << "  }\n\n";
 
