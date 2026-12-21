@@ -22,6 +22,9 @@ struct FuseCombGsimOptions {
 
 struct FuseCombEssentOptions {
   unsigned smallPartCutoff = 20;
+  std::uint64_t maxCost = 0;
+  unsigned maxWake = 0;
+  bool stats = false;
 };
 
 struct FuseCombOptions {
