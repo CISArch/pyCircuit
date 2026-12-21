@@ -1637,8 +1637,45 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
   // uniform control pointers and the runtime sharedCtrl_ fast path always
   // applies. Groups are numbered by first appearance; the rewritten
   // pyc.loop_id below keeps every consumer consistent.
+  //
+  // "Match" is decided on the control *value*, not on the SSA value the reg
+  // happens to read. fir2pyc fans one enable out through a fresh pyc.wire per
+  // register, so thirty registers gated by one AND gate arrive as thirty
+  // distinct SSA operands and would otherwise form thirty one-lane loops that
+  // each re-read the same enable. A wire with exactly one driver resolves to
+  // that driver's source; the chain is followed to the end and a wire with
+  // zero or several drivers keeps its own identity, so a control that can
+  // disagree with itself is never merged. Control is read after every comb
+  // has settled (tick_sample / direct_commit both run post-pass), so every
+  // alias of one source carries the same value when the loop samples it.
   std::map<std::tuple<int64_t, const void *, const void *>, int64_t>
       regCtrlGroups;
+  auto controlKey = [](Value v) -> Value {
+    Value cur = v;
+    // Bounded by the alias chain length; a cycle cannot exist in SSA but the
+    // cap keeps the walk finite even on malformed IR.
+    for (unsigned hop = 0; hop < 64 && cur; ++hop) {
+      Operation *def = cur.getDefiningOp();
+      if (!def || !isa<pyc::WireOp>(def))
+        break;
+      Value src;
+      bool single = true;
+      for (OpOperand &use : cur.getUses()) {
+        auto assign = dyn_cast<pyc::AssignOp>(use.getOwner());
+        if (!assign || use.getOperandNumber() != 0)
+          continue;
+        if (src) {
+          single = false;
+          break;
+        }
+        src = assign.getSrc();
+      }
+      if (!single || !src || src == cur)
+        break;
+      cur = src;
+    }
+    return cur;
+  };
   for (pyc::RegOp r : regs) {
     auto idAttr = r->getAttrOfType<IntegerAttr>("pyc.loop_id");
     if (!idAttr) {
@@ -1650,7 +1687,8 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
     // mix inside one width-erased RegLoopDyn (per-lane word count).
     const bool fused = fusedRegOps.count(r.getOperation());
     const auto cgKey = std::make_tuple(
-        id, r.getRst().getAsOpaquePointer(), r.getEn().getAsOpaquePointer());
+        id, controlKey(r.getRst()).getAsOpaquePointer(),
+        controlKey(r.getEn()).getAsOpaquePointer());
     const auto [git, inserted] = regCtrlGroups.try_emplace(
         cgKey, static_cast<int64_t>(regCtrlGroups.size()));
     const int64_t key = git->second * 2 + fused;
@@ -1693,7 +1731,8 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
     }
     const int64_t raw = idAttr.getValue().getSExtValue();
     const auto cgKey = std::make_tuple(
-        raw, dl.getRst().getAsOpaquePointer(), dl.getEn().getAsOpaquePointer());
+        raw, controlKey(dl.getRst()).getAsOpaquePointer(),
+        controlKey(dl.getEn()).getAsOpaquePointer());
     const auto [git, inserted] = delayCtrlGroups.try_emplace(
         cgKey, static_cast<int64_t>(delayCtrlGroups.size()));
     dl->setAttr("pyc.loop_id",

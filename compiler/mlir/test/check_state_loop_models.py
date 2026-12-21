@@ -27,7 +27,41 @@ FIXTURES = (
     ("state_fused_pending.mlir", "state_fused_pending_model.cpp"),
     # The same walk in a parent and in an instantiated child.
     ("state_fused_pending_hier.mlir", "state_fused_pending_hier_model.cpp"),
+    # Control grouping follows a wire to its single driver: four lanes gated
+    # by one port through direct/one-wire/two-wire operands form one RegLoop,
+    # a lane gated by another port keeps its own.
+    ("state_wire_fanout.mlir", "state_wire_fanout_model.cpp"),
 )
+
+
+def check_control_grouping(text: str, source: str) -> None:
+    """RegLoop and DelayLoop control groups are keyed on the resolved control
+    value, not on the SSA operand the state op reads, so lanes behind aliases
+    of one driver share a loop (one rst/en read and one compute/commit call
+    per control) while a lane gated by a different driver stays apart."""
+    loops = re.findall(r"pyc::cpp::RegLoop (reg_loop_\d+)\b", text)
+    if len(loops) != 2:
+        raise AssertionError(
+            f"{source}: expected 2 RegLoops (shared-en + other), got {len(loops)}")
+    add = dict(re.findall(r"(reg_loop_\d+)\.add_lanes\(\{(.*?)\}\);",
+                         text, re.S))
+    # One entry per lane: {q.data(), d.data(), &rst, &en, init.data(), ...}.
+    lane = r"\{\w+\.data\(\), \w+\.data\(\), &\w+, &\w+"
+    lanes = {k: len(re.findall(lane, v)) for k, v in add.items()}
+    if sorted(lanes.values()) != [1, 4]:
+        raise AssertionError(
+            f"{source}: expected reg lane counts [1, 4], got {sorted(lanes.values())}")
+    delays = re.findall(r"pyc::cpp::DelayLoop (delay_loop_\d+)\b", text)
+    if len(delays) != 1:
+        raise AssertionError(
+            f"{source}: expected 1 DelayLoop for the three same-depth lines, "
+            f"got {len(delays)}")
+    add = dict(re.findall(r"(delay_loop_\d+)\.add_lanes\(\{(.*?)\}\);",
+                         text, re.S))
+    lanes = {k: len(re.findall(lane, v)) for k, v in add.items()}
+    if sorted(lanes.values()) != [3]:
+        raise AssertionError(
+            f"{source}: expected delay lane counts [3], got {sorted(lanes.values())}")
 
 
 def check_pending_walk(text: str, source: str) -> None:
@@ -81,6 +115,8 @@ def main() -> None:
                     raise AssertionError(f"{source} {mode}: loop lowering={looped}")
                 if mode == "loop":
                     check_pending_walk(text, source)
+                    if source == "state_wire_fanout.mlir":
+                        check_control_grouping(text, source)
                 i = text.find("if (_pyc_fused_rise)")
                 j = text.find("void tick_commit()")
                 if mode == "loop" and i >= 0 and j > i:
