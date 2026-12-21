@@ -176,18 +176,12 @@ std::uint64_t run(unsigned probeAt) {
     model.ks = pyc::cpp::Wire<64>(ks);
     model.clk = pyc::cpp::Wire<1>(0);
     model.eval();
-    model.tick_sample();
-    model.tick_commit();
-    model.eval();
     model.clk = pyc::cpp::Wire<1>(1);
     model.eval();
-    model.tick_sample();
     if (bound)
       for (unsigned i = 0; i < kProbes; ++i)
         if (*entry[i]->write_valid != expected[i])
           flagMismatch(cycle, i, *entry[i]->write_valid, expected[i]);
-    model.tick_commit();
-    model.eval();
 
     assert(model.q_port.value() == ref.q_port);
     assert(model.q_port2.value() == ref.q_port2);

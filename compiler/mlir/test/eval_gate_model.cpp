@@ -26,15 +26,9 @@ int main() {
   dut.eval();
 
   auto step = [&]() {
-    dut.clk = pyc::cpp::Wire<1>(1);
-    dut.eval();
-    dut.tick_sample();
-    dut.tick_commit();
-    dut.eval();
     dut.clk = pyc::cpp::Wire<1>(0);
     dut.eval();
-    dut.tick_sample();
-    dut.tick_commit();
+    dut.clk = pyc::cpp::Wire<1>(1);
     dut.eval();
   };
   // state takes chain(a, b) at the edge and sum = state + chain(a, b).
