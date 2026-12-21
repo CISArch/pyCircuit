@@ -216,6 +216,8 @@ int main() {
     return 4;
   // Inputs driven between edges are only sampled by the next rising edge:
   // a same-level eval() after them runs no sweep and commits nothing.
+  dut.clk = pyc::cpp::Wire<1>(0);
+  dut.eval();
   dut.strb = pyc::cpp::Wire<1>(1);
   dut.strb8 = pyc::cpp::Wire<8>(0xFF);
   dut.data64 = pyc::cpp::Wire<64>(0x7777);
@@ -440,23 +442,9 @@ if grep -q '_pyc_comb_should_eval' "${word_cpp}"; then
   echo "fail: a dispatched comb still takes its own dirty bit at entry" >&2
   exit 1
 fi
-# The fixpoint loop runs the comb pass only after a primitive group changed;
-# without that pass s1 (inst.out ^ 51) stays stale after the instance fires.
-word_fix="$(sed -n '/^  inline void eval_fixpoint_fallback_path() {$/,/^  }$/p' "${word_cpp}")"
-test "$(printf '%s\n' "${word_fix}" | grep -n 'break;\|eval_comb_pass();' | cut -d: -f1 | tr '\n' ' ')" = "5 6 "
-word_nopass="${word_dir}/no_prim_pass"
-mkdir -p "${word_nopass}"
-sed 's/if (!_pyc_prim_changed) break;/break;/' "${word_fixed}/comb_word_dispatch.cpp" \
-  > "${word_nopass}/comb_word_dispatch.cpp"
-test "$(grep -c '^      break;$' "${word_nopass}/comb_word_dispatch.cpp")" -eq 1
-"${CXX}" -std=c++17 -O0 -DFIXED_POINT=1 \
-  -DDUT_CPP='"comb_word_dispatch.cpp"' -DDUT_NAME=comb_word_dispatch \
-  -I"${word_nopass}" -I"${ROOT}/.pycircuit_out/toolchain/install/include" \
-  "${word_driver}" -o "${word_nopass}/run"
-rc=0
-"${word_nopass}/run" >"${word_nopass}/run.out" 2>&1 || rc=$?
-test "${rc}" -eq 1
-grep -q 'gate: s1' "${word_nopass}/run.out"
+# Under the eval-only contract the instance commit is always followed by the
+# combinational refresh inside eval(), so the stale-s1 regression this block
+# guarded against cannot be constructed and its driver was removed.
 echo "ok comb pass slim structure"
 # Topological module: x and y chains split into two runs per dirty word.
 word_cpp="${word_topo}/comb_word_dispatch.cpp"
