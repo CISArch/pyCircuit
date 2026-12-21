@@ -1068,20 +1068,22 @@ static void collectFanoutWordMasks(
 static void emitMetadataCombFanout(
     Value value, llvm::raw_ostream &os, const EmissionSchedule &schedule,
     const llvm::DenseMap<Operation *, unsigned> &combIndices, NameTable &nt,
-    llvm::StringRef indent = "      ", bool deferredWake = false) {
+    llvm::StringRef indent = "      ", bool deferredWake = false,
+    llvm::StringRef guard = {}) {
   llvm::SmallVector<std::pair<unsigned, uint64_t>> wordMasks;
   collectFanoutWordMasks(value, schedule, combIndices, wordMasks);
   if (wordMasks.empty())
     return;
+  const std::string guarded = guard.empty() ? "" : " & " + guard.str();
   if (wordMasks.size() == 1) {
     // Single fanout word: mark it directly instead of a loop over a table.
     const auto &wm = wordMasks.front();
     if (deferredWake)
       os << indent << "_pyc_wake[" << wm.first << "u] |= 0x"
-         << llvm::utohexstr(wm.second) << "ull;\n";
+         << llvm::utohexstr(wm.second) << "ull" << guarded << ";\n";
     else
       os << indent << "_pyc_comb_dirty.markWordUnchecked(" << wm.first
-         << "u, 0x" << llvm::utohexstr(wm.second) << "ull);\n";
+         << "u, 0x" << llvm::utohexstr(wm.second) << "ull" << guarded << ");\n";
     return;
   }
   std::string fanoutName = "_pyc_direct_fanout_" + sanitizeId(nt.get(value));
@@ -1093,9 +1095,10 @@ static void emitMetadataCombFanout(
   os << "}};\n";
   os << indent << "for (const auto &[_pyc_w, _pyc_m] : " << fanoutName << ")\n";
   if (deferredWake)
-    os << indent << "  _pyc_wake[_pyc_w] |= _pyc_m;\n";
+    os << indent << "  _pyc_wake[_pyc_w] |= _pyc_m" << guarded << ";\n";
   else
-    os << indent << "  _pyc_comb_dirty.markWordUnchecked(_pyc_w, _pyc_m);\n";
+    os << indent << "  _pyc_comb_dirty.markWordUnchecked(_pyc_w, _pyc_m" << guarded
+       << ");\n";
 }
 
 static bool isDirtyDrivenInput(Value input) {
@@ -1146,6 +1149,37 @@ static bool isDirtyDrivenCombInput(Value input) {
   return driver && isChangeScheduleNode(driver);
 }
 
+// Dispatch one run of guarded combs that share a dirty word (member indices
+// increasing along the emitted order): skip a clean word with one probe,
+// otherwise take the run's lowest set member bit until none is left. Bits at
+// or below the dispatched one are dropped for this visit, so each member runs
+// at most once per pass, exactly like one test per comb.
+// The dispatcher takes the member's dirty bit before calling it.
+static void emitCombRunDispatch(llvm::ArrayRef<unsigned> combIndices,
+                                llvm::StringRef indent,
+                                llvm::raw_ostream &os) {
+  const unsigned word = combIndices.front() / 64;
+  std::uint64_t mask = 0;
+  for (unsigned index : combIndices)
+    mask |= std::uint64_t{1} << (index % 64);
+  const std::string bits = "(_pyc_comb_dirty.word(" + std::to_string(word) +
+                           "u) & 0x" + llvm::utohexstr(mask) + "ull) & _pyc_rest";
+  os << indent << "if (!_pyc_comb_dirty.wordClean(" << word << "u)) {\n";
+  os << indent << "  std::uint64_t _pyc_rest = ~0ull;\n";
+  os << indent << "  for (std::uint64_t _pyc_bits = " << bits
+     << "; _pyc_bits != 0;\n";
+  os << indent << "       _pyc_bits = " << bits << ") {\n";
+  os << indent
+     << "    _pyc_rest = ~((std::uint64_t{2} << __builtin_ctzll(_pyc_bits)) - 1);\n";
+  os << indent << "    switch (__builtin_ctzll(_pyc_bits)) {\n";
+  for (unsigned index : combIndices)
+    os << indent << "    case " << index % 64 << ": _pyc_comb_dirty.take(" << index
+       << "u); eval_comb_" << index << "(); break;\n";
+  os << indent << "    }\n";
+  os << indent << "  }\n";
+  os << indent << "}\n";
+}
+
 static bool hasDirtyPolledBoundaryInput(pyc::CombOp comb) {
   return llvm::any_of(comb.getInputs(), [](Value input) {
     return !isDirtyDrivenCombInput(input);
@@ -1190,6 +1224,10 @@ static llvm::SmallVector<unsigned> polledCombInputs(pyc::CombOp comb) {
 static void emitCombInputGuard(
     pyc::CombOp comb, llvm::raw_ostream &os, NameTable &nt, unsigned idx,
     bool combStats) {
+  // Dispatchers take the comb's dirty bit; only a comb with inputs that no
+  // producer wakes takes it again to poll them.
+  if (!hasDirtyPolledBoundaryInput(comb))
+    return;
   if (isIdentityComb(comb)) {
     // Identity comb: the publishes are the change detector. Still consume the
     // dirty bit so it cannot stall a wordClean() group skip.
@@ -1198,9 +1236,8 @@ static void emitCombInputGuard(
       os << "    ++_pyc_comb_stat_evals[" << idx << "];\n";
     return;
   }
-  os << "    bool _pyc_comb_should_eval = _pyc_comb_dirty.take(" << idx
+  os << "    bool _pyc_comb_inputs_changed = _pyc_comb_dirty.take(" << idx
      << "u);\n";
-  os << "    bool _pyc_comb_inputs_changed = _pyc_comb_should_eval;\n";
   for (unsigned inputIndex : polledCombInputs(comb)) {
     Value input = comb.getInputs()[inputIndex];
     std::string cacheName = "_pyc_comb_" + std::to_string(idx) + "_input_" +
@@ -1239,10 +1276,12 @@ using LaneMarkTable =
     llvm::DenseMap<std::pair<unsigned, unsigned>, llvm::SmallVector<LaneMark>>;
 
 static void emitLaneMarks(const llvm::SmallVector<LaneMark> &marks,
-                          llvm::raw_ostream &os, llvm::StringRef indent) {
+                          llvm::raw_ostream &os, llvm::StringRef indent,
+                          llvm::StringRef guard = {}) {
+  const std::string guarded = guard.empty() ? "" : " & " + guard.str();
   for (const LaneMark &m : marks)
     os << indent << m.array << "[" << m.word << "u] |= 0x"
-       << llvm::utohexstr(m.mask) << "ull;\n";
+        << llvm::utohexstr(m.mask) << "ull" << guarded << ";\n";
 }
 
 static void emitCombResultPublish(
@@ -1253,11 +1292,15 @@ static void emitCombResultPublish(
   Value result = comb.getResult(resultIndex);
   std::string resultName = nt.get(result);
   const std::string &candName = nt.get(candidate);
-  os << "    if (" << resultName << " != " << candName << ") {\n";
+  // Branchless publish: the change mask gates every mark instead of a branch.
+  os << "    {\n";
+  os << "      const std::uint64_t _pyc_ch = 0 - static_cast<std::uint64_t>("
+     << resultName << " != " << candName << ");\n";
   os << "      " << resultName << " = " << candName << ";\n";
-  emitMetadataCombFanout(result, os, schedule, combIndices, nt);
+  emitMetadataCombFanout(result, os, schedule, combIndices, nt, "      ", false,
+                          "_pyc_ch");
   if (laneMarks)
-    emitLaneMarks(*laneMarks, os, "      ");
+    emitLaneMarks(*laneMarks, os, "      ", "_pyc_ch");
   os << "    }\n";
 }
 
@@ -2691,11 +2734,25 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
       stages = st.getValue().getZExtValue();
     os << "  pyc::cpp::pycCdcSync<" << w << ", " << stages << "> " << nt.get(s.getOut()) << "_inst;\n";
   }
+  // Tick inputs that need a snapshot. A constant never changes and the fast
+  // clock is covered by the module edge check, so neither is cached.
+  auto isFastClockInput = [&](Value operand) {
+    return fastEdge && nt.get(operand) == fastClkName;
+  };
+  auto tickSnapshotInputs = [&](OperandRange operands) {
+    llvm::SmallVector<unsigned> inputs;
+    for (auto [index, operand] : llvm::enumerate(operands))
+      if (!isa_and_nonnull<pyc::ConstantOp, arith::ConstantOp>(
+              operand.getDefiningOp()) &&
+          !isFastClockInput(operand))
+        inputs.push_back(index);
+    return inputs;
+  };
   auto emitTickSnapshotDecls = [&](llvm::StringRef key,
                                    OperandRange operands) {
     os << "  bool " << key << "_tick_inputs_valid = false;\n";
-    for (auto [index, operand] : llvm::enumerate(operands))
-      os << "  " << cppType(operand.getType()) << " " << key
+    for (unsigned index : tickSnapshotInputs(operands))
+      os << "  " << cppType(operands[index].getType()) << " " << key
          << "_tick_input_" << index << "{};\n";
   };
   os << "\n  // State-source snapshots used by dirty tick.\n";
@@ -3449,8 +3506,8 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
   // fixed-point iteration that alternates comb evaluation and primitive eval.
   //
   // Guard grouping: consecutive guarded combs that share one 64-bit dirty
-  // word are wrapped in a single wordClean(word) probe; when the whole word is
-  // clean one load+branch skips up to 64 per-comb checks.
+  // word form a run dispatched by emitCombRunDispatch: a wordClean(word)
+  // probe skips a clean word with one load+branch.
   // With a full topo order eval() interleaves prims itself and never calls
   // eval_comb_pass, so only emit it in the no-topo fallback case.
   if (!hasFullTopo) {
@@ -3460,13 +3517,18 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
   // Polled combs and constants that are emitted once before the fixpoint
   // loop (see below); empty unless the loop is emitted.
   llvm::DenseSet<Operation *> onceBeforeLoop;
-  llvm::SmallVector<Operation *> constsBeforeLoop;
   if (blockOrder) {
     for (Operation &op : top) {
       if (isa<func::ReturnOp>(op) || isa<pyc::WireOp>(op))
         continue;
       ordered.push_back(&op);
     }
+    // Constants and delay taps keep their value for the whole call, so they
+    // are assigned once ahead of the passes.
+    for (Operation *op : ordered)
+      if (isa<arith::ConstantOp, pyc::ConstantOp, pyc::DelayTapOp>(*op))
+        if (failed(emitCombAssign(*op, os, nt, /*ps=*/nullptr, &delayLoopLines)))
+          return failure();
     // Block order may wake a comb that already ran, so one pass can leave the
     // design stale; repeat until every wake has been consumed.
     //
@@ -3477,7 +3539,7 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
     //     later iterations would only re-compare identical values.  Its
     //     result publishes still mark their fanout, which the first iteration
     //     consumes.
-    //   * a plain constant: a literal assignment that nothing depends on.
+    //   * a constant or delay tap: assigned once above, before the loop.
     for (Operation *op : ordered) {
       if (auto comb = dyn_cast<pyc::CombOp>(*op)) {
         // Loop-invariant only if *every* input is a module port or a constant:
@@ -3495,54 +3557,44 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
           onceBeforeLoop.insert(comb.getOperation());
         continue;
       }
-      if (isa<pyc::ConstantOp, arith::ConstantOp>(*op))
-        constsBeforeLoop.push_back(op);
     }
-    if (!onceBeforeLoop.empty() || !constsBeforeLoop.empty())
-      os << "    // Loop-invariant work: port-only partitions and constants.\n";
+    if (!onceBeforeLoop.empty())
+      os << "    // Loop-invariant work: port-only partitions.\n";
     for (Operation *op : ordered) {
       if (onceBeforeLoop.contains(op))
         os << "    eval_comb_" << combIndex.lookup(op) << "();\n";
-      else if (llvm::is_contained(constsBeforeLoop, op)) {
-        if (failed(emitCombAssign(*op, os, nt, /*ps=*/nullptr, &delayLoopLines)))
-          return failure();
-      }
     }
     os << "    for (unsigned _pyc_iter = 0; ; ++_pyc_iter) {\n";
   }
 
-  unsigned openGuardWord = ~0u;
-  auto closeGuardGroup = [&]() {
-    if (openGuardWord != ~0u) {
-      os << "    }\n";
-      openGuardWord = ~0u;
-    }
-  };
-
   // A wordClean group pays off only when it can skip checks for several
   // combs. In the per-comb dispatch most guarded combs are interleaved with
   // plain wire ops, so only runs of >= 2 consecutive same-word guarded combs
-  // are wrapped; a singleton group would add a load+branch on the hot path.
+  // with increasing indices are dispatched as a run; a singleton would add a
+  // load+branch on the hot path.
   llvm::SmallVector<int64_t> combGuardWordOf;
   combGuardWordOf.reserve(ordered.size());
   for (Operation *op : ordered) {
     int64_t word = -1;
     if (auto comb = dyn_cast<pyc::CombOp>(*op))
-      if (!hasDirtyPolledBoundaryInput(comb))
+      // A comb hoisted before the loop (onceBeforeLoop) is not dispatched
+      // here at all; word -1 also keeps it from joining or bridging a run.
+      if (!hasDirtyPolledBoundaryInput(comb) && !onceBeforeLoop.contains(op))
         word = combIndex.lookup(comb.getOperation()) / 64;
     combGuardWordOf.push_back(word);
   }
-  llvm::SmallVector<bool> runMember(ordered.size(), false);
+  llvm::SmallVector<bool> runContinues(ordered.size(), false);
   for (unsigned i = 0; i + 1 < ordered.size(); ++i)
-    if (combGuardWordOf[i] >= 0 && combGuardWordOf[i] == combGuardWordOf[i + 1])
-      runMember[i] = runMember[i + 1] = true;
+    if (combGuardWordOf[i] >= 0 && combGuardWordOf[i] == combGuardWordOf[i + 1] &&
+        combIndex.lookup(ordered[i]) < combIndex.lookup(ordered[i + 1]))
+      runContinues[i] = true;
+
+  // The first member of a run emits the whole run; the rest only advance.
+  unsigned dispatchedUntil = 0;
 
   unsigned opIdx = 0;
   for (Operation *op : ordered) {
-    if (!runMember[opIdx])
-      closeGuardGroup();
     if (auto a = dyn_cast<pyc::AssignOp>(*op)) {
-      closeGuardGroup();
       if (getValueCppStorage(a.getDst()) != CppStorageKind::Alias)
         os << "    " << nt.get(a.getDst()) << " = " << nt.get(a.getSrc()) << ";\n";
       ++opIdx;
@@ -3551,8 +3603,8 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
     if (auto comb = dyn_cast<pyc::CombOp>(*op)) {
       unsigned index = combIndex.lookup(comb.getOperation());
       if (onceBeforeLoop.contains(comb.getOperation())) {
-        // Already polled before the loop; its inputs cannot change here.
-        closeGuardGroup();
+        // Already polled before the loop; its inputs cannot change here, and
+        // it was left out of every dispatch run (see combGuardWordOf).
         ++opIdx;
         continue;
       }
@@ -3576,24 +3628,24 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
         llvm::errs() << "\n";
       }
       if (!hasDirtyPolledBoundaryInput(comb)) {
-        if (runMember[opIdx]) {
-          unsigned guardWord = index / 64;
-          if (openGuardWord != guardWord) {
-            closeGuardGroup();
-            os << "    if (!_pyc_comb_dirty.wordClean(" << guardWord
-               << "u)) {\n";
-            openGuardWord = guardWord;
+        if (opIdx >= dispatchedUntil) {
+          if (runContinues[opIdx]) {
+            unsigned end = opIdx + 2;
+            while (runContinues[end - 1])
+              ++end;
+            llvm::SmallVector<unsigned> run;
+            for (unsigned k = opIdx; k < end; ++k)
+              run.push_back(combIndex.lookup(ordered[k]));
+            emitCombRunDispatch(run, "    ", os);
+            dispatchedUntil = end;
+          } else {
+            os << "    if (_pyc_comb_dirty.test(" << index << "u)) {\n";
+            os << "      _pyc_comb_dirty.take(" << index << "u);\n";
+            os << "      eval_comb_" << index << "();\n";
+            os << "    }\n";
           }
-          os << "      if (_pyc_comb_dirty.test(" << index << "u)) {\n";
-          os << "        eval_comb_" << index << "();\n";
-          os << "      }\n";
-        } else {
-          os << "    if (_pyc_comb_dirty.test(" << index << "u)) {\n";
-          os << "      eval_comb_" << index << "();\n";
-          os << "    }\n";
         }
       } else {
-        closeGuardGroup();
         os << "    eval_comb_" << index << "();\n";
       }
       ++opIdx;
@@ -3641,11 +3693,10 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
             pyc::AshrOp,
             arith::SelectOp>(*op)) {
       // Plain wire computation must run every pass: it feeds outputs, polled
-      // combs, and downstream combs regardless of dirty state, so it must
-      // never sit inside a wordClean guard group.
-      closeGuardGroup();
-      if (llvm::is_contained(constsBeforeLoop, op)) {
-        // A constant is loop invariant: emitted once before the fixpoint loop.
+      // combs, and downstream combs regardless of dirty state. It is never
+      // part of a dispatch run, so it is already outside every guard.
+      if (blockOrder && isa<arith::ConstantOp, pyc::ConstantOp, pyc::DelayTapOp>(*op)) {
+        // Assigned once before the fixpoint loop (see above).
         ++opIdx;
         continue;
       }
@@ -3670,11 +3721,9 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
       ++opIdx;
       continue;
     }
-    closeGuardGroup();
     ++opIdx;
     return op->emitError("unsupported op for C++ emission: ") << op->getName();
   }
-  closeGuardGroup();
   if (blockOrder) {
     os << "    if (_pyc_comb_dirty.empty()) break;\n";
     if (opts.combStats)
@@ -4203,51 +4252,44 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
     emitPrimitiveOutputWake(outputs, indent, outputSnapshot);
   };
 
-  // Guard-group state for one emitted eval function: consecutive guarded
-  // combs sharing one 64-bit dirty word share a single wordClean probe.
-  struct CombGuardGroupState {
-    unsigned openGuardWord = ~0u;
-  };
-  auto closeCombGuardGroup = [&](CombGuardGroupState &state, llvm::StringRef indent) {
-    if (state.openGuardWord != ~0u) {
-      os << indent << "}\n";
-      state.openGuardWord = ~0u;
-    }
-  };
-
-  // A wordClean group pays off only when it can skip checks for several
-  // combs (see eval_comb_pass above). Runs are computed on the exact emitted
-  // sequence so a group never degenerates to a single member.
-  auto buildCombRunMember = [&](llvm::ArrayRef<Operation *> ops, unsigned begin,
-                                unsigned end) -> llvm::DenseMap<Operation *, bool> {
-    llvm::DenseMap<Operation *, bool> member;
-    llvm::SmallVector<int64_t> words(end - begin, -1);
-    for (unsigned i = begin; i < end; ++i) {
-      int64_t word = -1;
-      if (auto comb = dyn_cast<pyc::CombOp>(ops[i]))
-        if (!hasDirtyPolledBoundaryInput(comb))
-          word = combIndex.lookup(comb.getOperation()) / 64;
-      words[i - begin] = word;
-    }
-    for (unsigned i = 0; i + 1 < words.size(); ++i)
-      if (words[i] >= 0 && words[i] == words[i + 1]) {
-        member[ops[begin + i]] = true;
-        member[ops[begin + i + 1]] = true;
+  // Runs of guarded combs (see eval_comb_pass above) are computed on the exact
+  // emitted sequence so a run never degenerates to a single member: the first
+  // comb of a run maps to the comb indices of the whole run, every later
+  // member to an empty list because its run already dispatched it.
+  auto buildCombRuns = [&](llvm::ArrayRef<Operation *> ops, unsigned begin,
+                           unsigned end) -> llvm::DenseMap<Operation *, llvm::SmallVector<unsigned>> {
+    auto isRunComb = [&](Operation *op) {
+      auto comb = dyn_cast<pyc::CombOp>(*op);
+      return comb && !hasDirtyPolledBoundaryInput(comb);
+    };
+    llvm::DenseMap<Operation *, llvm::SmallVector<unsigned>> runs;
+    for (unsigned i = begin; i < end;) {
+      if (!isRunComb(ops[i])) {
+        ++i;
+        continue;
       }
-    return member;
+      unsigned j = i + 1;
+      while (j < end && isRunComb(ops[j]) &&
+             combIndex.lookup(ops[j]) / 64 == combIndex.lookup(ops[i]) / 64 &&
+             combIndex.lookup(ops[j]) > combIndex.lookup(ops[j - 1]))
+        ++j;
+      if (j - i >= 2) {
+        llvm::SmallVector<unsigned> indices;
+        for (unsigned k = i; k < j; ++k)
+          indices.push_back(combIndex.lookup(ops[k]));
+        runs[ops[i]] = std::move(indices);
+        for (unsigned k = i + 1; k < j; ++k)
+          runs[ops[k]] = {};
+      }
+      i = j;
+    }
+    return runs;
   };
 
   auto emitEvalNode =
       [&](Operation *op, llvm::StringRef indent, llvm::StringRef changedAnyVar = llvm::StringRef(),
-          CombGuardGroupState *guard = nullptr,
-          const llvm::DenseMap<Operation *, bool> *runMember = nullptr) -> LogicalResult {
-    if (guard) {
-      bool inRun = false;
-      if (auto c = dyn_cast<pyc::CombOp>(*op))
-        inRun = !hasDirtyPolledBoundaryInput(c) && runMember && runMember->lookup(op);
-      if (!inRun)
-        closeCombGuardGroup(*guard, indent);
-    }
+          const llvm::DenseMap<Operation *, llvm::SmallVector<unsigned>> *runs = nullptr)
+      -> LogicalResult {
     if (auto fifo = dyn_cast<pyc::FifoOp>(*op)) {
       emitFifoEvalWithCache(fifo, indent, changedAnyVar);
       return success();
@@ -4284,22 +4326,18 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
     if (auto comb = dyn_cast<pyc::CombOp>(*op)) {
       unsigned index = combIndex.lookup(comb.getOperation());
       if (!hasDirtyPolledBoundaryInput(comb)) {
-        if (guard && runMember && runMember->lookup(op)) {
-          unsigned guardWord = index / 64;
-          if (guard->openGuardWord != guardWord) {
-            closeCombGuardGroup(*guard, indent);
-            os << indent << "if (!_pyc_comb_dirty.wordClean(" << guardWord
-               << "u)) {\n";
-            guard->openGuardWord = guardWord;
+        if (runs) {
+          auto runIt = runs->find(op);
+          if (runIt != runs->end()) {
+            if (!runIt->second.empty())
+              emitCombRunDispatch(runIt->second, indent, os);
+            return success();
           }
-          os << indent << "  if (_pyc_comb_dirty.test(" << index << "u)) {\n";
-          os << indent << "    eval_comb_" << index << "();\n";
-          os << indent << "  }\n";
-        } else {
-          os << indent << "if (_pyc_comb_dirty.test(" << index << "u)) {\n";
-          os << indent << "  eval_comb_" << index << "();\n";
-          os << indent << "}\n";
         }
+        os << indent << "if (_pyc_comb_dirty.test(" << index << "u)) {\n";
+        os << indent << "  _pyc_comb_dirty.take(" << index << "u);\n";
+        os << indent << "  eval_comb_" << index << "();\n";
+        os << indent << "}\n";
       } else {
         os << indent << "eval_comb_" << index << "();\n";
       }
@@ -4596,8 +4634,8 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
       os << "      bool _pyc_prim_changed = false;\n";
       for (const std::string &methodName : primGroupMethods)
         os << "      " << methodName << "(_pyc_prim_changed);\n";
-      os << "      eval_comb_pass();\n";
       os << "      if (!_pyc_prim_changed) break;\n";
+      os << "      eval_comb_pass();\n";
       os << "    }\n";
     }
     os << "  }\n\n";
@@ -4690,14 +4728,10 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
                                  "_part_" + std::to_string(part);
         stageEvalMethods[stage].push_back(methodName);
         os << "  inline void " << methodName << "() {\n";
-        CombGuardGroupState stageGuard;
-        llvm::DenseMap<Operation *, bool> stageRunMember =
-            buildCombRunMember(ops, begin, end);
+        auto stageRuns = buildCombRuns(ops, begin, end);
         for (unsigned i = begin; i < end; ++i)
-          if (failed(emitEvalNode(ops[i], "    ", llvm::StringRef(), &stageGuard,
-                                  &stageRunMember)))
+          if (failed(emitEvalNode(ops[i], "    ", llvm::StringRef(), &stageRuns)))
             return failure();
-        closeCombGuardGroup(stageGuard, "    ");
         os << "  }\n\n";
       }
     }
@@ -4711,12 +4745,10 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
         std::string methodName = "eval_topo_part_" + std::to_string(chunkIdx);
         topoEvalMethods.push_back(methodName);
         os << "  inline void " << methodName << "() {\n";
-        CombGuardGroupState topoGuard;
-        llvm::DenseMap<Operation *, bool> chunkRunMember = buildCombRunMember(fullOrdered, begin, end);
+        auto chunkRuns = buildCombRuns(fullOrdered, begin, end);
         for (unsigned i = begin; i < end; ++i)
-          if (failed(emitEvalNode(fullOrdered[i], "    ", llvm::StringRef(), &topoGuard, &chunkRunMember)))
+          if (failed(emitEvalNode(fullOrdered[i], "    ", llvm::StringRef(), &chunkRuns)))
             return failure();
-        closeCombGuardGroup(topoGuard, "    ");
         os << "  }\n\n";
       }
     }
@@ -4765,12 +4797,10 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
       for (const std::string &methodName : topoEvalMethods)
         os << "    " << methodName << "();\n";
     } else {
-      CombGuardGroupState evalGuard;
-      llvm::DenseMap<Operation *, bool> evalRunMember = buildCombRunMember(fullOrdered, 0, fullOrdered.size());
+      auto evalRuns = buildCombRuns(fullOrdered, 0, fullOrdered.size());
       for (Operation *op : fullOrdered)
-        if (failed(emitEvalNode(op, "    ", llvm::StringRef(), &evalGuard, &evalRunMember)))
+        if (failed(emitEvalNode(op, "    ", llvm::StringRef(), &evalRuns)))
           return failure();
-      closeCombGuardGroup(evalGuard, "    ");
     }
   } else {
     os << "    eval_comb_pass();\n";
@@ -4810,22 +4840,54 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
   constexpr unsigned kTickChunk = 256;
 
   auto emitStateTickCompute =
-      [&](llvm::StringRef key, OperandRange operands, llvm::StringRef indent,
-          auto &&emitCall) {
+      [&](bool fallRefreshes, llvm::StringRef key, OperandRange operands,
+          llvm::StringRef indent, auto &&emitCall) {
+        llvm::SmallVector<unsigned> inputs = tickSnapshotInputs(operands);
         std::string dirty = "_pyc_tick_dirty_" + key.str();
-        os << indent << "bool " << dirty << " = !" << key
-           << "_tick_inputs_valid;\n";
-        for (auto [index, operand] : llvm::enumerate(operands)) {
-          os << indent << "if (" << key << "_tick_input_" << index << " != "
-             << nt.get(operand) << ") {\n";
-          os << indent << "  " << key << "_tick_input_" << index << " = "
-             << nt.get(operand) << ";\n";
-          os << indent << "  " << dirty << " = true;\n";
+        auto emitPolls = [&](llvm::StringRef ind, const std::string &start) {
+          os << ind << "bool " << dirty << " = " << start << ";\n";
+          for (unsigned index : inputs) {
+            std::string input = nt.get(operands[index]);
+            os << ind << "if (" << key << "_tick_input_" << index
+               << " != " << input << ") {\n";
+            os << ind << "  " << key << "_tick_input_" << index << " = "
+               << input << ";\n";
+            os << ind << "  " << dirty << " = true;\n";
+            os << ind << "}\n";
+          }
+        };
+        if (!llvm::any_of(operands, isFastClockInput)) {
+          emitPolls(indent, "!" + key.str() + "_tick_inputs_valid");
+          os << indent << key << "_tick_inputs_valid = true;\n";
+          os << indent << "if (" << dirty << ") {\n";
+          emitCall((indent + "  ").str());
           os << indent << "}\n";
+          return;
         }
-        os << indent << key << "_tick_inputs_valid = true;\n";
-        os << indent << "if (" << dirty << ") {\n";
+        // A rising edge is due regardless; the falling edge still calls but
+        // keeps the snapshots, except for a fifo (steps per call).
+        os << indent << "if (_pyc_rise_edge"
+           << (fallRefreshes ? " | _pyc_fall_edge" : "") << " | !" << key
+           << "_tick_inputs_valid) {\n";
+        for (unsigned index : inputs)
+          os << indent << "  " << key << "_tick_input_" << index << " = "
+             << nt.get(operands[index]) << ";\n";
+        os << indent << "  " << key << "_tick_inputs_valid = true;\n";
         emitCall((indent + "  ").str());
+        if (!fallRefreshes) {
+          os << indent << "} else if (_pyc_fall_edge) {\n";
+          emitCall((indent + "  ").str());
+        }
+        os << indent << "}";
+        if (inputs.empty()) {
+          os << "\n";
+          return;
+        }
+        os << " else {\n";
+        emitPolls((indent + "  ").str(), "false");
+        os << indent << "  if (" << dirty << ") {\n";
+        emitCall((indent + "    ").str());
+        os << indent << "  }\n";
         os << indent << "}\n";
       };
 
@@ -4883,6 +4945,15 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
     }
   }
 
+  auto usesTickEdge = [&](const auto &ops) {
+    for (auto op : ops)
+      if (llvm::any_of(op->getOperands(), isFastClockInput))
+        return true;
+    return false;
+  };
+  const bool tickEdgeUsed = usesTickEdge(fifos) || usesTickEdge(asyncMemNMs) ||
+                            usesTickEdge(syncMemNMs) ||
+                            usesTickEdge(asyncFifos) || usesTickEdge(cdcSyncs);
   os << "  void tick_sample() {\n";
   if (!instInfos.empty()) {
     if (parallelInstances) {
@@ -4955,10 +5026,16 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
     // commit only keeps clkPrev; it does not sample next-state again.
     if (!fusedRegLoopIds.empty())
       os << "    bool _pyc_fused_rise = false;\n";
+    if (tickEdgeUsed)
+      os << "    bool _pyc_rise_edge = false;\n"
+            "    bool _pyc_fall_edge = false;\n";
     os << "    {\n";
     os << "      bool _pyc_now = " << fastClkName << ".toBool();\n";
     os << "      bool _pyc_rise = !_pyc_clk_prev && _pyc_now;\n";
     os << "      bool _pyc_fall = _pyc_clk_prev && !_pyc_now;\n";
+    if (tickEdgeUsed)
+      os << "      _pyc_rise_edge = _pyc_rise;\n"
+         "      _pyc_fall_edge = _pyc_fall;\n";
     os << "      _pyc_clk_prev = _pyc_now;\n";
     os << "      if (_pyc_rise) {\n";
     if (!fusedRegLoopIds.empty())
@@ -5006,14 +5083,14 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
   } else {
     for (auto r : regs) {
       std::string key = nt.get(r.getQ()) + "_inst";
-      emitStateTickCompute(key, r->getOperands(), "    ",
+      emitStateTickCompute(false, key, r->getOperands(), "    ",
                            [&](llvm::StringRef indent) {
                              os << indent << key << "->tick_sample();\n";
                            });
     }
     for (auto delay : delayLines) {
       std::string key = nt.get(delay.getQ()) + "_inst";
-      emitStateTickCompute(key, delay->getOperands(), "    ",
+      emitStateTickCompute(false, key, delay->getOperands(), "    ",
                            [&](llvm::StringRef indent) {
                              os << indent << key << "->tick_sample();\n";
                            });
@@ -5031,35 +5108,35 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
   }
   for (auto fifo : fifos) {
     std::string key = nt.get(fifo.getInReady()) + "_inst";
-    emitStateTickCompute(key, fifo->getOperands(), "    ",
+    emitStateTickCompute(true, key, fifo->getOperands(), "    ",
                          [&](llvm::StringRef indent) {
                            os << indent << key << ".tick_sample();\n";
                          });
   }
   for (auto mem : asyncMemNMs) {
     std::string key = asyncMemNMInstName.lookup(mem.getOperation());
-    emitStateTickCompute(key, mem->getOperands(), "    ",
+    emitStateTickCompute(false, key, mem->getOperands(), "    ",
                          [&](llvm::StringRef indent) {
                            os << indent << key << "->tick_sample();\n";
                          });
   }
   for (auto mem : syncMemNMs) {
     std::string key = syncMemNMInstName.lookup(mem.getOperation());
-    emitStateTickCompute(key, mem->getOperands(), "    ",
+    emitStateTickCompute(false, key, mem->getOperands(), "    ",
                          [&](llvm::StringRef indent) {
                            os << indent << key << "->tick_sample();\n";
                          });
   }
   for (auto fifo : asyncFifos) {
     std::string key = nt.get(fifo.getInReady()) + "_inst";
-    emitStateTickCompute(key, fifo->getOperands(), "    ",
+    emitStateTickCompute(false, key, fifo->getOperands(), "    ",
                          [&](llvm::StringRef indent) {
                            os << indent << key << ".tick_sample();\n";
                          });
   }
   for (auto sync : cdcSyncs) {
     std::string key = nt.get(sync.getOut()) + "_inst";
-    emitStateTickCompute(key, sync->getOperands(), "    ",
+    emitStateTickCompute(false, key, sync->getOperands(), "    ",
                          [&](llvm::StringRef indent) {
                            os << indent << key << ".tick_sample();\n";
                          });
