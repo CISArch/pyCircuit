@@ -10,7 +10,7 @@ LogicalResult CppFuncEmitter::emitEvalCombPass() {
   for (auto [i, comb] : llvm::enumerate(combs)) {
     if (failed(emitCombMethod(comb, os, nt, static_cast<unsigned>(i), opts,
                               *schedule, combIndex, &delayLoopLines,
-                              &laneMarkTable, f.getSymName())))
+                              &laneMarkTable, f.getSymName(), bitUse)))
       return failure();
   }
 
