@@ -15,6 +15,7 @@
 #include "mlir/IR/Visitors.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/APInt.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/STLExtras.h"
@@ -1042,6 +1043,248 @@ static LogicalResult emitCombAssign(Operation &op, llvm::raw_ostream &os, NameTa
   return op.emitError("unsupported combinational op for C++ emission");
 }
 
+// Bit-use analysis for a fused comb body: input bit k is in masks[i] when the
+// comb's results can depend on bit k of input i. Unrecognized ops make the
+// analysis invalid so callers keep whole-value wakes.
+struct CombInputBitUse {
+  llvm::SmallVector<llvm::APInt> masks;
+  bool valid = false;
+};
+
+struct CombBitUseInfo {
+  llvm::DenseMap<Operation *, llvm::DenseMap<Value, llvm::APInt>>
+      usedByConsumer;
+};
+
+struct PartialWakeMark {
+  unsigned word = 0;
+  uint64_t bit = 0;
+  uint64_t used = 0;
+};
+
+static llvm::APInt lowBitsMask(unsigned width, unsigned bits) {
+  if (bits == 0 || width == 0)
+    return llvm::APInt::getZero(width);
+  if (bits >= width)
+    return llvm::APInt::getAllOnes(width);
+  return llvm::APInt::getLowBitsSet(width, bits);
+}
+
+static bool addBitRequirement(llvm::DenseMap<Value, llvm::APInt> &req,
+                              Value value, const llvm::APInt &mask) {
+  unsigned width = bitWidth(value.getType());
+  if (width == 0)
+    return false;
+  llvm::APInt clipped = mask.zextOrTrunc(width);
+  auto it = req.find(value);
+  if (it == req.end())
+    req.try_emplace(value, std::move(clipped));
+  else
+    it->second |= clipped;
+  return true;
+}
+
+static CombInputBitUse computeCombInputBitUse(pyc::CombOp comb) {
+  CombInputBitUse out;
+  if (comb.getBody().empty())
+    return out;
+  Block &block = comb.getBody().front();
+  if (block.getNumArguments() != comb.getNumOperands())
+    return out;
+  auto yield = dyn_cast<pyc::YieldOp>(block.getTerminator());
+  if (!yield)
+    return out;
+
+  llvm::DenseMap<Value, llvm::APInt> req;
+  for (Value operand : yield.getOperands()) {
+    unsigned width = bitWidth(operand.getType());
+    if (width == 0 ||
+        !addBitRequirement(req, operand, llvm::APInt::getAllOnes(width)))
+      return out;
+  }
+
+  llvm::SmallVector<Operation *> ops;
+  for (Operation &op : block.without_terminator())
+    ops.push_back(&op);
+  auto add = [&](Value value, const llvm::APInt &mask) {
+    return addBitRequirement(req, value, mask);
+  };
+  auto full = [](Value value) {
+    return llvm::APInt::getAllOnes(bitWidth(value.getType()));
+  };
+  for (Operation *op : llvm::reverse(ops)) {
+    if (op->getNumResults() != 1)
+      return out;
+    Value result = op->getResult(0);
+    unsigned resultWidth = bitWidth(result.getType());
+    if (resultWidth == 0)
+      return out;
+    auto it = req.find(result);
+    if (it == req.end() || it->second.isZero())
+      continue;
+    const llvm::APInt m = it->second;
+    bool ok = true;
+    if (isa<pyc::ConstantOp, arith::ConstantOp>(op)) {
+    } else if (auto a = dyn_cast<pyc::AliasOp>(op)) {
+      ok = add(a.getIn(), m);
+    } else if (auto ex = dyn_cast<pyc::ExtractOp>(op)) {
+      unsigned inputWidth = bitWidth(ex.getIn().getType());
+      unsigned lsb = static_cast<unsigned>(ex.getLsbAttr().getInt());
+      llvm::APInt mm = llvm::APInt::getZero(inputWidth);
+      if (inputWidth != 0 && lsb < inputWidth) {
+        unsigned room = inputWidth - lsb;
+        llvm::APInt low = m;
+        if (low.getBitWidth() > room)
+          low = low.trunc(room);
+        low = low.zext(inputWidth);
+        mm = lsb ? low.shl(lsb) : low;
+      }
+      ok = add(ex.getIn(), mm);
+    } else if (auto t = dyn_cast<pyc::TruncOp>(op)) {
+      ok = add(t.getIn(), m);
+    } else if (auto z = dyn_cast<pyc::ZextOp>(op)) {
+      ok = add(z.getIn(), m);
+    } else if (auto s = dyn_cast<pyc::SextOp>(op)) {
+      unsigned inputWidth = bitWidth(s.getIn().getType());
+      llvm::APInt mm = m.zextOrTrunc(inputWidth);
+      if (inputWidth != 0 && m.getBitWidth() > inputWidth &&
+          !m.lshr(inputWidth).isZero())
+        mm.setBit(inputWidth - 1);
+      ok = add(s.getIn(), mm);
+    } else if (auto s = dyn_cast<pyc::ShliOp>(op)) {
+      unsigned amount = static_cast<unsigned>(s.getAmountAttr().getInt());
+      ok = add(s.getIn(), amount >= resultWidth
+                             ? llvm::APInt::getZero(resultWidth)
+                             : m.lshr(amount));
+    } else if (auto s = dyn_cast<pyc::LshriOp>(op)) {
+      unsigned amount = static_cast<unsigned>(s.getAmountAttr().getInt());
+      ok = add(s.getIn(), amount >= resultWidth
+                             ? llvm::APInt::getZero(resultWidth)
+                             : m.shl(amount));
+    } else if (auto s = dyn_cast<pyc::AshriOp>(op)) {
+      unsigned inputWidth = bitWidth(s.getIn().getType());
+      unsigned amount = static_cast<unsigned>(s.getAmountAttr().getInt());
+      llvm::APInt mm = llvm::APInt::getZero(inputWidth);
+      if (amount == 0) {
+        mm = m.zextOrTrunc(inputWidth);
+      } else if (amount < inputWidth) {
+        mm = m.zextOrTrunc(inputWidth).shl(amount);
+        if (!m.lshr(inputWidth - amount).isZero())
+          mm.setBit(inputWidth - 1);
+      } else if (!m.isZero() && inputWidth != 0) {
+        mm.setBit(inputWidth - 1);
+      }
+      ok = add(s.getIn(), mm);
+    } else if (auto s = dyn_cast<pyc::ShlOp>(op)) {
+      ok = add(s.getIn(), full(s.getIn())) &&
+           add(s.getAmount(), full(s.getAmount()));
+    } else if (auto s = dyn_cast<pyc::LshrOp>(op)) {
+      ok = add(s.getIn(), full(s.getIn())) &&
+           add(s.getAmount(), full(s.getAmount()));
+    } else if (auto s = dyn_cast<pyc::AshrOp>(op)) {
+      ok = add(s.getIn(), full(s.getIn())) &&
+           add(s.getAmount(), full(s.getAmount()));
+    } else if (auto b = dyn_cast<pyc::AndOp>(op)) {
+      ok = add(b.getLhs(), m) && add(b.getRhs(), m);
+    } else if (auto b = dyn_cast<pyc::OrOp>(op)) {
+      ok = add(b.getLhs(), m) && add(b.getRhs(), m);
+    } else if (auto b = dyn_cast<pyc::XorOp>(op)) {
+      ok = add(b.getLhs(), m) && add(b.getRhs(), m);
+    } else if (auto n = dyn_cast<pyc::NotOp>(op)) {
+      ok = add(n.getIn(), m);
+    } else if (auto c = dyn_cast<pyc::EqOp>(op)) {
+      ok = add(c.getLhs(), full(c.getLhs())) &&
+           add(c.getRhs(), full(c.getRhs()));
+    } else if (auto c = dyn_cast<pyc::UltOp>(op)) {
+      ok = add(c.getLhs(), full(c.getLhs())) &&
+           add(c.getRhs(), full(c.getRhs()));
+    } else if (auto c = dyn_cast<pyc::SltOp>(op)) {
+      ok = add(c.getLhs(), full(c.getLhs())) &&
+           add(c.getRhs(), full(c.getRhs()));
+    } else if (auto mux = dyn_cast<pyc::MuxOp>(op)) {
+      ok = add(mux.getSel(), full(mux.getSel())) && add(mux.getA(), m) &&
+           add(mux.getB(), m);
+    } else if (auto a = dyn_cast<pyc::AddOp>(op)) {
+      unsigned carryBits = m.getActiveBits();
+      ok = add(a.getLhs(),
+               lowBitsMask(bitWidth(a.getLhs().getType()), carryBits)) &&
+           add(a.getRhs(),
+               lowBitsMask(bitWidth(a.getRhs().getType()), carryBits));
+    } else if (auto a = dyn_cast<pyc::SubOp>(op)) {
+      unsigned carryBits = m.getActiveBits();
+      ok = add(a.getLhs(),
+               lowBitsMask(bitWidth(a.getLhs().getType()), carryBits)) &&
+           add(a.getRhs(),
+               lowBitsMask(bitWidth(a.getRhs().getType()), carryBits));
+    } else if (auto a = dyn_cast<pyc::MulOp>(op)) {
+      ok = add(a.getLhs(), full(a.getLhs())) &&
+           add(a.getRhs(), full(a.getRhs()));
+    } else if (auto d = dyn_cast<pyc::UdivOp>(op)) {
+      ok = add(d.getLhs(), full(d.getLhs())) &&
+           add(d.getRhs(), full(d.getRhs()));
+    } else if (auto d = dyn_cast<pyc::UremOp>(op)) {
+      ok = add(d.getLhs(), full(d.getLhs())) &&
+           add(d.getRhs(), full(d.getRhs()));
+    } else if (auto d = dyn_cast<pyc::SdivOp>(op)) {
+      ok = add(d.getLhs(), full(d.getLhs())) &&
+           add(d.getRhs(), full(d.getRhs()));
+    } else if (auto d = dyn_cast<pyc::SremOp>(op)) {
+      ok = add(d.getLhs(), full(d.getLhs())) &&
+           add(d.getRhs(), full(d.getRhs()));
+    } else if (auto c = dyn_cast<pyc::ConcatOp>(op)) {
+      unsigned pos = 0;
+      for (Value in : llvm::reverse(c.getInputs())) {
+        unsigned iw = bitWidth(in.getType());
+        if (iw == 0) {
+          ok = false;
+          break;
+        }
+        if (pos >= resultWidth)
+          break;
+        llvm::APInt slice = m.lshr(pos);
+        if (slice.getBitWidth() > iw)
+          slice = slice.trunc(iw);
+        else if (slice.getBitWidth() < iw)
+          slice = slice.zext(iw);
+        if (!add(in, slice)) {
+          ok = false;
+          break;
+        }
+        pos += iw;
+      }
+    } else if (auto p = dyn_cast<pyc::PrioSelectOp>(op)) {
+      ok = add(p.getDefaultValue(), m);
+      for (Value v : p.getVals())
+        ok = ok && add(v, m);
+      for (Value c : p.getConds())
+        ok = ok && add(c, full(c));
+    } else if (auto s = dyn_cast<pyc::IndexedSelectOp>(op)) {
+      ok = add(s.getIndex(), full(s.getIndex())) &&
+           add(s.getDefaultValue(), m);
+      for (Value arm : s.getArms())
+        ok = ok && add(arm, m);
+    } else if (auto s = dyn_cast<arith::SelectOp>(op)) {
+      ok = add(s.getCondition(), full(s.getCondition())) &&
+           add(s.getTrueValue(), m) && add(s.getFalseValue(), m);
+    } else {
+      return out;
+    }
+    if (!ok)
+      return out;
+  }
+
+  for (Value arg : block.getArguments()) {
+    unsigned width = bitWidth(arg.getType());
+    if (width == 0)
+      return out;
+    auto it = req.find(arg);
+    out.masks.push_back(it == req.end() ? llvm::APInt::getZero(width)
+                                        : it->second);
+  }
+  out.valid = true;
+  return out;
+}
+
 // Fanout wake of `value` as sorted (comb dirty word, OR mask) pairs, merged
 // per word: up to 64 combs sharing a dirty word collapse to one store.
 // Appends to `out` without merging across prior entries.
@@ -1076,13 +1319,10 @@ static void collectFanoutWordMasks(
   }
 }
 
-static void emitMetadataCombFanout(
-    Value value, llvm::raw_ostream &os, const EmissionSchedule &schedule,
-    const llvm::DenseMap<Operation *, unsigned> &combIndices, NameTable &nt,
-    llvm::StringRef indent = "      ", bool deferredWake = false,
-    llvm::StringRef guard = {}) {
-  llvm::SmallVector<std::pair<unsigned, uint64_t>> wordMasks;
-  collectFanoutWordMasks(value, schedule, combIndices, wordMasks);
+static void emitFanoutWordMasks(
+    llvm::ArrayRef<std::pair<unsigned, uint64_t>> wordMasks, Value value,
+    llvm::raw_ostream &os, NameTable &nt, llvm::StringRef indent = "      ",
+    bool deferredWake = false, llvm::StringRef guard = {}) {
   if (wordMasks.empty())
     return;
   const std::string guarded = guard.empty() ? "" : " & " + guard.str();
@@ -1110,6 +1350,66 @@ static void emitMetadataCombFanout(
   else
     os << indent << "  _pyc_comb_dirty.markWordUnchecked(_pyc_w, _pyc_m" << guarded
        << ");\n";
+}
+
+static void emitMetadataCombFanout(
+    Value value, llvm::raw_ostream &os, const EmissionSchedule &schedule,
+    const llvm::DenseMap<Operation *, unsigned> &combIndices, NameTable &nt,
+    llvm::StringRef indent = "      ", bool deferredWake = false,
+    llvm::StringRef guard = {}) {
+  llvm::SmallVector<std::pair<unsigned, uint64_t>> wordMasks;
+  collectFanoutWordMasks(value, schedule, combIndices, wordMasks);
+  emitFanoutWordMasks(wordMasks, value, os, nt, indent, deferredWake, guard);
+}
+
+// Splits a comb result's comb fanout into whole-value marks and per-consumer
+// gated marks whose used-bit mask is a proper subset of a single-word result.
+static void collectWakeFanoutMarks(
+    Value value, const EmissionSchedule &schedule,
+    const llvm::DenseMap<Operation *, unsigned> &combIndices,
+    const CombBitUseInfo *bitUse,
+    llvm::SmallVectorImpl<std::pair<unsigned, uint64_t>> &fullOut,
+    llvm::SmallVectorImpl<PartialWakeMark> &partialOut) {
+  auto sourceIt = schedule.valueToNode.find(value);
+  if (sourceIt == schedule.valueToNode.end())
+    return;
+  const unsigned width = bitWidth(value.getType());
+  llvm::SmallSet<unsigned, 8> seen;
+  for (uint64_t targetId : schedule.nodes[sourceIt->second].fanout) {
+    const EmissionScheduleNode &target = schedule.nodes[targetId];
+    if (!isa<pyc::CombOp>(target.operation))
+      continue;
+    auto it = combIndices.find(target.operation);
+    if (it == combIndices.end() || !seen.insert(it->second).second)
+      continue;
+    const unsigned consumer = it->second;
+    bool gated = false;
+    uint64_t used = 0;
+    if (bitUse && width > 0 && width <= 64) {
+      auto combIt = bitUse->usedByConsumer.find(target.operation);
+      if (combIt != bitUse->usedByConsumer.end()) {
+        auto maskIt = combIt->second.find(value);
+        if (maskIt != combIt->second.end()) {
+          const llvm::APInt &mask = maskIt->second;
+          if (mask.isZero())
+            continue;
+          if (!mask.isAllOnes()) {
+            gated = true;
+            used = mask.getZExtValue();
+          }
+        }
+      }
+    }
+    const unsigned word = consumer / 64;
+    const uint64_t bit = uint64_t{1} << (consumer % 64);
+    if (gated) {
+      partialOut.push_back(PartialWakeMark{word, bit, used});
+    } else if (!fullOut.empty() && fullOut.back().first == word) {
+      fullOut.back().second |= bit;
+    } else {
+      fullOut.emplace_back(word, bit);
+    }
+  }
 }
 
 static bool hasMetadataCombFanout(
@@ -1293,12 +1593,37 @@ static void emitCombResultPublish(
     llvm::raw_ostream &os, NameTable &nt, const EmissionSchedule &schedule,
     const llvm::DenseMap<Operation *, unsigned> &combIndices,
     const llvm::SmallVector<LaneMark> *laneMarks = nullptr,
-    unsigned branchThreshold = 0) {
+    unsigned branchThreshold = 0, const CombBitUseInfo *bitUse = nullptr) {
   Value result = comb.getResult(resultIndex);
   std::string resultName = nt.get(result);
   const std::string &candName = nt.get(candidate);
   llvm::SmallVector<std::pair<unsigned, std::uint64_t>> fanout;
-  collectFanoutWordMasks(result, schedule, combIndices, fanout);
+  llvm::SmallVector<PartialWakeMark> partial;
+  if (bitUse)
+    collectWakeFanoutMarks(result, schedule, combIndices, bitUse, fanout,
+                           partial);
+  else
+    collectFanoutWordMasks(result, schedule, combIndices, fanout);
+  if (!partial.empty()) {
+    const bool hasLaneMarks = laneMarks && !laneMarks->empty();
+    os << "    {\n";
+    os << "      const std::uint64_t _pyc_diff = " << resultName
+       << ".value() ^ " << candName << ".value();\n";
+    if (!fanout.empty() || hasLaneMarks)
+      os << "      const std::uint64_t _pyc_ch = 0 - static_cast<std::uint64_t>("
+         << "_pyc_diff != 0);\n";
+    os << "      " << resultName << " = " << candName << ";\n";
+    emitFanoutWordMasks(fanout, result, os, nt, "      ", false, "_pyc_ch");
+    for (const PartialWakeMark &mark : partial) {
+      os << "      _pyc_comb_dirty.markWordUnchecked(" << mark.word << "u, (("
+         << "0x" << llvm::utohexstr(mark.used) << "ull & _pyc_diff) != 0) ? 0x"
+         << llvm::utohexstr(mark.bit) << "ull : 0ull);\n";
+    }
+    if (hasLaneMarks)
+      emitLaneMarks(*laneMarks, os, "      ", "_pyc_ch");
+    os << "    }\n";
+    return;
+  }
   const unsigned markCount =
       static_cast<unsigned>(fanout.size()) +
       (laneMarks ? static_cast<unsigned>(laneMarks->size()) : 0);
@@ -1338,8 +1663,7 @@ static void emitCombResultPublish(
   os << "      const std::uint64_t _pyc_ch = 0 - static_cast<std::uint64_t>("
      << resultName << " != " << candName << ");\n";
   os << "      " << resultName << " = " << candName << ";\n";
-  emitMetadataCombFanout(result, os, schedule, combIndices, nt, "      ", false,
-                          "_pyc_ch");
+  emitFanoutWordMasks(fanout, result, os, nt, "      ", false, "_pyc_ch");
   if (laneMarks)
     emitLaneMarks(*laneMarks, os, "      ", "_pyc_ch");
   os << "    }\n";
@@ -1413,7 +1737,8 @@ static LogicalResult emitCombMethod(pyc::CombOp comb,
                                     const llvm::DenseMap<int64_t, llvm::SmallVector<pyc::DelayLineOp>>
                                         *delayLoopLines = nullptr,
                                     const LaneMarkTable *laneMarks = nullptr,
-                                    llvm::StringRef structName = llvm::StringRef()) {
+                                    llvm::StringRef structName = llvm::StringRef(),
+                                    const CombBitUseInfo *bitUse = nullptr) {
   if (comb.getBody().empty())
     return comb.emitError("pyc.comb must have a non-empty region");
 
@@ -1479,7 +1804,7 @@ static LogicalResult emitCombMethod(pyc::CombOp comb,
       }
       emitCombResultPublish(comb, static_cast<unsigned>(i), v, os, nt,
                              schedule, combIndices, resultMarks,
-                             opts.publishBranchThreshold);
+                             opts.publishBranchThreshold, bitUse);
     }
     os << "  }\n\n";
     return success();
@@ -1536,7 +1861,7 @@ static LogicalResult emitCombMethod(pyc::CombOp comb,
     }
     emitCombResultPublish(comb, static_cast<unsigned>(i), v, os, nt,
                           schedule, combIndices, resultMarks,
-                          opts.publishBranchThreshold);
+                          opts.publishBranchThreshold, bitUse);
   }
   for (Operation *op : combOps) {
     if (emitted.count(op))
@@ -1948,6 +2273,24 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
   llvm::DenseMap<Operation *, unsigned> combIndex;
   for (auto [i, comb] : llvm::enumerate(combs))
     combIndex.try_emplace(comb.getOperation(), static_cast<unsigned>(i));
+  CombBitUseInfo bitUse;
+  if (opts.bitmaskWake) {
+    for (pyc::CombOp comb : combs) {
+      CombInputBitUse inputUse = computeCombInputBitUse(comb);
+      if (!inputUse.valid)
+        continue;
+      auto &used = bitUse.usedByConsumer[comb.getOperation()];
+      for (auto [i, input] : llvm::enumerate(comb.getInputs())) {
+        if (i >= inputUse.masks.size())
+          continue;
+        auto it = used.find(input);
+        if (it == used.end())
+          used.try_emplace(input, inputUse.masks[i]);
+        else
+          it->second |= inputUse.masks[i];
+      }
+    }
+  }
   for (const EmissionScheduleNode &node : schedule->nodes) {
     if (isa<pyc::CombOp>(node.operation) &&
         !combIndex.contains(node.operation))
@@ -3438,7 +3781,8 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
   for (auto [i, comb] : llvm::enumerate(combs)) {
     if (failed(emitCombMethod(comb, os, nt, static_cast<unsigned>(i), opts,
                               *schedule, combIndex, &delayLoopLines,
-                              &laneMarkTable, f.getSymName())))
+                              &laneMarkTable, f.getSymName(),
+                              opts.bitmaskWake ? &bitUse : nullptr)))
       return failure();
   }
 
