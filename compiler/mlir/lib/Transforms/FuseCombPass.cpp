@@ -14,8 +14,10 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/STLExtras.h"
 
+#include <functional>
 #include <map>
 #include <numeric>
+#include <queue>
 
 using namespace mlir;
 
@@ -259,7 +261,364 @@ static void splitRun(ArrayRef<Operation *> run, Operation *end,
   }
 }
 
-static llvm::DenseSet<Operation *> splitRuns(Block &block) {
+// GSIM III-A supernode partition: pre-group correlated ops (sole successor,
+// sole predecessor, same predecessors), then grow supernodes by edge
+// connectivity with a size cap, and emit groups in topological order.
+static void splitRunGsim(ArrayRef<Operation *> run, Operation *end,
+                         llvm::DenseSet<Operation *> &cuts,
+                         unsigned maxSupernodeSize) {
+  if (run.size() < 2)
+    return;
+  latchPolledInputs(run);
+  llvm::SmallVector<Operation *> constOps, realOps;
+  for (Operation *op : run) {
+    if (isa<pyc::ConstantOp>(op))
+      constOps.push_back(op);
+    else
+      realOps.push_back(op);
+  }
+  if (realOps.size() < 2)
+    return;
+  const unsigned n = realOps.size();
+  llvm::DenseMap<Operation *, unsigned> opNode;
+  opNode.reserve(n);
+  for (auto [i, op] : llvm::enumerate(realOps))
+    opNode[op] = static_cast<unsigned>(i);
+
+  // Graph nodes are the run's ops plus virtual nodes for external inputs.
+  llvm::DenseMap<Value, unsigned> extNode;
+  llvm::SmallVector<llvm::SmallVector<unsigned, 4>> preds(n), succs(n);
+  for (unsigned i = 0; i < n; ++i) {
+    for (Value v : realOps[i]->getOperands()) {
+      Operation *def = v.getDefiningOp();
+      if (def && isa<pyc::ConstantOp>(def))
+        continue;
+      unsigned p;
+      if (def) {
+        if (auto it = opNode.find(def); it != opNode.end()) {
+          p = it->second;
+          if (p == i)
+            continue;
+          preds[i].push_back(p);
+          continue;
+        }
+      }
+      p = extNode.try_emplace(v, n + extNode.size()).first->second;
+      preds[i].push_back(p);
+    }
+    llvm::sort(preds[i]);
+    preds[i].erase(std::unique(preds[i].begin(), preds[i].end()),
+                   preds[i].end());
+    for (unsigned p : preds[i])
+      if (p < n)
+        succs[p].push_back(i);
+  }
+  for (unsigned i = 0; i < n; ++i) {
+    llvm::sort(succs[i]);
+    succs[i].erase(std::unique(succs[i].begin(), succs[i].end()),
+                   succs[i].end());
+  }
+
+  llvm::SmallVector<unsigned> parent(n);
+  std::iota(parent.begin(), parent.end(), 0);
+  llvm::SmallVector<unsigned> csize(n, 1);
+  llvm::SmallVector<llvm::SmallVector<unsigned, 4>> members(n);
+  for (unsigned i = 0; i < n; ++i)
+    members[i].push_back(i);
+  llvm::SmallVector<llvm::DenseSet<unsigned>> cSucc(n), cPred(n);
+  llvm::SmallVector<llvm::SmallVector<unsigned, 2>> cExt(n);
+  for (unsigned u = 0; u < n; ++u) {
+    for (unsigned s : succs[u]) {
+      cSucc[u].insert(s);
+      cPred[s].insert(u);
+    }
+    for (unsigned p : preds[u])
+      if (p >= n)
+        cExt[u].push_back(p);
+  }
+
+  auto findRoot = [&](unsigned x) {
+    unsigned r = x;
+    while (parent[r] != r)
+      r = parent[r];
+    while (parent[x] != r) {
+      unsigned next = parent[x];
+      parent[x] = r;
+      x = next;
+    }
+    return r;
+  };
+  auto collectRoots = [&]() {
+    llvm::SmallVector<unsigned, 16> roots;
+    for (unsigned i = 0; i < n; ++i)
+      if (parent[i] == i)
+        roots.push_back(i);
+    return roots;
+  };
+  auto mergeInto = [&](unsigned from, unsigned to) {
+    llvm::SmallVector<unsigned, 8> fromSucc(cSucc[from].begin(),
+                                            cSucc[from].end());
+    llvm::SmallVector<unsigned, 8> fromPred(cPred[from].begin(),
+                                            cPred[from].end());
+    for (unsigned y : fromSucc) {
+      if (y == to)
+        continue;
+      cPred[y].erase(from);
+      cPred[y].insert(to);
+      cSucc[to].insert(y);
+    }
+    for (unsigned p : fromPred) {
+      if (p == to)
+        continue;
+      cSucc[p].erase(from);
+      cSucc[p].insert(to);
+      cPred[to].insert(p);
+    }
+    cSucc[to].erase(from);
+    cPred[to].erase(from);
+    cSucc[from].clear();
+    cPred[from].clear();
+    parent[from] = to;
+    csize[to] += csize[from];
+    members[to].append(members[from].begin(), members[from].end());
+    members[from].clear();
+    llvm::SmallVector<unsigned, 4> ext;
+    std::set_union(cExt[to].begin(), cExt[to].end(), cExt[from].begin(),
+                   cExt[from].end(), std::back_inserter(ext));
+    cExt[to].swap(ext);
+    cExt[from].clear();
+  };
+
+  auto canMerge = [&](unsigned a, unsigned b) {
+    return a != b && csize[a] + csize[b] <= maxSupernodeSize;
+  };
+  // Pre-group: each merge keeps the cluster graph acyclic (sole successor,
+  // sole predecessor, or identical predecessor sets), so no reachability
+  // check is needed here.
+  auto joinSoleSuccessors = [&]() {
+    bool changed = false;
+    for (unsigned r : collectRoots()) {
+      if (parent[r] != r || cSucc[r].size() != 1)
+        continue;
+      unsigned target = *cSucc[r].begin();
+      if (!canMerge(r, target))
+        continue;
+      if (csize[r] < csize[target])
+        mergeInto(r, target);
+      else
+        mergeInto(target, r);
+      changed = true;
+    }
+    return changed;
+  };
+  auto joinSolePredecessors = [&]() {
+    bool changed = false;
+    for (unsigned r : collectRoots()) {
+      if (parent[r] != r || cPred[r].size() != 1 || !cExt[r].empty())
+        continue;
+      unsigned pred = *cPred[r].begin();
+      if (!canMerge(r, pred))
+        continue;
+      if (csize[r] < csize[pred])
+        mergeInto(r, pred);
+      else
+        mergeInto(pred, r);
+      changed = true;
+    }
+    return changed;
+  };
+  auto joinSiblings = [&]() {
+    bool changed = false;
+    std::map<std::vector<unsigned>, llvm::SmallVector<unsigned, 4>> groups;
+    for (unsigned r : collectRoots()) {
+      std::vector<unsigned> key(cPred[r].begin(), cPred[r].end());
+      llvm::sort(key);
+      key.insert(key.end(), cExt[r].begin(), cExt[r].end());
+      if (key.empty())
+        continue;
+      groups[std::move(key)].push_back(r);
+    }
+    for (auto &entry : groups) {
+      auto &roots = entry.second;
+      if (roots.size() < 2)
+        continue;
+      unsigned base = roots.front();
+      for (size_t i = 1; i < roots.size(); ++i) {
+        unsigned other = roots[i];
+        if (parent[base] != base)
+          base = findRoot(base);
+        if (!canMerge(base, other)) {
+          base = other;
+          continue;
+        }
+        mergeInto(other, base);
+        changed = true;
+      }
+    }
+    return changed;
+  };
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    changed |= joinSoleSuccessors();
+    changed |= joinSolePredecessors();
+    changed |= joinSiblings();
+  }
+
+  // Kernighan-style growth: seed with the highest-degree remaining cluster,
+  // then absorb the most connected neighbor that fits the size cap and keeps
+  // the quotient acyclic.
+  llvm::SmallVector<unsigned> roots = collectRoots();
+  std::map<unsigned, std::map<unsigned, unsigned>> weight;
+  for (unsigned u = 0; u < n; ++u)
+    for (unsigned s : succs[u]) {
+      unsigned ru = findRoot(u), rv = findRoot(s);
+      if (ru == rv)
+        continue;
+      weight[ru][rv] += 1;
+      weight[rv][ru] += 1;
+    }
+  std::vector<char> sealed(n, 0);
+  std::vector<unsigned> seen(n, 0);
+  unsigned stamp = 0;
+  auto reaches = [&](unsigned from, unsigned target) {
+    ++stamp;
+    llvm::SmallVector<unsigned, 16> stack;
+    for (unsigned s : cSucc[from]) {
+      if (s == target || seen[s] == stamp)
+        continue;
+      seen[s] = stamp;
+      stack.push_back(s);
+    }
+    while (!stack.empty()) {
+      unsigned u = stack.pop_back_val();
+      if (u == target)
+        return true;
+      for (unsigned v : cSucc[u]) {
+        if (seen[v] == stamp)
+          continue;
+        seen[v] = stamp;
+        stack.push_back(v);
+      }
+    }
+    return false;
+  };
+  auto mergeKeepsAcyclic = [&](unsigned a, unsigned b) {
+    if (a == b)
+      return true;
+    if (cSucc[a].size() == 1 && *cSucc[a].begin() == b)
+      return true;
+    if (cSucc[b].size() == 1 && *cSucc[b].begin() == a)
+      return true;
+    if (cPred[a].size() == 1 && *cPred[a].begin() == b)
+      return true;
+    if (cPred[b].size() == 1 && *cPred[b].begin() == a)
+      return true;
+    return !reaches(a, b) && !reaches(b, a);
+  };
+  while (true) {
+    unsigned seed = n;
+    unsigned bestDeg = 0;
+    for (unsigned r : roots) {
+      if (parent[r] != r || sealed[r])
+        continue;
+      unsigned deg = 0;
+      for (auto &[z, w] : weight[r])
+        if (parent[z] == z && !sealed[z])
+          deg += w;
+      if (seed == n || deg > bestDeg) {
+        seed = r;
+        bestDeg = deg;
+      }
+    }
+    if (seed == n)
+      break;
+    unsigned super = seed;
+    sealed[super] = 1;
+    unsigned cap = maxSupernodeSize - csize[super];
+    while (cap > 0) {
+      unsigned best = n;
+      unsigned bestScore = 0;
+      for (auto &[z, w] : weight[super]) {
+        if (w == 0 || parent[z] != z || sealed[z] || csize[z] > cap)
+          continue;
+        if (best != n && (w < bestScore || (w == bestScore && z > best)))
+          continue;
+        if (!mergeKeepsAcyclic(super, z))
+          continue;
+        best = z;
+        bestScore = w;
+      }
+      if (best == n)
+        break;
+      unsigned x = best;
+      unsigned sx = csize[x];
+      for (auto &[z, w] : weight[x]) {
+        if (z == super)
+          continue;
+        weight[z].erase(x);
+        weight[z][super] += w;
+        weight[super][z] += w;
+      }
+      weight[super].erase(x);
+      weight[x].clear();
+      mergeInto(x, super);
+      cap -= sx;
+    }
+  }
+
+  llvm::SmallVector<unsigned> finalRoots;
+  std::vector<unsigned> indeg(n, 0);
+  std::vector<unsigned> firstIdx(n, n);
+  for (unsigned r : roots) {
+    if (parent[r] != r)
+      continue;
+    finalRoots.push_back(r);
+    indeg[r] = cPred[r].size();
+    for (unsigned m : members[r])
+      firstIdx[r] = std::min(firstIdx[r], m);
+  }
+  using ReadyItem = std::pair<unsigned, unsigned>;
+  std::priority_queue<ReadyItem, std::vector<ReadyItem>,
+                      std::greater<ReadyItem>>
+      ready;
+  for (unsigned r : finalRoots)
+    if (indeg[r] == 0)
+      ready.emplace(firstIdx[r], r);
+  llvm::SmallVector<unsigned, 16> order;
+  while (!ready.empty()) {
+    unsigned r = ready.top().second;
+    ready.pop();
+    order.push_back(r);
+    for (unsigned s : cSucc[r])
+      if (indeg[s] > 0 && --indeg[s] == 0)
+        ready.emplace(firstIdx[s], s);
+  }
+
+  for (Operation *c : constOps)
+    c->moveBefore(end);
+  if (order.size() != finalRoots.size()) {
+    // Defensive fallback: keep original order with one op per comb.
+    for (Operation *op : realOps) {
+      op->moveBefore(end);
+      cuts.insert(op);
+    }
+    return;
+  }
+  for (unsigned r : order) {
+    llvm::SmallVector<unsigned, 4> mems(members[r].begin(), members[r].end());
+    llvm::sort(mems);
+    for (auto [i, idx] : llvm::enumerate(mems)) {
+      Operation *op = realOps[idx];
+      op->moveBefore(end);
+      if (i == 0)
+        cuts.insert(op);
+    }
+  }
+}
+
+static llvm::DenseSet<Operation *> splitRuns(Block &block, bool useGsim,
+                                             unsigned maxSupernodeSize) {
   llvm::DenseSet<Operation *> cuts;
   llvm::SmallVector<Operation *> run;
   for (Operation &op : llvm::make_early_inc_range(block)) {
@@ -267,7 +626,10 @@ static llvm::DenseSet<Operation *> splitRuns(Block &block) {
       run.push_back(&op);
       continue;
     }
-    splitRun(run, &op, cuts);
+    if (useGsim)
+      splitRunGsim(run, &op, cuts, maxSupernodeSize);
+    else
+      splitRun(run, &op, cuts);
     run.clear();
   }
   return cuts;
@@ -276,13 +638,43 @@ static llvm::DenseSet<Operation *> splitRuns(Block &block) {
 struct FuseCombPass : public PassWrapper<FuseCombPass, OperationPass<func::FuncOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(FuseCombPass)
 
+  FuseCombPass() = default;
+  FuseCombPass(const FuseCombPass &other) : PassWrapper(other) {}
+  FuseCombPass(std::string partitionMode, unsigned maxSupernodeSize) {
+    partitionModeOption = std::move(partitionMode);
+    maxSupernodeSizeOption = maxSupernodeSize;
+  }
+
   StringRef getArgument() const override { return "pyc-fuse-comb"; }
   StringRef getDescription() const override {
     return "Fuse consecutive pyc combinational ops into codegen-friendly pyc.comb regions";
   }
 
+  Option<std::string> partitionModeOption{
+      *this, "partition-mode",
+      llvm::cl::desc("Comb run partitioning mode: signature | gsim"),
+      llvm::cl::init("signature")};
+  Option<unsigned> maxSupernodeSizeOption{
+      *this, "max-supernode-size",
+      llvm::cl::desc("Maximum ops per supernode in gsim partitioning"),
+      llvm::cl::init(32)};
+
   void runOnOperation() override {
     func::FuncOp f = getOperation();
+    bool useGsim = false;
+    if (partitionModeOption == "gsim") {
+      useGsim = true;
+    } else if (partitionModeOption != "signature") {
+      f.emitError("invalid pyc-fuse-comb partition-mode '")
+          << partitionModeOption << "' (expected 'signature' or 'gsim')";
+      signalPassFailure();
+      return;
+    }
+    if (useGsim && maxSupernodeSizeOption == 0) {
+      f.emitError("pyc-fuse-comb max-supernode-size must be positive");
+      signalPassFailure();
+      return;
+    }
     if (auto structural = f->getAttrOfType<StringAttr>("pyc.emit.structural")) {
       llvm::StringRef v = structural.getValue();
       if (v.equals_insensitive("true") || v == "1")
@@ -291,7 +683,7 @@ struct FuseCombPass : public PassWrapper<FuseCombPass, OperationPass<func::FuncO
     for (Block &b : f.getBody()) {
       detachObservationAttrs(b);
       hoistSources(b);
-      fuseBlock(b, splitRuns(b));
+      fuseBlock(b, splitRuns(b, useGsim, maxSupernodeSizeOption));
     }
   }
 
@@ -490,7 +882,11 @@ struct FuseCombPass : public PassWrapper<FuseCombPass, OperationPass<func::FuncO
 
 } // namespace
 
-std::unique_ptr<mlir::Pass> createFuseCombPass() { return std::make_unique<FuseCombPass>(); }
+std::unique_ptr<mlir::Pass> createFuseCombPass(std::string partitionMode,
+                                                unsigned maxSupernodeSize) {
+  return std::make_unique<FuseCombPass>(std::move(partitionMode),
+                                        maxSupernodeSize);
+}
 
 static PassRegistration<FuseCombPass> pass;
 
