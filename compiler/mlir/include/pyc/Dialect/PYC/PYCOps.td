@@ -195,6 +195,7 @@ def PYC_ExtractOp : PYC_Op<"extract", [Pure]> {
   let hasVerifier = 1;
   let assemblyFormat = "$in attr-dict `:` type($in) `->` type($result)";
   let hasFolder = 1;
+  let hasCanonicalizer = 1;
 }
 
 def PYC_ShliOp : PYC_Op<"shli", [Pure, SameOperandsAndResultType]> {

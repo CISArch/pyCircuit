@@ -263,6 +263,7 @@ struct CombCanonicalizePass : public PassWrapper<CombCanonicalizePass, Operation
   void runOnOperation() override {
     func::FuncOp f = getOperation();
     RewritePatternSet patterns(f.getContext());
+    pyc::ExtractOp::getCanonicalizationPatterns(patterns, f.getContext());
     patterns.add<MuxSameSelSimplify,
                  MuxI1ToLogic,
                  AndBasicSimplify,

@@ -9,6 +9,7 @@
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/OpImplementation.h"
+#include "mlir/IR/PatternMatch.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/IR/SymbolTable.h"
 #include "mlir/IR/Types.h"
@@ -93,6 +94,24 @@ static IntegerAttr intAttrFor(Type ty, const llvm::APInt &v) {
   if (vv.getBitWidth() != intTy.getWidth())
     vv = vv.zextOrTrunc(intTy.getWidth());
   return IntegerAttr::get(intTy, vv);
+}
+
+static std::optional<llvm::APInt> getConstIntValue(Value v) {
+  if (auto c = v.getDefiningOp<ConstantOp>())
+    return c.getValueAttr().getValue();
+  if (auto c = v.getDefiningOp<arith::ConstantOp>()) {
+    if (auto i = dyn_cast<IntegerAttr>(c.getValue()))
+      return i.getValue();
+  }
+  return std::nullopt;
+}
+
+static Value createIntConstant(PatternRewriter &rewriter, Location loc, Type ty,
+                               const llvm::APInt &v) {
+  IntegerAttr attr = intAttrFor(ty, v);
+  if (!attr)
+    return {};
+  return rewriter.create<ConstantOp>(loc, attr.getType(), attr);
 }
 
 static OpFoldResult foldValueIfResultTypeMatches(Value v, Type resultTy) {
@@ -491,6 +510,217 @@ OpFoldResult ExtractOp::fold(FoldAdaptor adaptor) {
     return intAttrFor(getResult().getType(), sliced);
   }
   return {};
+}
+
+namespace {
+
+static Value makeExtract(PatternRewriter &rewriter, Location loc, Value in, Type resultTy,
+                         int64_t lsb) {
+  auto intTy = dyn_cast<IntegerType>(resultTy);
+  if (!intTy || lsb < 0)
+    return {};
+  int64_t msb = lsb + static_cast<int64_t>(intTy.getWidth()) - 1;
+  return rewriter.create<ExtractOp>(loc, intTy, in, rewriter.getI64IntegerAttr(lsb),
+                                    rewriter.getI64IntegerAttr(msb))
+      .getResult();
+}
+
+struct ExtractOfExtractPattern : public OpRewritePattern<ExtractOp> {
+  using OpRewritePattern<ExtractOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(ExtractOp op, PatternRewriter &rewriter) const override {
+    auto inner = op.getIn().getDefiningOp<ExtractOp>();
+    if (!inner)
+      return failure();
+    auto inTy = dyn_cast<IntegerType>(inner.getIn().getType());
+    auto outTy = dyn_cast<IntegerType>(op.getType());
+    if (!inTy || !outTy)
+      return failure();
+    int64_t lsb = inner.getLsbAttr().getInt() + op.getLsbAttr().getInt();
+    rewriter.setInsertionPoint(op);
+    if (lsb == 0 && outTy.getWidth() == inTy.getWidth()) {
+      rewriter.replaceOp(op, inner.getIn());
+      return success();
+    }
+    Value folded = makeExtract(rewriter, op.getLoc(), inner.getIn(), outTy, lsb);
+    if (!folded)
+      return failure();
+    rewriter.replaceOp(op, folded);
+    return success();
+  }
+};
+
+struct ExtractOfCastPattern : public OpRewritePattern<ExtractOp> {
+  using OpRewritePattern<ExtractOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(ExtractOp op, PatternRewriter &rewriter) const override {
+    auto outTy = dyn_cast<IntegerType>(op.getType());
+    if (!outTy)
+      return failure();
+    int64_t lsb = op.getLsbAttr().getInt();
+    uint64_t outW = outTy.getWidth();
+    auto sliceInside = [&](Value base) -> LogicalResult {
+      auto baseTy = dyn_cast<IntegerType>(base.getType());
+      if (!baseTy || static_cast<uint64_t>(lsb) + outW > baseTy.getWidth())
+        return failure();
+      rewriter.setInsertionPoint(op);
+      if (lsb == 0 && outW == baseTy.getWidth()) {
+        rewriter.replaceOp(op, base);
+        return success();
+      }
+      Value folded = makeExtract(rewriter, op.getLoc(), base, outTy, lsb);
+      if (!folded)
+        return failure();
+      rewriter.replaceOp(op, folded);
+      return success();
+    };
+    if (auto tr = op.getIn().getDefiningOp<TruncOp>())
+      return sliceInside(tr.getIn());
+    if (auto zx = op.getIn().getDefiningOp<ZextOp>()) {
+      auto inTy = dyn_cast<IntegerType>(zx.getIn().getType());
+      if (!inTy)
+        return failure();
+      if (sliceInside(zx.getIn()).succeeded())
+        return success();
+      if (static_cast<uint64_t>(lsb) >= inTy.getWidth()) {
+        rewriter.setInsertionPoint(op);
+        Value zero = createIntConstant(rewriter, op.getLoc(), outTy, llvm::APInt(outW, 0));
+        if (!zero)
+          return failure();
+        rewriter.replaceOp(op, zero);
+        return success();
+      }
+      return failure();
+    }
+    if (auto sx = op.getIn().getDefiningOp<SextOp>())
+      return sliceInside(sx.getIn());
+    return failure();
+  }
+};
+
+struct ExtractOfConcatPattern : public OpRewritePattern<ExtractOp> {
+  using OpRewritePattern<ExtractOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(ExtractOp op, PatternRewriter &rewriter) const override {
+    auto cat = op.getIn().getDefiningOp<ConcatOp>();
+    auto outTy = dyn_cast<IntegerType>(op.getType());
+    if (!cat || !outTy)
+      return failure();
+    int64_t lsb = op.getLsbAttr().getInt();
+    int64_t end = lsb + static_cast<int64_t>(outTy.getWidth());
+    int64_t pos = static_cast<int64_t>(cast<IntegerType>(cat.getResult().getType()).getWidth());
+    for (Value piece : cat.getInputs()) {
+      auto pieceTy = dyn_cast<IntegerType>(piece.getType());
+      if (!pieceTy)
+        return failure();
+      int64_t width = pieceTy.getWidth();
+      pos -= width;
+      if (lsb < pos || end > pos + width)
+        continue;
+      rewriter.setInsertionPoint(op);
+      if (lsb == pos && outTy.getWidth() == pieceTy.getWidth()) {
+        rewriter.replaceOp(op, piece);
+        return success();
+      }
+      Value folded = makeExtract(rewriter, op.getLoc(), piece, outTy, lsb - pos);
+      if (!folded)
+        return failure();
+      rewriter.replaceOp(op, folded);
+      return success();
+    }
+    return failure();
+  }
+};
+
+struct ExtractOfShliPattern : public OpRewritePattern<ExtractOp> {
+  using OpRewritePattern<ExtractOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(ExtractOp op, PatternRewriter &rewriter) const override {
+    auto sh = op.getIn().getDefiningOp<ShliOp>();
+    auto outTy = dyn_cast<IntegerType>(op.getType());
+    if (!sh || !outTy)
+      return failure();
+    auto inTy = dyn_cast<IntegerType>(sh.getIn().getType());
+    if (!inTy)
+      return failure();
+    int64_t amt = sh.getAmountAttr().getInt();
+    int64_t lsb = op.getLsbAttr().getInt();
+    int64_t end = lsb + static_cast<int64_t>(outTy.getWidth());
+    rewriter.setInsertionPoint(op);
+    if (end <= amt) {
+      Value zero = createIntConstant(rewriter, op.getLoc(), outTy, llvm::APInt(outTy.getWidth(), 0));
+      if (!zero)
+        return failure();
+      rewriter.replaceOp(op, zero);
+      return success();
+    }
+    if (lsb >= amt) {
+      int64_t sub = lsb - amt;
+      if (sub == 0 && outTy.getWidth() == inTy.getWidth()) {
+        rewriter.replaceOp(op, sh.getIn());
+        return success();
+      }
+      Value folded = makeExtract(rewriter, op.getLoc(), sh.getIn(), outTy, sub);
+      if (!folded)
+        return failure();
+      rewriter.replaceOp(op, folded);
+      return success();
+    }
+    return failure();
+  }
+};
+
+struct ExtractOfShlOneHotPattern : public OpRewritePattern<ExtractOp> {
+  using OpRewritePattern<ExtractOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(ExtractOp op, PatternRewriter &rewriter) const override {
+    auto shl = op.getIn().getDefiningOp<ShlOp>();
+    auto outTy = dyn_cast<IntegerType>(op.getType());
+    if (!shl || !outTy || outTy.getWidth() != 1)
+      return failure();
+    auto inTy = dyn_cast<IntegerType>(shl.getIn().getType());
+    auto amtTy = dyn_cast<IntegerType>(shl.getAmount().getType());
+    if (!inTy || !amtTy)
+      return failure();
+    // The C++ runtime narrows dynamic shift amounts to unsigned; only widths
+    // whose value survives that conversion are provably equivalent.
+    if (amtTy.getWidth() > 32)
+      return failure();
+    auto base = getConstIntValue(shl.getIn());
+    if (!base || !base->isPowerOf2())
+      return failure();
+    unsigned shiftBit = base->countr_zero();
+    int64_t k = op.getLsbAttr().getInt();
+    rewriter.setInsertionPoint(op);
+    auto replaceZero = [&]() -> LogicalResult {
+      Value zero = createIntConstant(rewriter, op.getLoc(), outTy, llvm::APInt(1, 0));
+      if (!zero)
+        return failure();
+      rewriter.replaceOp(op, zero);
+      return success();
+    };
+    if (k < static_cast<int64_t>(shiftBit))
+      return replaceZero();
+    int64_t target = k - static_cast<int64_t>(shiftBit);
+    unsigned aw = amtTy.getWidth();
+    if (static_cast<uint64_t>(target) >= (uint64_t{1} << aw))
+      return replaceZero();
+    Value cst = createIntConstant(rewriter, op.getLoc(), amtTy,
+                                  llvm::APInt(aw, static_cast<uint64_t>(target)));
+    if (!cst)
+      return failure();
+    Value eq = rewriter.create<EqOp>(op.getLoc(), IntegerType::get(op.getContext(), 1),
+                                     shl.getAmount(), cst);
+    rewriter.replaceOp(op, eq);
+    return success();
+  }
+};
+
+} // namespace
+
+void ExtractOp::getCanonicalizationPatterns(RewritePatternSet &patterns, MLIRContext *context) {
+  patterns.add<ExtractOfExtractPattern, ExtractOfCastPattern, ExtractOfConcatPattern,
+               ExtractOfShliPattern, ExtractOfShlOneHotPattern>(context);
 }
 
 OpFoldResult ShliOp::fold(FoldAdaptor adaptor) {
