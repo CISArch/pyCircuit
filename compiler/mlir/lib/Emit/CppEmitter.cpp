@@ -1085,7 +1085,7 @@ static std::unique_ptr<LazyComb> planLazyComb(pyc::CombOp comb,
   auto y = dyn_cast_or_null<pyc::YieldOp>(b.getTerminator());
   const unsigned numResults = y ? y.getNumOperands() : 0;
   const unsigned numInputs = comb.getNumOperands();
-  if (numResults < minResults || numInputs < minLeaves ||
+  if (minResults == 0 || numResults < minResults || numInputs < minLeaves ||
       b.getNumArguments() != numInputs)
     return nullptr;
 
@@ -1286,7 +1286,7 @@ static std::unique_ptr<LazyComb> planLazyComb(pyc::CombOp comb,
              : std::move(lazy);
 }
 
-// `_pyc_comb_dirty.word(w) & m` over the words the leaf bits touch.
+// Snapshot leaf words seen by guard conditions (loaded once per comb call).
 static std::string lazyGuardCond(const LazyComb &lazy,
                                  const llvm::BitVector &leaves) {
   llvm::SmallVector<unsigned> bits;
@@ -1304,8 +1304,12 @@ static std::string lazyGuardCond(const LazyComb &lazy,
   for (const auto &[w, m] : wordMasks) {
     if (!cond.empty())
       cond += " | ";
-    cond += "(_pyc_comb_dirty.word(" + std::to_string(w) +
-            "u) & 0x" + llvm::utohexstr(m) + "ull)";
+    if (m == ~std::uint64_t{0}) {
+      cond += "_pyc_lazy_word_" + std::to_string(w);
+    } else {
+      cond += "(_pyc_lazy_word_" + std::to_string(w) + " & 0x" +
+              llvm::utohexstr(m) + "ull)";
+    }
   }
   return cond;
 }
@@ -1830,6 +1834,10 @@ static LogicalResult emitCombMethod(pyc::CombOp comb,
     std::string methodName = "eval_comb_" + std::to_string(idx);
     os << "  inline void " << methodName << "() {\n";
     placement.beginMethod(methodName);
+    for (unsigned w = lazy->base / 64;
+         w <= (lazy->base + lazy->numLeaves - 1) / 64; ++w)
+      os << "    const std::uint64_t _pyc_lazy_word_" << w
+         << " = _pyc_comb_dirty.word(" << w << "u);\n";
 
     llvm::SmallVector<unsigned> resultGroup(y.getNumOperands(), ~0u);
     for (auto [i, v] : llvm::enumerate(y.getOperands()))
