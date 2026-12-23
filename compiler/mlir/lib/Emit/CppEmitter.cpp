@@ -27,6 +27,7 @@
 #include "llvm/Support/raw_ostream.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -1042,25 +1043,303 @@ static LogicalResult emitCombAssign(Operation &op, llvm::raw_ostream &os, NameTa
   return op.emitError("unsupported combinational op for C++ emission");
 }
 
+// A lazy comb recomputes a cone only when one of its leaf inputs changed.
+// Every leaf input owns one bit appended to the comb dirty set; producers
+// set it next to the comb's dirty bit. The body groups its ops by the set
+// of results that depend on them; a group is emitted inside the groups it
+// consumes from, under a guard on the leaf bits of its own and nested cones.
+struct LazyGroup {
+  llvm::BitVector deps;                // results that depend on every op
+  llvm::BitVector leaves;              // leaf inputs of the group's cones
+  llvm::SmallVector<Operation *> ops;  // topological order
+  llvm::SmallVector<unsigned> children;
+  int parent = -1;
+  int mergedInto = -1;
+  bool guarded = false;
+};
+
+struct LazyComb {
+  unsigned base = 0;                          // first bit in the dirty set
+  unsigned numLeaves = 0;
+  llvm::DenseMap<Value, unsigned> inputBits;  // comb input -> bit in the comb
+  llvm::SmallVector<unsigned> leafBits;       // block argument -> bit in the comb
+  llvm::DenseMap<Operation *, unsigned> opGroup;
+  llvm::SmallVector<LazyGroup, 0> groups;
+  llvm::SmallVector<unsigned> roots;
+};
+
+using LazyCombMap = llvm::DenseMap<Operation *, std::unique_ptr<LazyComb>>;
+
+// Chance for a leaf input to change between two runs of the comb.
+static constexpr double kLazyLeafActivity = 0.015;
+// Largest share of its body a lazy comb may still recompute per run.
+static constexpr double kLazyMaxRecompute = 0.6;
+
+// Plan a lazy comb, or null when its shape is flat or too small to pay for
+// the guards.
+static std::unique_ptr<LazyComb> planLazyComb(pyc::CombOp comb,
+                                              unsigned chunkNodes,
+                                              unsigned minResults,
+                                              unsigned minLeaves) {
+  Block &b = comb.getBody().front();
+  auto y = dyn_cast_or_null<pyc::YieldOp>(b.getTerminator());
+  const unsigned numResults = y ? y.getNumOperands() : 0;
+  const unsigned numInputs = comb.getNumOperands();
+  if (numResults < minResults || numInputs < minLeaves ||
+      b.getNumArguments() != numInputs)
+    return nullptr;
+
+  llvm::SmallVector<Operation *> ops;
+  for (Operation &op : b) {
+    if (isa<pyc::YieldOp>(op))
+      break;
+    ops.push_back(&op);
+  }
+  if (chunkNodes > 0 && ops.size() > chunkNodes)
+    return nullptr;
+  const unsigned n = ops.size();
+  llvm::DenseMap<Operation *, unsigned> opIndex;
+  for (auto [i, op] : llvm::enumerate(ops))
+    opIndex.try_emplace(op, i);
+  auto defIndex = [&](Value v) -> int {
+    Operation *def = v.getDefiningOp();
+    return def && def->getBlock() == &b
+               ? static_cast<int>(opIndex.lookup(def))
+               : -1;
+  };
+
+  std::vector<llvm::BitVector> deps(n, llvm::BitVector(numResults));
+  std::vector<llvm::BitVector> cones(n, llvm::BitVector(numInputs));
+  for (auto [r, v] : llvm::enumerate(y.getOperands()))
+    if (int d = defIndex(v); d >= 0)
+      deps[d].set(r);
+  for (unsigned i = n; i-- > 0;)
+    for (Value in : ops[i]->getOperands())
+      if (int d = defIndex(in); d >= 0)
+        deps[d] |= deps[i];
+  for (unsigned i = 0; i < n; ++i)
+    for (Value in : ops[i]->getOperands()) {
+      const int d = defIndex(in);
+      if (d >= 0) {
+        cones[i] |= cones[d];
+      } else if (auto arg = dyn_cast<BlockArgument>(in)) {
+        cones[i].set(arg.getArgNumber());
+      } else {
+        return nullptr;  // no input bit tracks this operand
+      }
+    }
+
+  std::unique_ptr<LazyComb> lazy(new LazyComb);
+  llvm::BitVector allLeaves(numInputs);
+  for (const llvm::BitVector &cone : cones)
+    allLeaves |= cone;
+  if (allLeaves.count() < minLeaves)
+    return nullptr;
+
+  // One group per dependency set, ops in block (topological) order.
+  llvm::SmallVector<unsigned> groupOf(n);
+  for (unsigned i = 0; i < n; ++i) {
+    unsigned g = 0;
+    for (; g < lazy->groups.size(); ++g)
+      if (lazy->groups[g].deps == deps[i])
+        break;
+    if (g == lazy->groups.size()) {
+      LazyGroup group;
+      group.deps = deps[i];
+      group.leaves = llvm::BitVector(numInputs);
+      lazy->groups.push_back(std::move(group));
+    }
+    lazy->groups[g].ops.push_back(ops[i]);
+    lazy->groups[g].leaves |= cones[i];
+    groupOf[i] = g;
+  }
+
+  // Nesting: a group opens inside every group it consumes from. Widest
+  // dependency set first, so all providers of a group are placed already.
+  auto find = [&](int g) {
+    while (g >= 0 && lazy->groups[g].mergedInto >= 0)
+      g = lazy->groups[g].mergedInto;
+    return g;
+  };
+  auto encloses = [&](int ancestor, int g) {
+    for (int t = find(g); t >= 0; t = find(lazy->groups[t].parent))
+      if (t == ancestor)
+        return true;
+    return false;
+  };
+  std::function<int(int, int)> meet = [&](int a, int b) -> int {
+    a = find(a);
+    b = find(b);
+    if (a == b || encloses(b, a))
+      return a;
+    if (encloses(a, b))
+      return b;
+    // Two branches feed one cone: a single block covers both.
+    LazyGroup merged;
+    merged.leaves = lazy->groups[a].leaves;
+    merged.leaves |= lazy->groups[b].leaves;
+    merged.ops = std::move(lazy->groups[a].ops);
+    merged.ops.append(lazy->groups[b].ops);
+    const int pa = lazy->groups[a].parent;
+    const int pb = lazy->groups[b].parent;
+    lazy->groups.push_back(std::move(merged));
+    const int m = static_cast<int>(lazy->groups.size()) - 1;
+    lazy->groups[a].mergedInto = m;
+    lazy->groups[b].mergedInto = m;
+    lazy->groups[m].parent = pa < 0 ? pb : (pb < 0 ? pa : meet(pa, pb));
+    return m;
+  };
+  llvm::SmallVector<unsigned> order(lazy->groups.size());
+  for (unsigned g = 0; g < order.size(); ++g)
+    order[g] = g;
+  llvm::stable_sort(order, [&](unsigned x, unsigned z) {
+    return lazy->groups[x].deps.count() > lazy->groups[z].deps.count();
+  });
+  for (unsigned g : order) {
+    llvm::SmallVector<int, 4> providers;
+    for (Operation *op : lazy->groups[g].ops)
+      for (Value in : op->getOperands())
+        if (int d = defIndex(in); d >= 0) {
+          const int p = find(static_cast<int>(groupOf[d]));
+          if (p != static_cast<int>(g) && !llvm::is_contained(providers, p))
+            providers.push_back(p);
+        }
+    int parent = -1;
+    if (!providers.empty()) {
+      parent = providers.front();
+      for (unsigned k = 1; k < providers.size(); ++k)
+        parent = meet(parent, providers[k]);
+    }
+    lazy->groups[g].parent = parent;
+  }
+  for (unsigned g = 0; g < lazy->groups.size(); ++g) {
+    LazyGroup &group = lazy->groups[g];
+    if (group.mergedInto >= 0)
+      continue;
+    group.parent = group.parent < 0 ? -1 : find(group.parent);
+    if (group.parent < 0)
+      lazy->roots.push_back(g);
+    else
+      lazy->groups[group.parent].children.push_back(g);
+  }
+
+  // A group also opens for a nested one: the nested ops read its
+  // temporaries, which only hold a value during a run.
+  std::function<void(unsigned)> widen = [&](unsigned g) {
+    for (unsigned c : lazy->groups[g].children) {
+      widen(c);
+      lazy->groups[g].leaves |= lazy->groups[c].leaves;
+    }
+  };
+  for (unsigned r : lazy->roots)
+    widen(r);
+  std::function<void(unsigned)> guard = [&](unsigned g) {
+    LazyGroup &group = lazy->groups[g];
+    group.guarded = group.leaves.any() &&
+                    (group.parent < 0 ||
+                     lazy->groups[group.parent].leaves != group.leaves);
+    for (unsigned c : group.children)
+      guard(c);
+  };
+  for (unsigned r : lazy->roots)
+    guard(r);
+
+  // Leaf bits follow first use in emission order: a cone reads neighbours.
+  lazy->leafBits.assign(numInputs, ~0u);
+  std::function<void(unsigned)> number = [&](unsigned g) {
+    for (Operation *op : lazy->groups[g].ops) {
+      lazy->opGroup.try_emplace(op, g);
+      for (Value in : op->getOperands())
+        if (auto arg = dyn_cast<BlockArgument>(in)) {
+          const unsigned bit = lazy->inputBits
+                                   .try_emplace(comb.getInputs()[arg.getArgNumber()],
+                                                lazy->numLeaves)
+                                   .first->second;
+          lazy->numLeaves = std::max(lazy->numLeaves, bit + 1);
+          lazy->leafBits[arg.getArgNumber()] = bit;
+        }
+    }
+    for (unsigned c : lazy->groups[g].children)
+      number(c);
+  };
+  for (unsigned r : lazy->roots)
+    number(r);
+  if (lazy->numLeaves == 0)
+    return nullptr;
+
+  // Share of the body one run still recomputes under kLazyLeafActivity: an
+  // op runs when any leaf of its group changed, or with its parent.
+  double recomputed = 0;
+  std::function<void(unsigned, double)> weigh = [&](unsigned g, double enter) {
+    const LazyGroup &group = lazy->groups[g];
+    if (group.guarded)
+      enter = 1.0 - std::pow(1.0 - kLazyLeafActivity,
+                             static_cast<double>(group.leaves.count()));
+    recomputed += enter * static_cast<double>(group.ops.size());
+    for (unsigned c : group.children)
+      weigh(c, enter);
+  };
+  for (unsigned r : lazy->roots)
+    weigh(r, 1.0);
+  return recomputed > kLazyMaxRecompute * static_cast<double>(n)
+             ? nullptr
+             : std::move(lazy);
+}
+
+// `_pyc_comb_dirty.word(w) & m` over the words the leaf bits touch.
+static std::string lazyGuardCond(const LazyComb &lazy,
+                                 const llvm::BitVector &leaves) {
+  llvm::SmallVector<unsigned> bits;
+  for (unsigned a : leaves.set_bits())
+    bits.push_back(lazy.base + lazy.leafBits[a]);
+  llvm::sort(bits);
+  llvm::SmallVector<std::pair<unsigned, std::uint64_t>> wordMasks;
+  for (unsigned bit : bits) {
+    if (!wordMasks.empty() && wordMasks.back().first == bit / 64)
+      wordMasks.back().second |= std::uint64_t{1} << (bit % 64);
+    else
+      wordMasks.emplace_back(bit / 64, std::uint64_t{1} << (bit % 64));
+  }
+  std::string cond;
+  for (const auto &[w, m] : wordMasks) {
+    if (!cond.empty())
+      cond += " | ";
+    cond += "(_pyc_comb_dirty.word(" + std::to_string(w) +
+            "u) & 0x" + llvm::utohexstr(m) + "ull)";
+  }
+  return cond;
+}
+
 // Fanout wake of `value` as sorted (comb dirty word, OR mask) pairs, merged
 // per word: up to 64 combs sharing a dirty word collapse to one store.
 // Appends to `out` without merging across prior entries.
 static void collectFanoutWordMasks(
     Value value, const EmissionSchedule &schedule,
     const llvm::DenseMap<Operation *, unsigned> &combIndices,
-    llvm::SmallVectorImpl<std::pair<unsigned, uint64_t>> &out) {
+    llvm::SmallVectorImpl<std::pair<unsigned, uint64_t>> &out,
+    const LazyCombMap *lazyCombs = nullptr) {
   auto sourceIt = schedule.valueToNode.find(value);
   if (sourceIt == schedule.valueToNode.end())
     return;
 
   llvm::SmallSet<unsigned, 8> uniqueFanouts;
+  llvm::SmallVector<unsigned, 4> inputBits;
   for (uint64_t targetId : schedule.nodes[sourceIt->second].fanout) {
     const EmissionScheduleNode &target = schedule.nodes[targetId];
     if (!isa<pyc::CombOp>(target.operation))
       continue;
     auto it = combIndices.find(target.operation);
-    if (it != combIndices.end())
+    if (it != combIndices.end()) {
       uniqueFanouts.insert(it->second);
+      if (lazyCombs) {
+        auto lazy = lazyCombs->find(target.operation);
+        if (lazy != lazyCombs->end()) {
+          auto bit = lazy->second->inputBits.find(value);
+          if (bit != lazy->second->inputBits.end())
+            inputBits.push_back(lazy->second->base + bit->second);
+        }
+      }
+    }
   }
   llvm::SmallVector<unsigned> fanouts(uniqueFanouts.begin(),
                                       uniqueFanouts.end());
@@ -1074,15 +1353,24 @@ static void collectFanoutWordMasks(
     else
       out.emplace_back(word, mask);
   }
+  // The same change also marks the input bits of lazy consumers.
+  llvm::sort(inputBits);
+  for (unsigned bit : inputBits) {
+    if (!out.empty() && out.back().first == bit / 64)
+      out.back().second |= uint64_t{1} << (bit % 64);
+    else
+      out.emplace_back(bit / 64, uint64_t{1} << (bit % 64));
+  }
 }
 
 static void emitMetadataCombFanout(
     Value value, llvm::raw_ostream &os, const EmissionSchedule &schedule,
     const llvm::DenseMap<Operation *, unsigned> &combIndices, NameTable &nt,
     llvm::StringRef indent = "      ", bool deferredWake = false,
-    llvm::StringRef guard = {}) {
+    llvm::StringRef guard = {},
+    const LazyCombMap *lazyCombs = nullptr) {
   llvm::SmallVector<std::pair<unsigned, uint64_t>> wordMasks;
-  collectFanoutWordMasks(value, schedule, combIndices, wordMasks);
+  collectFanoutWordMasks(value, schedule, combIndices, wordMasks, lazyCombs);
   if (wordMasks.empty())
     return;
   const std::string guarded = guard.empty() ? "" : " & " + guard.str();
@@ -1114,9 +1402,10 @@ static void emitMetadataCombFanout(
 
 static bool hasMetadataCombFanout(
     Value value, const EmissionSchedule &schedule,
-    const llvm::DenseMap<Operation *, unsigned> &combIndices) {
+    const llvm::DenseMap<Operation *, unsigned> &combIndices,
+    const LazyCombMap *lazyCombs = nullptr) {
   llvm::SmallVector<std::pair<unsigned, uint64_t>> wordMasks;
-  collectFanoutWordMasks(value, schedule, combIndices, wordMasks);
+  collectFanoutWordMasks(value, schedule, combIndices, wordMasks, lazyCombs);
   return !wordMasks.empty();
 }
 
@@ -1125,9 +1414,9 @@ static void emitGuardedMetadataCombFanout(
     const EmissionSchedule &schedule,
     const llvm::DenseMap<Operation *, unsigned> &combIndices, NameTable &nt,
     llvm::StringRef indent, bool deferredWake = false,
-    llvm::StringRef guard = {}) {
+    llvm::StringRef guard = {}, const LazyCombMap *lazyCombs = nullptr) {
   llvm::SmallVector<std::pair<unsigned, uint64_t>> wordMasks;
-  collectFanoutWordMasks(value, schedule, combIndices, wordMasks);
+  collectFanoutWordMasks(value, schedule, combIndices, wordMasks, lazyCombs);
   if (wordMasks.empty())
     return;
   const std::string guarded = guard.empty() ? "" : " & " + guard.str();
@@ -1145,7 +1434,7 @@ static void emitGuardedMetadataCombFanout(
   os << indent << "if (" << condition << ") {\n";
   const std::string nestedIndent = indent.str() + "  ";
   emitMetadataCombFanout(value, os, schedule, combIndices, nt,
-                         nestedIndent, deferredWake, guard);
+                         nestedIndent, deferredWake, guard, lazyCombs);
   os << indent << "}\n";
 }
 
@@ -1209,7 +1498,8 @@ static bool isPlainEmittedName(llvm::StringRef name) {
 // input snapshots, so an unchanged comb never enters the body.
 static void emitGuardedCombCall(pyc::CombOp comb, unsigned idx,
                                 llvm::StringRef indent, llvm::raw_ostream &os,
-                                NameTable &nt) {
+                                NameTable &nt,
+                                const LazyCombMap *lazyCombs = nullptr) {
   llvm::SmallVector<std::pair<unsigned, Value>> boundary;
   bool allPlain = true;
   for (auto [inputIndex, input] : llvm::enumerate(comb.getInputs())) {
@@ -1217,6 +1507,12 @@ static void emitGuardedCombCall(pyc::CombOp comb, unsigned idx,
       continue;
     boundary.emplace_back(inputIndex, input);
     allPlain &= isPlainEmittedName(nt.get(input));
+  }
+  const LazyComb *lazy = nullptr;
+  if (lazyCombs) {
+    auto it = lazyCombs->find(comb.getOperation());
+    if (it != lazyCombs->end())
+      lazy = it->second.get();
   }
   // One OR-reduction condition speculatively checks the dirty bit and every
   // boundary snapshot; only a change updates snapshots and enters the body.
@@ -1232,6 +1528,21 @@ static void emitGuardedCombCall(pyc::CombOp comb, unsigned idx,
     os << ";\n";
     os << indent << "  if (_pyc_comb_guard != 0) {\n";
     os << indent << "    _pyc_comb_dirty.take(" << idx << "u);\n";
+    if (lazy) {
+      for (auto [inputIndex, input] : boundary) {
+        auto bit = lazy->inputBits.find(input);
+        if (bit == lazy->inputBits.end())
+          continue;
+        const unsigned rank = lazy->base + bit->second;
+        std::string cacheName = "_pyc_comb_" + std::to_string(idx) +
+                                "_input_" + std::to_string(inputIndex);
+        os << indent << "    _pyc_comb_dirty.markWordUnchecked("
+           << rank / 64 << "u, 0x"
+           << llvm::utohexstr(std::uint64_t{1} << (rank % 64))
+           << "ull & (0ull - static_cast<std::uint64_t>(" << cacheName
+           << " != " << nt.get(input) << ")));\n";
+      }
+    }
     for (auto [inputIndex, input] : boundary)
       os << indent << "    _pyc_comb_" << idx << "_input_" << inputIndex << " = "
          << nt.get(input) << ";\n";
@@ -1249,10 +1560,26 @@ static void emitGuardedCombCall(pyc::CombOp comb, unsigned idx,
     if (isPlainEmittedName(nt.get(input))) {
       os << indent << "  _pyc_comb_inputs_changed |= (" << cacheName << " != "
          << nt.get(input) << ");\n";
+      if (lazy) {
+        auto bit = lazy->inputBits.find(input);
+        if (bit != lazy->inputBits.end()) {
+          const unsigned rank = lazy->base + bit->second;
+          os << indent << "  _pyc_comb_dirty.markWordUnchecked(" << rank / 64
+             << "u, 0x" << llvm::utohexstr(std::uint64_t{1} << (rank % 64))
+             << "ull & (0ull - static_cast<std::uint64_t>(" << cacheName
+             << " != " << nt.get(input) << ")));\n";
+        }
+      }
       os << indent << "  " << cacheName << " = " << nt.get(input) << ";\n";
       continue;
     }
     os << indent << "  if (" << cacheName << " != " << nt.get(input) << ") {\n";
+    if (lazy) {
+      auto bit = lazy->inputBits.find(input);
+      if (bit != lazy->inputBits.end())
+        os << indent << "    _pyc_comb_dirty.mark("
+           << (lazy->base + bit->second) << "u);\n";
+    }
     os << indent << "    " << cacheName << " = " << nt.get(input) << ";\n";
     os << indent << "    _pyc_comb_inputs_changed = true;\n";
     os << indent << "  }\n";
@@ -1293,12 +1620,12 @@ static void emitCombResultPublish(
     llvm::raw_ostream &os, NameTable &nt, const EmissionSchedule &schedule,
     const llvm::DenseMap<Operation *, unsigned> &combIndices,
     const llvm::SmallVector<LaneMark> *laneMarks = nullptr,
-    unsigned branchThreshold = 0) {
+    unsigned branchThreshold = 0, const LazyCombMap *lazyCombs = nullptr) {
   Value result = comb.getResult(resultIndex);
   std::string resultName = nt.get(result);
   const std::string &candName = nt.get(candidate);
   llvm::SmallVector<std::pair<unsigned, std::uint64_t>> fanout;
-  collectFanoutWordMasks(result, schedule, combIndices, fanout);
+  collectFanoutWordMasks(result, schedule, combIndices, fanout, lazyCombs);
   const unsigned markCount =
       static_cast<unsigned>(fanout.size()) +
       (laneMarks ? static_cast<unsigned>(laneMarks->size()) : 0);
@@ -1327,7 +1654,8 @@ static void emitCombResultPublish(
     // Branch publish: skip every mark update when the result is unchanged.
     os << "    if (" << resultName << " != " << candName << ") {\n";
     os << "      " << resultName << " = " << candName << ";\n";
-    emitMetadataCombFanout(result, os, schedule, combIndices, nt, "      ", false);
+    emitMetadataCombFanout(result, os, schedule, combIndices, nt, "      ", false,
+                           {}, lazyCombs);
     if (laneMarks)
       emitLaneMarks(*laneMarks, os, "      ");
     os << "    }\n";
@@ -1339,7 +1667,7 @@ static void emitCombResultPublish(
      << resultName << " != " << candName << ");\n";
   os << "      " << resultName << " = " << candName << ";\n";
   emitMetadataCombFanout(result, os, schedule, combIndices, nt, "      ", false,
-                          "_pyc_ch");
+                          "_pyc_ch", lazyCombs);
   if (laneMarks)
     emitLaneMarks(*laneMarks, os, "      ", "_pyc_ch");
   os << "    }\n";
@@ -1413,7 +1741,8 @@ static LogicalResult emitCombMethod(pyc::CombOp comb,
                                     const llvm::DenseMap<int64_t, llvm::SmallVector<pyc::DelayLineOp>>
                                         *delayLoopLines = nullptr,
                                     const LaneMarkTable *laneMarks = nullptr,
-                                    llvm::StringRef structName = llvm::StringRef()) {
+                                    llvm::StringRef structName = llvm::StringRef(),
+                                    const LazyCombMap *lazyCombs = nullptr) {
   if (comb.getBody().empty())
     return comb.emitError("pyc.comb must have a non-empty region");
 
@@ -1479,12 +1808,85 @@ static LogicalResult emitCombMethod(pyc::CombOp comb,
       }
       emitCombResultPublish(comb, static_cast<unsigned>(i), v, os, nt,
                              schedule, combIndices, resultMarks,
-                             opts.publishBranchThreshold);
+                             opts.publishBranchThreshold, lazyCombs);
     }
     os << "  }\n\n";
     return success();
   }
 
+  const LazyComb *lazy = nullptr;
+  if (lazyCombs) {
+    auto it = lazyCombs->find(comb.getOperation());
+    if (it != lazyCombs->end())
+      lazy = it->second.get();
+  }
+  if (lazy) {
+    auto y = dyn_cast_or_null<pyc::YieldOp>(b.getTerminator());
+    if (!y)
+      return comb.emitError("pyc.comb must terminate with pyc.yield");
+    if (y.getNumOperands() != comb.getNumResults())
+      return comb.emitError("pyc.yield operand count must match pyc.comb results");
+
+    std::string methodName = "eval_comb_" + std::to_string(idx);
+    os << "  inline void " << methodName << "() {\n";
+    placement.beginMethod(methodName);
+
+    llvm::SmallVector<unsigned> resultGroup(y.getNumOperands(), ~0u);
+    for (auto [i, v] : llvm::enumerate(y.getOperands()))
+      if (Operation *def = v.getDefiningOp(); def && def->getBlock() == &b)
+        resultGroup[i] = lazy->opGroup.lookup(def);
+    auto publish = [&](unsigned i) {
+      const llvm::SmallVector<LaneMark> *resultMarks = nullptr;
+      if (laneMarks) {
+        auto it = laneMarks->find({idx, i});
+        if (it != laneMarks->end())
+          resultMarks = &it->second;
+      }
+      emitCombResultPublish(comb, i, y.getOperand(i), os, nt, schedule,
+                             combIndices, resultMarks,
+                             opts.publishBranchThreshold, lazyCombs);
+    };
+    for (unsigned i = 0; i < resultGroup.size(); ++i)
+      if (resultGroup[i] == ~0u)
+        publish(i);
+
+    llvm::DenseSet<Operation *> emitted;
+    auto emitGroup = [&](unsigned g, unsigned depth, auto &&self) -> LogicalResult {
+      const LazyGroup &group = lazy->groups[g];
+      const std::string pad(depth * 2 + 4, ' ');
+      if (group.guarded)
+        os << pad << "if (" << lazyGuardCond(*lazy, group.leaves) << ") {\n";
+      for (Operation *op : group.ops) {
+        emitted.insert(op);
+        if (failed(emitCombAssign(*op, os, nt, &placement, delayLoopLines,
+                                  structName)))
+          return failure();
+      }
+      for (unsigned i = 0; i < resultGroup.size(); ++i)
+        if (resultGroup[i] == g)
+          publish(i);
+      for (unsigned c : group.children)
+        if (failed(self(c, depth + (group.guarded ? 1u : 0u), self)))
+          return failure();
+      if (group.guarded)
+        os << pad << "}\n";
+      return success();
+    };
+    for (unsigned r : lazy->roots)
+      if (failed(emitGroup(r, 0, emitGroup)))
+        return failure();
+    for (Operation *op : combOps)
+      if (!emitted.count(op) &&
+          failed(emitCombAssign(*op, os, nt, &placement, delayLoopLines,
+                                structName)))
+        return failure();
+    // The input bits were consumed; producers set them again on a change.
+    for (unsigned w = lazy->base / 64;
+         w <= (lazy->base + lazy->numLeaves - 1) / 64; ++w)
+      os << "    _pyc_comb_dirty.clearWordUnchecked(" << w << "u);\n";
+    os << "  }\n\n";
+    return success();
+  }
   std::string methodName = "eval_comb_" + std::to_string(idx);
   os << "  inline void " << methodName << "() {\n";
   placement.beginMethod(methodName);
@@ -1536,7 +1938,7 @@ static LogicalResult emitCombMethod(pyc::CombOp comb,
     }
     emitCombResultPublish(comb, static_cast<unsigned>(i), v, os, nt,
                           schedule, combIndices, resultMarks,
-                          opts.publishBranchThreshold);
+                          opts.publishBranchThreshold, lazyCombs);
   }
   for (Operation *op : combOps) {
     if (emitted.count(op))
@@ -1948,6 +2350,22 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
   llvm::DenseMap<Operation *, unsigned> combIndex;
   for (auto [i, comb] : llvm::enumerate(combs))
     combIndex.try_emplace(comb.getOperation(), static_cast<unsigned>(i));
+
+  // Lazy combs own one input-changed bit per leaf input after the comb bits.
+  LazyCombMap lazyCombs;
+  unsigned lazyInputBits = 0;
+  const unsigned combBits = static_cast<unsigned>(combs.size());
+  for (pyc::CombOp comb : combs)
+    if (auto lazy = planLazyComb(comb, opts.combChunkNodes,
+                                 opts.combLazyMinResults,
+                                 opts.combLazyMinLeaves)) {
+      // Word-aligned, so clearing a comb's words leaves its neighbours alone.
+      lazy->base = (combBits + 63u) / 64u * 64u + lazyInputBits;
+      lazyInputBits += (lazy->numLeaves + 63u) / 64u * 64u;
+      lazyCombs.try_emplace(comb.getOperation(), std::move(lazy));
+    }
+  const unsigned dirtyBits =
+      lazyInputBits ? (combBits + 63u) / 64u * 64u + lazyInputBits : combBits;
   for (const EmissionScheduleNode &node : schedule->nodes) {
     if (isa<pyc::CombOp>(node.operation) &&
         !combIndex.contains(node.operation))
@@ -2015,7 +2433,7 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
 
   if (!combs.empty()) {
     os << "  // Runtime-owned local fused-comb dirty set.\n";
-    os << "  pyc::cpp::DirtyBitset<" << combs.size()
+    os << "  pyc::cpp::DirtyBitset<" << dirtyBits
        << "> _pyc_comb_dirty{};\n";
   }
 
@@ -3033,6 +3451,16 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
     os << "    for (unsigned _pyc_id = 0; _pyc_id < " << combs.size()
        << "u; ++_pyc_id)\n";
     os << "      _pyc_comb_dirty.mark(_pyc_id);\n";
+    // A lazy comb's first run has to compute every cone.
+    for (pyc::CombOp comb : combs) {
+      auto it = lazyCombs.find(comb.getOperation());
+      if (it == lazyCombs.end())
+        continue;
+      for (unsigned w = it->second->base / 64;
+           w <= (it->second->base + it->second->numLeaves - 1) / 64; ++w)
+        os << "    _pyc_comb_dirty.markWordUnchecked(" << w
+           << "u, ~0ull);\n";
+    }
   }
   for (auto r : regs) {
     unsigned w = bitWidth(r.getQ().getType());
@@ -3364,7 +3792,8 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
         llvm::SmallVector<std::pair<unsigned, std::uint64_t>> wakeEntries;
         for (pyc::RegOp r : regLoopRegs[loopId]) {
           wakeOffsets.push_back(wakeEntries.size());
-          collectFanoutWordMasks(r.getQ(), *schedule, combIndex, wakeEntries);
+          collectFanoutWordMasks(r.getQ(), *schedule, combIndex, wakeEntries,
+                                 &lazyCombs);
         }
         wakeOffsets.push_back(wakeEntries.size());
         if (!wakeEntries.empty()) {
@@ -3438,7 +3867,7 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
   for (auto [i, comb] : llvm::enumerate(combs)) {
     if (failed(emitCombMethod(comb, os, nt, static_cast<unsigned>(i), opts,
                               *schedule, combIndex, &delayLoopLines,
-                              &laneMarkTable, f.getSymName())))
+                              &laneMarkTable, f.getSymName(), &lazyCombs)))
       return failure();
   }
 
@@ -3660,7 +4089,7 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
           }
         }
       } else {
-        emitGuardedCombCall(comb, index, "    ", os, nt);
+        emitGuardedCombCall(comb, index, "    ", os, nt, &lazyCombs);
       }
       ++opIdx;
       continue;
@@ -3768,7 +4197,7 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
                                  instInfos.size() <= kMaxParallelInstances;
   const unsigned parallelThreads = parallelInstances ? requestedInstances : 0u;
   const unsigned wakeWords =
-      std::max(1u, static_cast<unsigned>((combs.size() + 63) / 64));
+      std::max(1u, static_cast<unsigned>((dirtyBits + 63) / 64));
   // stage(op) is a valid topological position: ops that share a stage are
   // mutually independent, so the instances of one stage can be forked.
   //
@@ -4030,7 +4459,7 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
         os << "      " << resultName << " = " << childOutput << ";\n";
         os << "      _pyc_inst_output_changed |= (_pyc_inst_ch != 0);\n";
         emitMetadataCombFanout(result, os, *schedule, combIndex, nt, "      ",
-                               parallelInstances, "_pyc_inst_ch");
+                               parallelInstances, "_pyc_inst_ch", &lazyCombs);
         os << "    }\n";
         continue;
       }
@@ -4038,7 +4467,7 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
       os << "      " << resultName << " = " << childOutput << ";\n";
       os << "      _pyc_inst_output_changed = true;\n";
       emitMetadataCombFanout(result, os, *schedule, combIndex, nt, "      ",
-                             parallelInstances);
+                             parallelInstances, {}, &lazyCombs);
       os << "    }\n";
     }
     // The fixed-point fallback converges on semantic output changes.
@@ -4085,7 +4514,7 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
         // based on semantic output changes, while fallback convergence remains
         // conservatively driven by the primitive input cache.
         for (auto [i, output] : llvm::enumerate(outputs))
-          if (hasMetadataCombFanout(output, *schedule, combIndex))
+          if (hasMetadataCombFanout(output, *schedule, combIndex, &lazyCombs))
             os << indent << "const auto " << prefix << "_" << i << " = "
                << nt.get(output) << ";\n";
       };
@@ -4096,7 +4525,8 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
           emitGuardedMetadataCombFanout(
               std::string(prefix.str()) + "_" + std::to_string(i) + " != " +
                   nt.get(output),
-              output, os, *schedule, combIndex, nt, indent);
+              output, os, *schedule, combIndex, nt, indent, false, {},
+              &lazyCombs);
       };
 
   auto emitFifoEvalWithCache =
@@ -4354,7 +4784,7 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
         os << indent << "  eval_comb_" << index << "();\n";
         os << indent << "}\n";
       } else {
-        emitGuardedCombCall(comb, index, indent, os, nt);
+        emitGuardedCombCall(comb, index, indent, os, nt, &lazyCombs);
       }
       return success();
     }
@@ -5339,7 +5769,7 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
   auto emitCommitWake = [&](llvm::StringRef condition, Value output,
                             llvm::StringRef indent = "    ") {
     emitGuardedMetadataCombFanout(condition, output, os, *schedule, combIndex,
-                                  nt, indent);
+                                  nt, indent, false, {}, &lazyCombs);
   };
   const bool gateLocalCommit = fastEdge;
   if (gateLocalCommit) {
@@ -5365,11 +5795,11 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
       const std::string condA = "((_pyc_dloop_adv_" + std::to_string(dbk) +
           "[" + std::to_string(lane >> 6) + "u] >> " +
           std::to_string(lane & 63) + "u) & 1u)";
-      const bool qWake = hasMetadataCombFanout(dl.getQ(), *schedule, combIndex);
+      const bool qWake = hasMetadataCombFanout(dl.getQ(), *schedule, combIndex, &lazyCombs);
       llvm::SmallVector<pyc::DelayTapOp> tapWakes;
       for (auto tap : delayTaps) {
         if (tap.getLine().getDefiningOp<pyc::DelayLineOp>() == dl &&
-            hasMetadataCombFanout(tap.getTap(), *schedule, combIndex))
+            hasMetadataCombFanout(tap.getTap(), *schedule, combIndex, &lazyCombs))
           tapWakes.push_back(tap);
       }
       if (qWake || !tapWakes.empty()) {
@@ -5385,10 +5815,12 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
         }
         if (qWake)
           emitGuardedMetadataCombFanout(condT, dl.getQ(), os, *schedule,
-                                        combIndex, nt, "      ");
+                                        combIndex, nt, "      ", false, {},
+                                        &lazyCombs);
         for (pyc::DelayTapOp tap : tapWakes)
           emitGuardedMetadataCombFanout(condA, tap.getTap(), os, *schedule,
-                                        combIndex, nt, "      ");
+                                        combIndex, nt, "      ", false, {},
+                                        &lazyCombs);
       }
       ++lane;
     }
@@ -5403,7 +5835,8 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
     llvm::SmallVector<std::pair<unsigned, uint64_t>> wakeEntries;
     for (pyc::RegOp r : regLoopRegs[loopId]) {
       wakeOffsets.push_back(wakeEntries.size());
-      collectFanoutWordMasks(r.getQ(), *schedule, combIndex, wakeEntries);
+      collectFanoutWordMasks(r.getQ(), *schedule, combIndex, wakeEntries,
+                             &lazyCombs);
     }
     wakeOffsets.push_back(wakeEntries.size());
     if (wakeEntries.empty()) {
@@ -5437,7 +5870,7 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
   }
   for (auto r : regs) {
     std::string key = nt.get(r.getQ()) + "_inst";
-    if (!hasMetadataCombFanout(r.getQ(), *schedule, combIndex)) {
+    if (!hasMetadataCombFanout(r.getQ(), *schedule, combIndex, &lazyCombs)) {
       os << "    " << key << "->tick_commit();\n";
       continue;
     }
@@ -5453,11 +5886,11 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
     // changes, while tap consumers must wake on every advanced edge (each
     // enabled edge shifts every tap) even when the tail repeats.
     std::string advanced = "_pyc_commit_advanced_" + key;
-    const bool qWake = hasMetadataCombFanout(delay.getQ(), *schedule, combIndex);
+    const bool qWake = hasMetadataCombFanout(delay.getQ(), *schedule, combIndex, &lazyCombs);
     llvm::SmallVector<pyc::DelayTapOp> tapWakes;
     for (auto tap : delayTaps) {
       if (tap.getLine() == delay.getQ() &&
-          hasMetadataCombFanout(tap.getTap(), *schedule, combIndex))
+          hasMetadataCombFanout(tap.getTap(), *schedule, combIndex, &lazyCombs))
         tapWakes.push_back(tap);
     }
     if (!qWake && tapWakes.empty()) {
@@ -5500,7 +5933,7 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
     std::string changed = "_pyc_commit_changed_" + key;
     bool anyWake = false;
     for (Value rd : mem.getRdatas())
-      anyWake |= hasMetadataCombFanout(rd, *schedule, combIndex);
+      anyWake |= hasMetadataCombFanout(rd, *schedule, combIndex, &lazyCombs);
     if (!anyWake) {
       os << "    if (" << key << "->has_pending()) " << key << "->tick_commit();\n";
       continue;
@@ -5519,7 +5952,7 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
     std::string changed = "_pyc_commit_changed_" + key;
     bool anyWake = false;
     for (Value rd : mem.getRdatas())
-      anyWake |= hasMetadataCombFanout(rd, *schedule, combIndex);
+      anyWake |= hasMetadataCombFanout(rd, *schedule, combIndex, &lazyCombs);
     if (!anyWake) {
       os << "    if (" << key << "->has_pending()) " << key << "->tick_commit();\n";
       continue;
@@ -5537,9 +5970,9 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
     std::string key = nt.get(fifo.getInReady()) + "_inst";
     std::string changed = "_pyc_commit_changed_" + key;
     const bool anyWake =
-        hasMetadataCombFanout(fifo.getInReady(), *schedule, combIndex) ||
-        hasMetadataCombFanout(fifo.getOutValid(), *schedule, combIndex) ||
-        hasMetadataCombFanout(fifo.getOutData(), *schedule, combIndex);
+        hasMetadataCombFanout(fifo.getInReady(), *schedule, combIndex, &lazyCombs) ||
+        hasMetadataCombFanout(fifo.getOutValid(), *schedule, combIndex, &lazyCombs) ||
+        hasMetadataCombFanout(fifo.getOutData(), *schedule, combIndex, &lazyCombs);
     if (!anyWake) {
       os << "    " << key << ".tick_commit();\n";
       continue;
@@ -5559,7 +5992,7 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
   for (auto sync : cdcSyncs) {
     std::string key = nt.get(sync.getOut()) + "_inst";
     std::string changed = "_pyc_commit_changed_" + key;
-    if (!hasMetadataCombFanout(sync.getOut(), *schedule, combIndex)) {
+    if (!hasMetadataCombFanout(sync.getOut(), *schedule, combIndex, &lazyCombs)) {
       os << "    " << key << ".tick_commit();\n";
       continue;
     }

@@ -168,6 +168,16 @@ static llvm::cl::opt<unsigned> cppPublishBranchThreshold(
     llvm::cl::desc("Emit a conditional-branch comb result publish when the result has at least this many marks (0 = always branchless; default 2)"),
     llvm::cl::init(2));
 
+static llvm::cl::opt<unsigned> cppCombLazyMinResults(
+    "cpp-comb-lazy-min-results",
+    llvm::cl::desc("Lazy comb bodies: minimum number of comb results (0 disables)"),
+    llvm::cl::init(64));
+
+static llvm::cl::opt<unsigned> cppCombLazyMinLeaves(
+    "cpp-comb-lazy-min-leaves",
+    llvm::cl::desc("Lazy comb bodies: minimum number of leaf inputs"),
+    llvm::cl::init(100));
+
 static llvm::cl::opt<std::string> cppManifestPath(
     "cpp-manifest",
     llvm::cl::desc("C++ compile manifest path (default: <out-dir>/cpp_compile_manifest.json)"),
@@ -2714,6 +2724,8 @@ int main(int argc, char **argv) {
       cppEmitOpts.probePlanPath = probePlanPath;
       cppEmitOpts.parallelInstances = cppParallelInstances;
       cppEmitOpts.publishBranchThreshold = cppPublishBranchThreshold;
+      cppEmitOpts.combLazyMinResults = cppCombLazyMinResults;
+      cppEmitOpts.combLazyMinLeaves = cppCombLazyMinLeaves;
 
       // Collect direct dependencies per module for header includes.
       llvm::StringMap<llvm::SmallVector<std::string>> deps;
@@ -3075,6 +3087,8 @@ int main(int argc, char **argv) {
     cppEmitOpts.probePlanPath = probePlanPath;
     cppEmitOpts.parallelInstances = cppParallelInstances;
     cppEmitOpts.publishBranchThreshold = cppPublishBranchThreshold;
+    cppEmitOpts.combLazyMinResults = cppCombLazyMinResults;
+    cppEmitOpts.combLazyMinLeaves = cppCombLazyMinLeaves;
     if (failed(pyc::emitCpp(*module, os, cppEmitOpts)))
       return 1;
     if (failed(writeSingleOutputStats()))
