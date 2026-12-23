@@ -84,6 +84,9 @@ struct CppEmitterOptions {
   // N >= 2 = fork the independent instances of one stage onto an N-way
   // persistent pool).
   unsigned parallelInstances = 1;
+  // Gate a single-word comb result's consumer wakes on the consumer's used-bit
+  // mask instead of waking on any change of the whole result.
+  bool bitmaskWake = false;
   std::string probePlanPath{};
 };
 
