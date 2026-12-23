@@ -1,6 +1,6 @@
 // direct_commit_marked() contract: the caller marks the lanes whose next value
 // changed, and the edge handler forces a full walk in the three situations where a lane
-// can change with no comb activity at all -- first edge, reset, and an en 0->1
+// can change with no comb activity at all -- first edge, reset, and an unmarked
 // transition. These cases pin that contract.
 #include <cstdint>
 #include <algorithm>
@@ -33,7 +33,7 @@ void check(bool ok, const char *what) {
 
 struct Fixture {
   std::vector<std::uint64_t> q, d, init;
-  Wire<1> rst{0}, en{1};
+  Wire<1> rst{0};
   RegLoop loop;
 
   Fixture() {
@@ -46,7 +46,7 @@ struct Fixture {
     }
     loop.add_lanes(std::initializer_list<RegLoop::Lane>{});
     for (unsigned i = 0; i < kLanes; ++i)
-      loop.add_lanes({{&q[i], &d[i], &rst, &en, &init[i], 1u}});
+      loop.add_lanes({{&q[i], &d[i], &rst, &init[i], 1u}});
   }
 
   std::vector<std::uint64_t> marks(std::initializer_list<unsigned> lanes) const {
@@ -102,23 +102,18 @@ int main() {
     check(f.q[3] == 0x1003, "reset edge with full marks publishes init");
   }
 
-  // (3) en 0->1: an edge that does not publish leaves q stale, so the next edge
-  //     must fall back to a full walk.
+  // (3) an edge without marks publishes nothing; q is never stale behind it,
+  //     because every direct_commit() edge publishes every lane.
   {
     Fixture f;
-    std::vector<std::uint64_t> full = f.full_marks();
-    f.loop.direct_commit_marked(full.data(), full.size());
-    f.en = Wire<1>(0);
-    f.loop.direct_commit();
-    check(f.q[7] == kSeed + 7, "en=0 edge does not publish");
-    f.en = Wire<1>(1);
-    f.d[7] = 0x4444;
     std::vector<std::uint64_t> empty = f.no_marks();
     f.loop.direct_commit_marked(empty.data(), empty.size());
-    check(f.q[7] == kSeed + 7,
-          "marked walk after en 0->1 with empty marks leaves q stale");
-    f.loop.direct_commit_marked(full.data(), full.size());
-    check(f.q[7] == 0x4444, "full walk after en 0->1 publishes the new d");
+    check(f.q[7] == 0, "empty mark set publishes nothing");
+    f.d[7] = 0x4444;
+    f.loop.direct_commit_marked(empty.data(), empty.size());
+    check(f.q[7] == 0, "a second empty walk still publishes nothing");
+    f.loop.direct_commit();
+    check(f.q[7] == 0x4444, "direct_commit publishes every lane");
   }
 
   // (4) tail-word shape: marks covering only the lanes of the last (partial)
@@ -160,11 +155,12 @@ int main() {
     f.loop.fused_commit(comb);
     check(f.q[0] == 0x4444 && f.q[1] == kSeed + 1 && pending == 0,
           "marked visit publishes the marked lane only");
-    bool *flag = f.loop.lane_pending(0);
+    Wire<1> en{1};
+    bool *flag = f.loop.lane_pending(0, &en);
     check(pending == 1ull, "first lane_pending() binding arms the bit");
     for (unsigned edge = 0; edge < 4; ++edge) {
       const bool go = (edge % 2) == 0;
-      f.en = Wire<1>(go ? 1u : 0u);
+      en = Wire<1>(go ? 1u : 0u);
       pending = 0ull;
       f.loop.fused_commit(comb);
       check(pending == 1ull && *flag == go,
@@ -186,10 +182,10 @@ int main() {
     } comb;
     std::mt19937_64 rng(0x1BADB002u + variant);
     Wire<1> clk{0}, rst{0}, en{1};
-    Wire<128> q{0}, qRef{0}, d{5}, init{9};
-    pycReg<128> ref(clk, rst, en, d, init, qRef);
+    Wire<128> q{0}, qRef{0}, dRaw{5}, d{5}, dRef{5}, init{9};
+    pycReg<128> ref(clk, rst, dRef, init, qRef, &en);
     RegLoop loop;
-    loop.add_lanes({{q.data(), d.data(), &rst, &en, init.data(), 2u}});
+    loop.add_lanes({{q.data(), d.data(), &rst, init.data(), 2u}});
     std::uint64_t marks = 0, pending = 0;
     const std::array<unsigned, 2> offs{{0u, 3u}};
     const std::pair<unsigned, std::uint64_t> entries[3] = {
@@ -201,7 +197,7 @@ int main() {
     else
       loop.set_fused_commit(&marks, nullptr, 0u, nullptr, nullptr, 1u, 0x0ull,
                             &pending, 1ull);
-    bool *flag = probe ? loop.lane_pending(0) : nullptr;
+    bool *flag = probe ? loop.lane_pending(0, &en) : nullptr;
     bool prev = false, visited = false, rstSeen = false, enSeen = true;
     Wire<128> dAtVisit{5};
     for (unsigned c = 0; c < 4000; ++c) {
@@ -210,7 +206,10 @@ int main() {
       rst = Wire<1>{(c % 23) == 5 ? 1u : 0u};
       en = Wire<1>{(c % 7) == 3 ? 0u : 1u};
       if (rng() % 2 == 0)
-        d = Wire<128>{rng()};
+        dRaw = Wire<128>{rng()};
+      // The enable is folded into the data path: hold reads the current q.
+      d = en.toBool() ? dRaw : q;
+      dRef = en.toBool() ? dRaw : qRef;
       comb = Comb{};
       const bool rise = now && !prev;
       prev = now;
@@ -265,8 +264,9 @@ int main() {
     Wire<1> rst{0}, en{1};
     std::vector<RegLoop::Lane> lanes(kMulti);
     std::vector<std::uint64_t> q(kMulti * kMaxWords, 0),
-        d(kMulti * kMaxWords, 7), init(kMulti * kMaxWords, 9),
-        qRef(kMulti * kMaxWords, 0), dAtVisit(kMulti * kMaxWords, 7);
+        d(kMulti * kMaxWords, 7), dRaw(kMulti * kMaxWords, 7),
+        init(kMulti * kMaxWords, 9), qRef(kMulti * kMaxWords, 0),
+        dAtVisit(kMulti * kMaxWords, 7);
     std::vector<unsigned> width(kMulti), offset(kMulti + 1, 0);
     std::vector<char> alwaysLane(kMulti, 0);
     std::vector<std::pair<unsigned, std::uint64_t>> entries, alwaysEntries;
@@ -274,7 +274,7 @@ int main() {
     for (unsigned i = 0; i < kMulti; ++i) {
       width[i] = (i % 11 == 0) ? 3u : (i % 5 == 0) ? 2u : 1u;
       offset[i + 1] = offset[i] + width[i];
-      lanes[i] = RegLoop::Lane{&q[offset[i]], &d[offset[i]], &rst, &en,
+      lanes[i] = RegLoop::Lane{&q[offset[i]], &d[offset[i]], &rst,
                                &init[offset[i]], width[i]};
       offsets[i] = static_cast<unsigned>(entries.size());
       for (unsigned k = 0, n = (i % 4 == 0) ? 0u : (i % 3) + 1u; k < n; ++k)
@@ -302,7 +302,7 @@ int main() {
     bool *flags[3] = {};
     if (probe)
       for (unsigned k = 0; k < 3; ++k)
-        flags[k] = loop.lane_pending(k * 61u);
+        flags[k] = loop.lane_pending(k * 61u, &en);
     bool prev = false, visited = false, stale = true, rstSeen = false,
          enSeen = true;
     for (unsigned c = 0; c < 6000; ++c) {
@@ -315,7 +315,10 @@ int main() {
       for (unsigned i = 0; i < kMulti; ++i) {
         if (rng() % 3 == 0)
           for (unsigned w = 0; w < width[i]; ++w)
-            d[offset[i] + w] = rng();
+            dRaw[offset[i] + w] = rng();
+        for (unsigned w = 0; w < width[i]; ++w)
+          d[offset[i] + w] =
+              en.toBool() ? dRaw[offset[i] + w] : qRef[offset[i] + w];
         bool moved = false;
         for (unsigned w = 0; w < width[i]; ++w)
           moved |= d[offset[i] + w] != dAtVisit[offset[i] + w];
@@ -343,26 +346,24 @@ int main() {
       rstSeen = rst.toBool();
       enSeen = en.toBool();
       Comb expected;
-      if (go) {
-        for (unsigned i = 0; i < kMulti; ++i) {
-          const bool selected = !fanout || stale || rst.toBool() ||
-                                (always && alwaysLane[i]) ||
-                                ((marks[i >> 6] >> (i & 63u)) & 1u);
-          if (!selected)
-            continue;
-          bool changed = false;
-          for (unsigned w = 0; w < width[i]; ++w) {
-            const std::uint64_t v =
-                rst.toBool() ? init[offset[i] + w] : d[offset[i] + w];
-            changed |= qRef[offset[i] + w] != v;
-            qRef[offset[i] + w] = v;
-          }
-          if (changed && fanout)
-            for (unsigned k = offsets[i]; k != offsets[i + 1]; ++k)
-              expected.markWordUnchecked(entries[k].first, entries[k].second);
+      for (unsigned i = 0; i < kMulti; ++i) {
+        const bool selected = !fanout || stale || rst.toBool() ||
+                              (always && alwaysLane[i]) ||
+                              ((marks[i >> 6] >> (i & 63u)) & 1u);
+        if (!selected)
+          continue;
+        bool changed = false;
+        for (unsigned w = 0; w < width[i]; ++w) {
+          const std::uint64_t v =
+              rst.toBool() ? init[offset[i] + w] : d[offset[i] + w];
+          changed |= qRef[offset[i] + w] != v;
+          qRef[offset[i] + w] = v;
         }
+        if (changed && fanout)
+          for (unsigned k = offsets[i]; k != offsets[i + 1]; ++k)
+            expected.markWordUnchecked(entries[k].first, entries[k].second);
       }
-      const bool fullAfter = !go || rst.toBool();
+      const bool fullAfter = rst.toBool();
       dAtVisit = d;
       pending = 0ull;
       loop.fused_commit(comb);
