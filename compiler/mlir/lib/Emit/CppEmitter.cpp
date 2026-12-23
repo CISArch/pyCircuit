@@ -4787,26 +4787,36 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
     }
   }
 
+  // The sequential sweeps self-gate on their owned clock edges, so running
+  // them on every eval() call matches the old per-half-step driving contract.
+  // The eval gate sits after them so clock edges still reach the sweeps; it
+  // skips only the combinational walk.
+  bool moduleHasTickWork =
+      !regs.empty() || !delayLines.empty() || !delayLoopIds.empty() ||
+      !phasedRegLoopIds.empty() || !fusedRegLoopIds.empty() || !fifos.empty() ||
+      !asyncFifos.empty() || !asyncMemNMs.empty() || !syncMemNMs.empty() ||
+      !cdcSyncs.empty();
+  for (unsigned i = 0; i < instInfos.size(); ++i)
+    if (instInfos[i].ext ||
+        (i < instHasSequentialCallee.size() && instHasSequentialCallee[i]))
+      moduleHasTickWork = true;
   auto ret = dyn_cast_or_null<func::ReturnOp>(f.getBody().front().getTerminator());
   if (!ret)
     return f.emitError("missing return");
   auto emitOutputPublish = [&](llvm::StringRef indent) {
-    for (auto [i, v] : llvm::enumerate(ret.getOperands()))
+    for (auto [i, v] : llvm::enumerate(ret.getOperands())) {
+      if (isPlainEmittedName(outNames[i])) {
+        os << indent << outNames[i] << " = " << nt.get(v) << ";\n";
+        continue;
+      }
       os << indent << "if (" << outNames[i] << " != " << nt.get(v) << ") "
          << outNames[i] << " = " << nt.get(v) << ";\n";
+    }
   };
 
-  os << "  void eval() {\n";
-  if (evalGateOn) {
-    os << "    const std::uint64_t _pyc_eval_gate_miss = !_pyc_eval_gate_valid | !_pyc_comb_dirty.empty()";
-    for (unsigned argIndex : evalGateArgs)
-      os << "\n        | (_pyc_eval_gate_in_" << argIndex << " != "
-         << nt.get(f.getArgument(argIndex)) << ")";
-    os << ";\n";
-    os << "    if (_pyc_eval_gate_miss == 0) {\n";
-    emitOutputPublish("      ");
-    os << "      return;\n    }\n";
-  }
+  os << "private:\n";
+  os << "  bool _pyc_comb_seeded = false;\n";
+  os << "  void _pyc_comb_walk() {\n";
   if (parallelInstances) {
     for (unsigned stage = 0; stage < parallelStageCount; ++stage) {
       for (const std::string &methodName : stageEvalMethods[stage])
@@ -4871,25 +4881,37 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
       os << "    eval_fixpoint_fallback_path();\n";
     }
   }
+  // Connect return values to output ports.
+  emitOutputPublish("    ");
 
-  // Connect return values to output ports (reuses the outer `ret`).
-  if (!ret)
-    return f.emitError("missing return");
-  for (auto [i, v] : llvm::enumerate(ret.getOperands())) {
-    if (isPlainEmittedName(outNames[i])) {
-      os << "    " << outNames[i] << " = " << nt.get(v) << ";\n";
-      continue;
-    }
-    os << "    if (" << outNames[i] << " != " << nt.get(v) << ") "
-       << outNames[i] << " = " << nt.get(v) << ";\n";
+  os << "  }\n\n";
+  os << "public:\n";
+  os << "  void eval() {\n";
+  os << "  if (!_pyc_comb_seeded) {\n";
+  os << "    _pyc_comb_seeded = true;\n";
+  os << "    _pyc_comb_walk();\n";
+  os << "  }\n";
+  if (moduleHasTickWork) {
+    os << "    tick_sample();\n";
+    os << "    tick_commit();\n";
   }
+  if (evalGateOn) {
+    os << "  const std::uint64_t _pyc_eval_gate_miss = !_pyc_eval_gate_valid | !_pyc_comb_dirty.empty()";
+    for (unsigned argIndex : evalGateArgs)
+      os << "\n      | (_pyc_eval_gate_in_" << argIndex << " != "
+         << nt.get(f.getArgument(argIndex)) << ")";
+    os << ";\n";
+    os << "  if (_pyc_eval_gate_miss == 0) {\n";
+    emitOutputPublish("    ");
+    os << "    return;\n  }\n";
+  }
+  os << "  _pyc_comb_walk();\n";
   if (evalGateOn) {
     for (unsigned argIndex : evalGateArgs)
       os << "    _pyc_eval_gate_in_" << argIndex << " = "
          << nt.get(f.getArgument(argIndex)) << ";\n";
     os << "    _pyc_eval_gate_valid = true;\n";
   }
-
   os << "  }\n\n";
 
   // tick_sample/tick_commit: two-phase sequential update (hierarchy-aware).
@@ -5004,7 +5026,8 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
     for (unsigned j = 0; j < inst.getNumOperands(); ++j)
       os << indent << ii.member << "->" << ii.inPorts[j] << " = "
          << nt.get(inst.getOperand(j)) << ";\n";
-    os << indent << ii.member << "->tick_sample();\n";
+    if (ii.ext)
+      os << indent << ii.member << "->tick_sample();\n";
   };
 
   auto emitTickComputePart = [&](unsigned begin, unsigned end, unsigned partIdx) {
@@ -5016,10 +5039,17 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
   };
 
   auto emitTickCommitPart = [&](unsigned begin, unsigned end, unsigned partIdx) {
-    os << "  inline void transfer_part_" << partIdx << "() {\n";
-    // Sub-modules.
-    for (unsigned i = begin; i < end && i < instInfos.size(); ++i)
-      os << "    " << instInfos[i].member << "->tick_commit();\n";
+    os << "  inline void fire_part_" << partIdx << "() {\n";
+    // Stateful generated children re-enter their own eval(), which
+    // classifies the edge internally; comb-only children are driven by the
+    // combinational walks. Ext classes keep their commit verb.
+    for (unsigned i = begin; i < end && i < instInfos.size(); ++i) {
+      if (instInfos[i].ext)
+        os << "    " << instInfos[i].member << "->tick_commit();\n";
+      else if (i < instHasSequentialCallee.size() &&
+               instHasSequentialCallee[i])
+        os << "    " << instInfos[i].member << "->eval();\n";
+    }
     os << "  }\n\n";
   };
 
@@ -5032,12 +5062,20 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
     os << "  inline void tick_inst_" << idx << "() {\n";
     emitChildTick(ii, "    ");
     os << "  }\n\n";
-    os << "  inline void transfer_inst_" << idx << "() {\n";
-    os << "    " << ii.member << "->tick_commit();\n";
+    os << "  inline void fire_inst_" << idx << "() {\n";
+    if (ii.ext)
+      os << "    " << ii.member << "->tick_commit();\n";
+    else if (idx < instHasSequentialCallee.size() &&
+             instHasSequentialCallee[idx])
+      os << "    " << ii.member << "->eval();\n";
     os << "  }\n\n";
   };
 
   // Emit chunked submodule tick helpers.
+  // The sequential sweeps are private: parents and the root driver only
+  // ever call eval(), which classifies the edge and dispatches them.
+  os << "private:\n";
+
   unsigned subParts = 0;
   if (!instInfos.empty()) {
     if (parallelInstances) {
@@ -5325,14 +5363,14 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
          << instInfos.size() << ", [&](unsigned _pyc_worker) {\n";
       os << "      switch (_pyc_worker) {\n";
       for (unsigned i = 0; i < instInfos.size(); ++i)
-        os << "        case " << i << "u: transfer_inst_" << i << "(); return;\n";
+        os << "        case " << i << "u: fire_inst_" << i << "(); return;\n";
       os << "      }\n";
       os << "    });\n";
     } else {
       os << "    // Sub-modules.\n";
       unsigned commitParts = (static_cast<unsigned>(instInfos.size()) + kTickChunk - 1) / kTickChunk;
       for (unsigned i = 0; i < commitParts; ++i)
-        os << "    transfer_part_" << i << "();\n";
+        os << "    fire_part_" << i << "();\n";
     }
   }
   os << "    // Local sequential primitives.\n";

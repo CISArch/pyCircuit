@@ -78,7 +78,7 @@ int main() {
     dut.clk = pyc::cpp::Wire<1>(i & 1);
     dut.in_valid = pyc::cpp::Wire<1>((i >> 1) & 1);
     dut.in_data = pyc::cpp::Wire<8>((i * 7 + 1) & 0xff);
-    dut.eval(); dut.tick_sample(); dut.tick_commit(); dut.eval();
+    dut.eval(); dut.eval();
     seen += dut.out_valid.word(0);
     std::cout << dut.in_ready.word(0) << " " << dut.out_valid.word(0) << " "
               << dut.out_data.word(0) << "\n";

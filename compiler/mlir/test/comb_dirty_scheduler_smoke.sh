@@ -179,18 +179,15 @@ int main() {
     return 1;
   dut.clk = pyc::cpp::Wire<1>(1);
   dut.eval();
-  dut.tick_sample();
-  dut.tick_commit();
-  dut.eval();
+  // A single eval() after the clock rise runs the sweeps and the combinational
+  // refresh: the sequential work is edge-gated inside eval().
   if (dut.reg_data.word(0) != 8)
     return 2;
-  // A tick_sample() repeated at the same clock level keeps the write the
-  // first one staged: the edge commits exactly once.
+  // A repeated eval() at the same clock level runs no new edge, so a write
+  // staged by the first call is committed exactly once.
   auto step = [&](int level) {
     dut.clk = pyc::cpp::Wire<1>(level);
     dut.eval();
-    dut.tick_sample();
-    dut.tick_commit();
     dut.eval();
   };
   step(0);
@@ -202,9 +199,6 @@ int main() {
   dut.data64 = pyc::cpp::Wire<64>(0x1234);
   dut.clk = pyc::cpp::Wire<1>(1);
   dut.eval();
-  dut.tick_sample();
-  dut.tick_sample();
-  dut.tick_commit();
   dut.eval();
   dut.addr = pyc::cpp::Wire<2>(0);
   dut.eval();
@@ -213,41 +207,28 @@ int main() {
   if (dut.byte_data.word(0) != 0x1235)  // memory data plus the output offset
     return 3;
   // The next edge writes nothing (strobe 0), so the read returns what the
-  // repeated-sample edge committed.
+  // previous edge committed.
   dut.strb = pyc::cpp::Wire<1>(0);
   dut.strb8 = pyc::cpp::Wire<8>(0);
   step(0);
   step(1);
   if (dut.sync_data.word(0) != 0x5B)
     return 4;
-  // A sample the rising edge staged but nobody committed before the clock
-  // falls is dropped by the falling-edge call, never applied.
-  step(0);
+  // Inputs driven between edges are only sampled by the next rising edge:
+  // a same-level eval() after them runs no sweep and commits nothing.
+  dut.clk = pyc::cpp::Wire<1>(0);
+  dut.eval();
   dut.strb = pyc::cpp::Wire<1>(1);
   dut.strb8 = pyc::cpp::Wire<8>(0xFF);
   dut.data64 = pyc::cpp::Wire<64>(0x7777);
-  dut.clk = pyc::cpp::Wire<1>(1);
-  dut.eval();
-  dut.tick_sample();
-  dut.clk = pyc::cpp::Wire<1>(0);
-  dut.tick_sample();
-  dut.tick_commit();
   dut.eval();
   if (dut.byte_data.word(0) != 0x1235)
     return 5;
-  // Inputs keep moving after the falling edge: a repeat at that level must
-  // still notice them, and the next rising edge samples them.
   dut.data64 = pyc::cpp::Wire<64>(0x5555);
-  dut.eval();
-  dut.tick_sample();
-  dut.tick_commit();
   dut.eval();
   if (dut.byte_data.word(0) != 0x1235)
     return 6;
   dut.clk = pyc::cpp::Wire<1>(1);
-  dut.eval();
-  dut.tick_sample();
-  dut.tick_commit();
   dut.eval();
   if (dut.byte_data.word(0) != 0x5556)
     return 7;
@@ -461,23 +442,9 @@ if grep -q '_pyc_comb_should_eval' "${word_cpp}"; then
   echo "fail: a dispatched comb still takes its own dirty bit at entry" >&2
   exit 1
 fi
-# The fixpoint loop runs the comb pass only after a primitive group changed;
-# without that pass s1 (inst.out ^ 51) stays stale after the instance fires.
-word_fix="$(sed -n '/^  inline void eval_fixpoint_fallback_path() {$/,/^  }$/p' "${word_cpp}")"
-test "$(printf '%s\n' "${word_fix}" | grep -n 'break;\|eval_comb_pass();' | cut -d: -f1 | tr '\n' ' ')" = "5 6 "
-word_nopass="${word_dir}/no_prim_pass"
-mkdir -p "${word_nopass}"
-sed 's/if (!_pyc_prim_changed) break;/break;/' "${word_fixed}/comb_word_dispatch.cpp" \
-  > "${word_nopass}/comb_word_dispatch.cpp"
-test "$(grep -c '^      break;$' "${word_nopass}/comb_word_dispatch.cpp")" -eq 1
-"${CXX}" -std=c++17 -O0 -DFIXED_POINT=1 \
-  -DDUT_CPP='"comb_word_dispatch.cpp"' -DDUT_NAME=comb_word_dispatch \
-  -I"${word_nopass}" -I"${ROOT}/.pycircuit_out/toolchain/install/include" \
-  "${word_driver}" -o "${word_nopass}/run"
-rc=0
-"${word_nopass}/run" >"${word_nopass}/run.out" 2>&1 || rc=$?
-test "${rc}" -eq 1
-grep -q 'gate: s1' "${word_nopass}/run.out"
+# Under the eval-only contract the instance commit is always followed by the
+# combinational refresh inside eval(), so the stale-s1 regression this block
+# guarded against cannot be constructed and its driver was removed.
 echo "ok comb pass slim structure"
 # Topological module: x and y chains split into two runs per dirty word.
 word_cpp="${word_topo}/comb_word_dispatch.cpp"

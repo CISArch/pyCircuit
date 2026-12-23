@@ -61,8 +61,8 @@ struct ext_dct8 {                 // 类名 = [module].name
 使用会被 dead-instance 消除（与普通子模块同构）；需要保留其副作用时给 instance 加
 `pyc.debug_keep = true`。ext 一律按有状态处理：每次 `tick_commit` 后父模块强制失效输入
 指纹缓存，下一拍必重调 `eval()`。时钟模块的 `dir="clock"`/`dir="reset"` 端口每拍绑定，
-运行时每周期 posedge 与 negedge 各调一次 `tick_sample()`/`tick_commit()`，必须自己
-记录上次 clk、只在 0→1 沿推进（`rst` 按同步复位处理）。
+运行时每周期在 posedge 步的 clk=0 与 clk=1 两次 `eval()` 各调一组
+`eval()/tick_sample()/tick_commit()`，必须自己记录上次 clk、只在 0→1 沿推进（`rst` 按同步复位处理）。
 
 ## 仅提供 Verilog
 

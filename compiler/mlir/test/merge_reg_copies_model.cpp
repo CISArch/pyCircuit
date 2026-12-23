@@ -22,13 +22,7 @@ int main() {
     model.b = pyc::cpp::Wire<8>(b);
     model.clk = pyc::cpp::Wire<1>(0);
     model.eval();
-    model.tick_sample();
-    model.tick_commit();
-    model.eval();
     model.clk = pyc::cpp::Wire<1>(1);
-    model.eval();
-    model.tick_sample();
-    model.tick_commit();
     model.eval();
 
     if (reset) {
