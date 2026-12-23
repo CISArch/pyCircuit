@@ -196,6 +196,12 @@ static llvm::cl::opt<bool> stateLoop(
         "loops (--state-loop=false for the per-object lowering)"),
     llvm::cl::init(true));
 
+static llvm::cl::opt<bool> retimeForward(
+    "retime-forward",
+    llvm::cl::desc("Push registers as far downstream as possible in "
+                   "pyc-state-optimize (C++ emit only)"),
+    llvm::cl::init(false));
+
 static llvm::cl::opt<std::string> targetKind("target", llvm::cl::desc("Target: default|fpga"),
                                              llvm::cl::init("default"));
 
@@ -2018,6 +2024,10 @@ struct CompileStatsSummary {
   int64_t regBits = 0;
   int64_t retimeRegionsRewritten = 0;
   int64_t retimeCombOpsMoved = 0;
+  int64_t retimeForwardPushes = 0;
+  int64_t retimeForwardStateBitsBefore = 0;
+  int64_t retimeForwardStateBitsAfter = 0;
+  int64_t retimeForwardUnsettled = 0;
   int64_t memCount = 0;
   int64_t memBits = 0;
   int64_t maxLogicDepth = 0;
@@ -2058,6 +2068,18 @@ static CompileStatsSummary collectCompileStats(ModuleOp module, int64_t depthLim
         getI64Attr(f, "pyc.stats.retime_regions_rewritten", 0));
     s.retimeCombOpsMoved = satAdd(
         s.retimeCombOpsMoved, getI64Attr(f, "pyc.stats.retime_comb_ops_moved", 0));
+    s.retimeForwardPushes = satAdd(
+        s.retimeForwardPushes,
+        getI64Attr(f, "pyc.stats.retime_forward_pushes", 0));
+    s.retimeForwardStateBitsBefore = satAdd(
+        s.retimeForwardStateBitsBefore,
+        getI64Attr(f, "pyc.stats.retime_forward_state_bits_before", 0));
+    s.retimeForwardStateBitsAfter = satAdd(
+        s.retimeForwardStateBitsAfter,
+        getI64Attr(f, "pyc.stats.retime_forward_state_bits_after", 0));
+    s.retimeForwardUnsettled = satAdd(
+        s.retimeForwardUnsettled,
+        getI64Attr(f, "pyc.stats.retime_forward_unsettled", 0));
     s.memCount = satAdd(s.memCount, getI64Attr(f, "pyc.stats.mem_count", 0));
     s.memBits = satAdd(s.memBits, getI64Attr(f, "pyc.stats.mem_bits", 0));
     s.observeNamedNamesLazy = satAdd(
@@ -2107,6 +2129,10 @@ static LogicalResult writeCompileStatsJson(llvm::StringRef outPath, const Compil
   obj["fuse_comb_enabled"] = s.fuseCombEnabled;
   obj["retime_regions_rewritten"] = s.retimeRegionsRewritten;
   obj["retime_comb_ops_moved"] = s.retimeCombOpsMoved;
+  obj["retime_forward_pushes"] = s.retimeForwardPushes;
+  obj["retime_forward_state_bits_before"] = s.retimeForwardStateBitsBefore;
+  obj["retime_forward_state_bits_after"] = s.retimeForwardStateBitsAfter;
+  obj["retime_forward_unsettled"] = s.retimeForwardUnsettled;
   obj["observe_named_names_lazy"] = s.observeNamedNamesLazy;
   obj["observe_named_names_kept"] = s.observeNamedNamesKept;
 
@@ -2421,7 +2447,7 @@ int main(int argc, char **argv) {
   // State rewrites (delay-line formation) run on the C++ emit path only so
   // Verilog keeps the pre-optimization register netlist.
   if (emitKind == "cpp")
-    pm.addNestedPass<func::FuncOp>(pyc::createStateOptimizePass());
+    pm.addNestedPass<func::FuncOp>(pyc::createStateOptimizePass(retimeForward));
   // Must run after the state rewrites: retiming and chain forming crash on
   // the merged multiplicity.
   pm.addNestedPass<func::FuncOp>(pyc::createMergeRegCopiesPass());
@@ -2596,6 +2622,12 @@ int main(int argc, char **argv) {
     stats["fuse_comb_enabled"] = compileStats.fuseCombEnabled;
     stats["retime_regions_rewritten"] = compileStats.retimeRegionsRewritten;
     stats["retime_comb_ops_moved"] = compileStats.retimeCombOpsMoved;
+    stats["retime_forward_pushes"] = compileStats.retimeForwardPushes;
+    stats["retime_forward_state_bits_before"] =
+        compileStats.retimeForwardStateBitsBefore;
+    stats["retime_forward_state_bits_after"] =
+        compileStats.retimeForwardStateBitsAfter;
+    stats["retime_forward_unsettled"] = compileStats.retimeForwardUnsettled;
     stats["observe_named_names_lazy"] = compileStats.observeNamedNamesLazy;
     stats["observe_named_names_kept"] = compileStats.observeNamedNamesKept;
     root["compile_stats"] = std::move(stats);

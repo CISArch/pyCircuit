@@ -159,3 +159,4 @@ Allowed statuses:
 | 0146 | implemented-verified | docs/gates/logs/20260303-closure-v40-r2/summary.json, docs/gates/logs/20260303-closure-v40-r2/decision_status_report.json | pyc4-core | Keep gates green; refresh evidence on behavior changes |
 | 0147 | implemented-verified | docs/gates/logs/20260303-closure-v40-r2/summary.json, docs/gates/logs/20260303-closure-v40-r2/decision_status_report.json | pyc4-core | Keep gates green; refresh evidence on behavior changes |
 | 0149 | implemented-verified | tests/runtime/run_async_mem_nm.sh, compiler/mlir/test/mem_nm_verify_smoke.sh | pyc4-semantic-lane | Keep gates green; refresh evidence on behavior changes |
+| 0150 | implemented-verified | compiler/mlir/test/state_retime_smoke.sh, compiler/mlir/test/state_codegen_smoke.sh | pyc4-semantic-lane | Keep gates green; refresh evidence on behavior changes |

@@ -31,7 +31,7 @@
 | 13 | `pyc-lower-scf-static` | function | 将静态 `scf.for`、`scf.if` 等控制流降低为静态硬件结构。 | 始终 |
 | 14 | `pyc-eliminate-wires` | function | 消除可直接替换的 `pyc.wire` / `pyc.assign` 中间连接。 | 始终 |
 | 15 | `pyc-eliminate-dead-state` | function | 删除对可观察行为无影响的寄存器、存储等状态；带外部可读身份的状态视为活。 | 始终 |
-| 16 | `pyc-state-optimize` | function | 统一结构化状态优化（仅 C++）：死状态清理 → retiming（pass 内 canonicalize+CSE）→ 死状态清理 → 直连 delay-line/tap 成链与等价 history 共享。被删状态的 name/debug/probe/trace 身份全程挂到 survivor 的只读 alias。 | `--emit=cpp` |
+| 16 | `pyc-state-optimize` | function | 统一结构化状态优化（仅 C++）：死状态清理 → retiming（pass 内 canonicalize+CSE）→ 死状态清理 → 直连 delay-line/tap 成链与等价 history 共享。被删状态的 name/debug/probe/trace 身份全程挂到 survivor 的只读 alias；`--retime-forward` 时 retiming 换成全局前向下推（寄存器跨下游组合算子，分叉复制、汇合合并，级联交给成链）。 | `--emit=cpp` |
 | 16a | `pyc-merge-reg-copies` | function | 合并并行寄存器拷贝（state-optimize 之后）：同 clk/rst/en/init 且同数据源的重复 `pyc.reg` 只留一个，其余删除；带观测名者改只读 alias。 | 始终 |
 | 17 | `pyc-comb-canonicalize` | function | PYC 组合图结构化简（mux、wire 重建），使 dialect folder 能折叠可求值的标量。 | 始终 |
 | 18 | `pyc-check-comb-cycles` | module | 构建组合依赖图并拒绝组合环。 | 始终 |
