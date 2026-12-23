@@ -274,6 +274,16 @@ static llvm::cl::opt<std::string> emitStructuralMode(
     llvm::cl::desc("Structural emission policy for comb fusion: auto|on|off"),
     llvm::cl::init("auto"));
 
+static llvm::cl::opt<std::string> fuseCombInline(
+    "fuse-comb-inline",
+    llvm::cl::desc("Shared-node inline/extract cost mode for fuse-comb: off|cost"),
+    llvm::cl::init("off"));
+
+static llvm::cl::opt<int64_t> fuseCombNodeCost(
+    "fuse-comb-node-cost",
+    llvm::cl::desc("Override extracted-node cost in word-ops; 0 derives it from publish/wake terms"),
+    llvm::cl::init(0));
+
 static llvm::cl::opt<bool> clFlatten(
     "flatten",
     llvm::cl::desc("Flatten all module hierarchy: inline all pyc.instance ops into a single module"),
@@ -2443,7 +2453,8 @@ int main(int argc, char **argv) {
     pm.addNestedPass<func::FuncOp>(pyc::createEliminateWiresPass());
     pm.addNestedPass<func::FuncOp>(pyc::createSelectFoldPass());
     pm.addNestedPass<func::FuncOp>(pyc::createEliminateDeadStatePass());
-    pm.addNestedPass<func::FuncOp>(pyc::createFuseCombPass());
+    pm.addNestedPass<func::FuncOp>(
+        pyc::createFuseCombPass(fuseCombInline, fuseCombNodeCost));
   }
   pm.addPass(std::make_unique<CanonicalizeWorklistPass>());
   pm.addPass(createCSEPass());

@@ -1,5 +1,6 @@
 #include "pyc/Transforms/Passes.h"
 #include "pyc/Transforms/StateOptimization.h"
+#include "pyc/Transforms/ChangeDrivenSchedule.h"
 
 #include "pyc/Dialect/PYC/PYCOps.h"
 
@@ -16,6 +17,8 @@
 
 #include <map>
 #include <numeric>
+#include <algorithm>
+#include <string>
 
 using namespace mlir;
 
@@ -174,6 +177,42 @@ static void latchPolledInputs(ArrayRef<Operation *> run) {
                                [&](OpOperand &use) { return inRun.contains(use.getOwner()); });
 }
 
+// Word-level cost unit for the inline/extract decision, matching the emitted
+// C++ work: each op touches its operand and result words, wide multiply
+// loops over word pairs, and wide divide reduces one bit per step.
+static unsigned typeWords(Type type) {
+  if (auto integer = dyn_cast<IntegerType>(type))
+    return std::max(1u, (integer.getWidth() + 63u) / 64u);
+  return 1u;
+}
+
+static unsigned opWork(Operation *op) {
+  unsigned resultWords = 0;
+  for (Type type : op->getResultTypes())
+    resultWords += typeWords(type);
+  unsigned work = resultWords;
+  for (Value operand : op->getOperands())
+    work += typeWords(operand.getType());
+  if (isa<pyc::MulOp>(op) && resultWords > 1)
+    work += resultWords * resultWords;
+  if (isa<pyc::UdivOp, pyc::UremOp, pyc::SdivOp, pyc::SremOp>(op))
+    if (auto integer = dyn_cast<IntegerType>(op->getResult(0).getType()))
+      work += 3u * integer.getWidth() * resultWords;
+  return work;
+}
+
+static bool isInlinePureOp(Operation *op) {
+  if (!isFusableCombOp(op) || isa<pyc::AliasOp, pyc::ResetActiveOp>(op))
+    return false;
+  for (NamedAttribute attr : op->getAttrs()) {
+    StringRef name = attr.getName().getValue();
+    if (name != "value" && name != "lsb" && name != "msb" &&
+        name != "amount" && name != "lo")
+      return false;
+  }
+  return true;
+}
+
 // Split a combinational run into groups that wake on their own inputs, and
 // lay them out before `end`, adding each group's first op to cuts.  Ops are
 // grouped by the set of run inputs they read through any path.  An operand
@@ -183,7 +222,8 @@ static void latchPolledInputs(ArrayRef<Operation *> run) {
 // order topological; visiting groups from the far side keeps each one's
 // edges complete at its turn.
 static void splitRun(ArrayRef<Operation *> run, Operation *end,
-                     llvm::DenseSet<Operation *> &cuts) {
+                     llvm::DenseSet<Operation *> &cuts,
+                     llvm::StringRef inlineMode, int64_t nodeCostOverride) {
   if (run.size() < 2)
     return;
   latchPolledInputs(run);
@@ -247,6 +287,212 @@ static void splitRun(ArrayRef<Operation *> run, Operation *end,
   joinSole(true);
   joinSole(false);
 
+  if (inlineMode != "off") {
+    llvm::DenseSet<Operation *> runSet;
+    for (Operation *op : run)
+      runSet.insert(op);
+    llvm::DenseMap<unsigned, llvm::SmallVector<Operation *>> groupOps;
+    llvm::SmallVector<unsigned> roots;
+    for (Operation *op : run) {
+      unsigned root = find(group[op]);
+      auto [it, fresh] = groupOps.try_emplace(root);
+      if (fresh)
+        roots.push_back(root);
+      it->second.push_back(op);
+    }
+    // Shared pure groups are removed only when every use stays inside the
+    // run, no observation attr is present, and all external operands are
+    // already dirty-driven (no polled boundary inputs).
+    llvm::DenseMap<unsigned, llvm::SmallVector<unsigned>> consumers;
+    llvm::DenseMap<unsigned, bool> removable;
+    for (unsigned root : roots) {
+      bool ok = !sigs[root]->empty();
+      for (Operation *op : groupOps[root]) {
+        if (!isInlinePureOp(op))
+          ok = false;
+        for (Value result : op->getResults())
+          for (OpOperand &use : result.getUses()) {
+            Operation *owner = use.getOwner();
+            if (!runSet.contains(owner)) {
+              ok = false;
+              continue;
+            }
+            unsigned consumer = find(group[owner]);
+            if (consumer != root)
+              consumers[root].push_back(consumer);
+          }
+        for (Value operand : op->getOperands()) {
+          Operation *def = operand.getDefiningOp();
+          if (def && runSet.contains(def))
+            continue;
+          if (def && isa<pyc::ConstantOp>(def) && isFusableCombOp(def))
+            continue;
+          if (def && isChangeScheduleNode(def))
+            continue;
+          ok = false;
+        }
+      }
+      auto &list = consumers[root];
+      llvm::sort(list);
+      list.erase(std::unique(list.begin(), list.end()), list.end());
+      removable[root] = ok && !list.empty();
+    }
+    llvm::DenseSet<unsigned> inlineSet;
+    for (unsigned root : roots) {
+      if (!removable[root])
+        continue;
+      int64_t evalWork = 0;
+      llvm::DenseSet<Operation *> counted;
+      for (Operation *op : groupOps[root]) {
+        if (counted.insert(op).second)
+          evalWork += opWork(op);
+        for (Value operand : op->getOperands()) {
+          Operation *def = operand.getDefiningOp();
+          if (def && isa<pyc::ConstantOp>(def) && isFusableCombOp(def) &&
+              counted.insert(def).second)
+            evalWork += opWork(def);
+        }
+      }
+      // Node overhead in word-ops: dirty test+take+call (4), each published
+      // result compares/assigns its words, computes a change mask, and wakes
+      // every consumer group.
+      int64_t nodeCost = 4;
+      for (Operation *op : groupOps[root]) {
+        for (Value result : op->getResults()) {
+          llvm::SmallVector<unsigned, 4> wakes;
+          for (OpOperand &use : result.getUses()) {
+            unsigned consumer = find(group[use.getOwner()]);
+            if (consumer != root)
+              wakes.push_back(consumer);
+          }
+          llvm::sort(wakes);
+          wakes.erase(std::unique(wakes.begin(), wakes.end()), wakes.end());
+          if (wakes.empty())
+            continue;
+          nodeCost += 3 * static_cast<int64_t>(typeWords(result.getType())) + 1 +
+                      static_cast<int64_t>(wakes.size());
+        }
+      }
+      if (nodeCostOverride > 0)
+        nodeCost = nodeCostOverride;
+      // GSIM node inline/extract: extract if duplicated evaluation exceeds
+      // one evaluation plus the extracted node's cost.
+      int64_t refs = static_cast<int64_t>(consumers[root].size());
+      if (evalWork * (refs - 1) <= nodeCost)
+        inlineSet.insert(root);
+    }
+
+    if (!inlineSet.empty()) {
+      llvm::DenseMap<unsigned, llvm::SmallVector<unsigned>> nextInline;
+      llvm::DenseMap<unsigned, unsigned> indegree;
+      for (unsigned root : inlineSet) {
+        indegree[root] = 0;
+        for (unsigned consumer : consumers[root])
+          if (inlineSet.count(consumer))
+            nextInline[root].push_back(consumer);
+      }
+      for (unsigned root : inlineSet)
+        for (unsigned consumer : nextInline[root])
+          ++indegree[consumer];
+      llvm::SmallVector<unsigned> ready;
+      for (unsigned root : inlineSet)
+        if (indegree[root] == 0)
+          ready.push_back(root);
+      auto sortReady = [&]() {
+        llvm::sort(ready, [](unsigned a, unsigned b) { return a > b; });
+      };
+      sortReady();
+      llvm::SmallVector<unsigned> inlineOrder;
+      while (!ready.empty()) {
+        unsigned root = ready.back();
+        ready.pop_back();
+        inlineOrder.push_back(root);
+        for (unsigned consumer : nextInline[root])
+          if (--indegree[consumer] == 0) {
+            ready.push_back(consumer);
+            sortReady();
+          }
+      }
+      for (unsigned root : inlineSet)
+        if (!llvm::is_contained(inlineOrder, root))
+          inlineOrder.push_back(root);
+
+      for (unsigned root : inlineOrder) {
+        auto srcIt = groupOps.find(root);
+        if (srcIt == groupOps.end())
+          continue;
+        llvm::SmallVector<Operation *> srcOps = srcIt->second;
+        llvm::DenseSet<Operation *> inSrc;
+        for (Operation *op : srcOps)
+          inSrc.insert(op);
+        for (unsigned consumer : consumers[root]) {
+          auto dstIt = groupOps.find(consumer);
+          if (dstIt == groupOps.end())
+            continue;
+          auto &dstOps = dstIt->second;
+          if (dstOps.empty())
+            continue;
+          llvm::DenseSet<Operation *> needed;
+          llvm::SmallVector<Operation *> work;
+          for (Operation *op : dstOps)
+            for (Value operand : op->getOperands()) {
+              Operation *def = operand.getDefiningOp();
+              if (def && inSrc.contains(def) && needed.insert(def).second)
+                work.push_back(def);
+            }
+          while (!work.empty()) {
+            Operation *op = work.pop_back_val();
+            for (Value operand : op->getOperands()) {
+              Operation *def = operand.getDefiningOp();
+              if (def && inSrc.contains(def) && needed.insert(def).second)
+                work.push_back(def);
+            }
+          }
+          if (needed.empty())
+            continue;
+          OpBuilder builder(dstOps.front());
+          IRMapping mapping;
+          llvm::DenseMap<Value, Value> repl;
+          llvm::SmallVector<Operation *> clones;
+          for (Operation *op : srcOps) {
+            if (!needed.contains(op))
+              continue;
+            Operation *cloned = builder.clone(*op, mapping);
+            for (auto [oldRes, newRes] :
+                 llvm::zip(op->getResults(), cloned->getResults())) {
+              mapping.map(oldRes, newRes);
+              repl.try_emplace(oldRes, newRes);
+            }
+            clones.push_back(cloned);
+          }
+          for (Operation *op : dstOps)
+            for (OpOperand &use : op->getOpOperands()) {
+              auto it = repl.find(use.get());
+              if (it != repl.end())
+                use.set(it->second);
+            }
+          dstOps.insert(dstOps.begin(), clones.begin(), clones.end());
+        }
+        for (Operation *op : llvm::reverse(srcOps))
+          op->erase();
+        groupOps.erase(root);
+      }
+      llvm::SmallVector<unsigned> remainingRoots;
+      for (auto &entry : groupOps)
+        remainingRoots.push_back(entry.first);
+      llvm::sort(remainingRoots, [&](unsigned a, unsigned b) {
+        return key(a) < key(b);
+      });
+      for (unsigned root : remainingRoots)
+        for (auto [j, op] : llvm::enumerate(groupOps[root])) {
+          op->moveBefore(end);
+          if (j == 0)
+            cuts.insert(op);
+        }
+      return;
+    }
+  }
+
   llvm::SmallVector<std::pair<std::pair<size_t, unsigned>, unsigned>> order;
   for (auto [i, op] : llvm::enumerate(run))
     order.emplace_back(key(find(group[op])), i);
@@ -259,7 +505,9 @@ static void splitRun(ArrayRef<Operation *> run, Operation *end,
   }
 }
 
-static llvm::DenseSet<Operation *> splitRuns(Block &block) {
+static llvm::DenseSet<Operation *> splitRuns(Block &block,
+                                             llvm::StringRef inlineMode,
+                                             int64_t nodeCostOverride) {
   llvm::DenseSet<Operation *> cuts;
   llvm::SmallVector<Operation *> run;
   for (Operation &op : llvm::make_early_inc_range(block)) {
@@ -267,7 +515,7 @@ static llvm::DenseSet<Operation *> splitRuns(Block &block) {
       run.push_back(&op);
       continue;
     }
-    splitRun(run, &op, cuts);
+    splitRun(run, &op, cuts, inlineMode, nodeCostOverride);
     run.clear();
   }
   return cuts;
@@ -276,13 +524,34 @@ static llvm::DenseSet<Operation *> splitRuns(Block &block) {
 struct FuseCombPass : public PassWrapper<FuseCombPass, OperationPass<func::FuncOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(FuseCombPass)
 
+  FuseCombPass() = default;
+  FuseCombPass(const FuseCombPass &other) : PassWrapper(other) {}
+  FuseCombPass(std::string mode, int64_t nodeOverride) {
+    inlineMode = std::move(mode);
+    nodeCost = nodeOverride;
+  }
+
   StringRef getArgument() const override { return "pyc-fuse-comb"; }
   StringRef getDescription() const override {
     return "Fuse consecutive pyc combinational ops into codegen-friendly pyc.comb regions";
   }
 
+  Option<std::string> inlineMode{
+      *this, "inline",
+      llvm::cl::desc("Shared-node inline/extract mode: off|cost"),
+      llvm::cl::init("off")};
+  Option<int64_t> nodeCost{
+      *this, "node-cost",
+      llvm::cl::desc("Override extracted-node cost in word-ops; 0 derives it from publish/wake terms"),
+      llvm::cl::init(0)};
+
   void runOnOperation() override {
     func::FuncOp f = getOperation();
+    if (inlineMode != "off" && inlineMode != "cost") {
+      f.emitError("unknown fuse-comb inline mode: ") << inlineMode;
+      signalPassFailure();
+      return;
+    }
     if (auto structural = f->getAttrOfType<StringAttr>("pyc.emit.structural")) {
       llvm::StringRef v = structural.getValue();
       if (v.equals_insensitive("true") || v == "1")
@@ -291,7 +560,7 @@ struct FuseCombPass : public PassWrapper<FuseCombPass, OperationPass<func::FuncO
     for (Block &b : f.getBody()) {
       detachObservationAttrs(b);
       hoistSources(b);
-      fuseBlock(b, splitRuns(b));
+      fuseBlock(b, splitRuns(b, inlineMode, nodeCost));
     }
   }
 
@@ -490,7 +759,10 @@ struct FuseCombPass : public PassWrapper<FuseCombPass, OperationPass<func::FuncO
 
 } // namespace
 
-std::unique_ptr<mlir::Pass> createFuseCombPass() { return std::make_unique<FuseCombPass>(); }
+std::unique_ptr<mlir::Pass> createFuseCombPass(std::string inlineMode,
+                                               int64_t nodeCostOverride) {
+  return std::make_unique<FuseCombPass>(std::move(inlineMode), nodeCostOverride);
+}
 
 static PassRegistration<FuseCombPass> pass;
 
