@@ -1598,7 +1598,12 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
     std::string name = nt.unique(getPortName(f, i, /*isResult=*/false));
     inNames.push_back(name);
     nt.names.try_emplace(arg, name);
-    os << "  " << cppType(arg.getType()) << " " << name << "{};\n";
+    // Cycle-combine: the model has no clock wire, so a clock-typed port is
+    // not a member at all. Nothing in the generated code reads it (state
+    // advances in step(), unconditionally), and the caller drives only the
+    // data inputs. Edge-driven models keep it: tick_sample() reads it.
+    if (!(opts.emitStepApi && isa<pyc::ClockType>(arg.getType())))
+      os << "  " << cppType(arg.getType()) << " " << name << "{};\n";
   }
   for (unsigned i = 0; i < f.getNumResults(); ++i) {
     outCanon.push_back(getPortCanonicalFieldPath(f, i, /*isResult=*/true));
@@ -2308,8 +2313,13 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
     os << "      p += leaf;\n";
     os << "      if (enabledSig(p)) tb.vcdTrace(sig, p);\n";
 	  os << "    };\n";
-	  for (unsigned i = 0; i < inNames.size(); ++i)
+	  for (unsigned i = 0; i < inNames.size(); ++i) {
+	    // A port with no member (the clock in cycle-combine mode) has no
+	    // signal to trace.
+	    if (opts.emitStepApi && isa<pyc::ClockType>(f.getArgument(i).getType()))
+	      continue;
 	    os << "    trace_port(" << inNames[i] << ", " << cppStringLiteral(inCanon[i]) << ");\n";
+	  }
 	  for (unsigned i = 0; i < outNames.size(); ++i)
 	    os << "    trace_port(" << outNames[i] << ", " << cppStringLiteral(outCanon[i]) << ");\n";
 	  for (const auto &named : namedProbes)
@@ -2358,6 +2368,10 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
 	  os << "      return p;\n";
 	  os << "    };\n";
 		  for (auto [i, arg] : llvm::enumerate(f.getArguments())) {
+		    // Cycle-combine: a clock-typed port has no member (see the
+		    // member declaration above), so there is nothing to register.
+		    if (opts.emitStepApi && isa<pyc::ClockType>(arg.getType()))
+		      continue;
 		    unsigned w = bitWidth(arg.getType());
 		    if (w == 0)
 		      return f.emitError("invalid input port width for ProbeRegistry: ") << getPortCanonicalFieldPath(f, i, /*isResult=*/false);
@@ -2777,7 +2791,42 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
   const bool fastEdge = fastClkUnique && !fastClkName.empty();
   if (!fastEdge && !fusedRegLoopIds.empty())
     return f.emitError("tick-fuse loops require a single-clock fast edge");
-  if (fastEdge) {
+  // Cycle-combine: there is no clock wire in the model, so every state
+  // element must be on the one clock the registers use. That is the same
+  // single-clock proof the fused tick relies on, extended to the memories.
+  if (opts.emitStepApi && !fastEdge)
+    return f.emitError(
+        std::string("--cpp-step-api requires every register and delay line "
+                    "to share one clock (found") +
+        (fastClkName.empty() ? " none" : " more than one") + ")");
+  if (opts.emitStepApi) {
+    // Memories must sit on that same clock: their step() takes the edge as
+    // given, which is only sound if "once per step()" is once per their
+    // own period. A two-clock primitive (async fifo) can never qualify.
+    for (auto mem : asyncMemNMs)
+      if (nt.get(mem.getClk()) != fastClkName)
+        return mem.emitError("--cpp-step-api requires every memory to be on the "
+                             "register clock");
+    for (auto mem : syncMemNMs)
+      if (nt.get(mem.getClk()) != fastClkName)
+        return mem.emitError("--cpp-step-api requires every memory to be on the "
+                             "register clock");
+    if (!fifos.empty() || !asyncFifos.empty() || !cdcSyncs.empty())
+      return f.emitError("--cpp-step-api does not support fifo / async_fifo / "
+                         "cdc_sync yet: they keep their own clock edge");
+  }
+  // Clock argument for a state element's constructor. Cycle-combine: the
+  // model has no clock wire, so bind the constructor to a placeholder -- the
+  // element is only ever driven through step(), which never reads it.
+  auto clkArg = [&](Value clk) -> std::string {
+    if (opts.emitStepApi)
+      return "pyc::cpp::pycNoClock";
+    return nt.get(clk);
+  };
+  if (fastEdge && !opts.emitStepApi) {
+    // Edge-driven bookkeeping. None of it exists in cycle-combine mode: with
+    // no clock wire there is no level to remember, nothing is ever "armed"
+    // for a later falling edge, and every commit has work to do.
     os << "  bool _pyc_clk_prev = false;\n";
     os << "  bool _pyc_seq_armed = false;\n";
     os << "  bool _pyc_commit_needed = false;\n";
@@ -3008,7 +3057,7 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
     auto depth = *fifo.getDepth();
     (void)w;
     (void)depth;
-    os << "      " << nt.get(fifo.getInReady()) << "_inst(" << nt.get(fifo.getClk()) << ", " << nt.get(fifo.getRst())
+    os << "      " << nt.get(fifo.getInReady()) << "_inst(" << clkArg(fifo.getClk()) << ", " << nt.get(fifo.getRst())
        << ", " << nt.get(fifo.getInValid()) << ", " << nt.get(fifo.getInReady()) << ", " << nt.get(fifo.getInData())
        << ", " << nt.get(fifo.getOutValid()) << ", " << nt.get(fifo.getOutReady()) << ", " << nt.get(fifo.getOutData())
        << ")";
@@ -3024,7 +3073,7 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
   for (auto s : cdcSyncs) {
     os << (firstInit ? " :\n" : ",\n");
     firstInit = false;
-    os << "      " << nt.get(s.getOut()) << "_inst(" << nt.get(s.getClk()) << ", " << nt.get(s.getRst()) << ", "
+    os << "      " << nt.get(s.getOut()) << "_inst(" << clkArg(s.getClk()) << ", " << nt.get(s.getRst()) << ", "
        << nt.get(s.getIn()) << ", " << nt.get(s.getOut()) << ")";
   }
   os << " {\n";
@@ -3039,7 +3088,7 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
     if (w == 0)
       return r.emitError("invalid reg width");
     os << "    " << nt.get(r.getQ()) << "_inst = new pyc::cpp::pycReg<" << w << ">(";
-    os << nt.get(r.getClk()) << ", " << nt.get(r.getRst()) << ", " << nt.get(r.getEn()) << ", "
+    os << clkArg(r.getClk()) << ", " << nt.get(r.getRst()) << ", " << nt.get(r.getEn()) << ", "
        << nt.get(r.getNext()) << ", " << nt.get(r.getInit()) << ", " << nt.get(r.getQ()) << ");\n";
   }
   for (int64_t loopId : regLoopIds) {
@@ -3086,7 +3135,7 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
     auto depth = *delay.getDepth();
     os << "    " << nt.get(delay.getQ()) << "_inst = new pyc::cpp::pycDelayLine<" << w << ", " << depth
        << ">(";
-    os << nt.get(delay.getClk()) << ", " << nt.get(delay.getRst()) << ", " << nt.get(delay.getEn()) << ", "
+    os << clkArg(delay.getClk()) << ", " << nt.get(delay.getRst()) << ", " << nt.get(delay.getEn()) << ", "
        << nt.get(delay.getNext()) << ", " << nt.get(delay.getInit()) << ", " << nt.get(delay.getQ()) << ");\n";
   }
   for (auto mem : syncMemNMs) {
@@ -3146,7 +3195,7 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
     os << "      " << instName << " = new pyc::cpp::pycSyncMemNM<" << addrW << ", " << dataW << ", " << *depth
        << ", " << rp << ", " << wp << ", "
        << (mem.getReadMode() == "old" ? "true" : "false") << ">("
-       << nt.get(mem.getClk()) << ", "
+       << clkArg(mem.getClk()) << ", "
        << "nm_rens_" << instName << ", nm_ras_" << instName << ", nm_rds_" << instName << ", "
        << "nm_wvs_" << instName << ", nm_was_" << instName << ", nm_wds_" << instName << ", nm_wss_" << instName
        << initArg << ");\n";
@@ -3196,7 +3245,7 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
     os << "      static const pyc::cpp::Wire<" << (dataW / 8) << "> *const nm_wss_" << instName << "[] = {" << joinNames(mem.getWstrbs()) << "};\n";
     os << "      " << instName << " = new pyc::cpp::pycAsyncMemNM<" << addrW << ", " << dataW << ", " << depth
        << ", " << rp << ", " << wp << ">("
-       << nt.get(mem.getClk()) << ", "
+       << clkArg(mem.getClk()) << ", "
        << "nm_rens_" << instName << ", nm_ras_" << instName << ", nm_rds_" << instName << ", "
        << "nm_wvs_" << instName << ", nm_was_" << instName << ", nm_wds_" << instName << ", nm_wss_" << instName
        << initArg << ");\n";
@@ -3576,6 +3625,13 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
   llvm::SmallVector<Operation *> fullOrdered;
   bool hasFullTopo = topoOrder(/*includePrims=*/true, fullOrdered);
 
+  // Cycle-combine (--cpp-step-api): one clockless step() per period.
+  const bool combineStep = opts.emitStepApi;
+  // Cycle-combine: everything from here on is the model's internals. The
+  // public surface is the data ports, the memory handles a driver pokes,
+  // the probe / trace registration above, and step() -- nothing else.
+  if (combineStep)
+    os << "private:\n";
   // eval_comb_pass(): evaluate all combinational ops/assigns.
   //
   // Note: The IR is allowed to have "late" pyc.assign ops (e.g. queue wrappers
@@ -5061,6 +5117,14 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
   const bool tickEdgeUsed = usesTickEdge(fifos) || usesTickEdge(asyncMemNMs) ||
                             usesTickEdge(syncMemNMs) ||
                             usesTickEdge(asyncFifos) || usesTickEdge(cdcSyncs);
+  // Cycle-combine: there is no tick_sample(). Nothing in the model looks at
+  // a clock, so there is nothing to sample ahead of a commit: every state
+  // element is updated in one clockless verb (RegLoop::step,
+  // pycSyncMemNM::step, ...) from the single tick below.
+  const char *commitVerb = combineStep ? "step" : "commit";
+  if (!instInfos.empty() && combineStep)
+    return f.emitError("--cpp-step-api does not support sub-module instances yet");
+  if (!combineStep) {
   os << "  void tick_sample() {\n";
   if (!instInfos.empty()) {
     if (parallelInstances) {
@@ -5079,6 +5143,7 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
     }
   }
   os << "    // Local sequential primitives.\n";
+  } // !combineStep
   // Call every edge-driven leaf. arg is the already-classified clock level,
   // so leaves never re-read the clock wire on the fast path.
   auto emitEdgeCall = [&](const char *method, llvm::StringRef indent,
@@ -5128,9 +5193,8 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
     }
     return success();
   };
+  if (!combineStep) {   // ---- edge-driven sampling: not emitted in cycle-combine mode
   if (fastEdge) {
-    // One edge check for every register on this clock. A falling edge after
-    // commit only keeps clkPrev; it does not sample next-state again.
     if (!fusedRegLoopIds.empty())
       os << "    bool _pyc_fused_rise = false;\n";
     if (tickEdgeUsed)
@@ -5185,7 +5249,8 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
     os << "        _pyc_commit_needed = true;\n";
     os << "      }\n";
     os << "    }\n";
-  } else {
+    }
+  if (!fastEdge) {
     for (auto r : regs) {
       std::string key = nt.get(r.getQ()) + "_inst";
       emitStateTickCompute(false, key, r->getOperands(), "    ",
@@ -5272,51 +5337,76 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
                            os << indent << key << ".tick_sample();\n";
                          });
   }
-  if (!fusedRegLoopIds.empty()) {
-    // Single-phase update for fused lanes: runs after every other element
-    // sampled its inputs, so no compute stage can observe a fused q early.
-    // Commit walks one registered loop table; per-loop marks, gate state and
-    // wake fanout live in the loop objects instead of in tick_sample.
-    os << "    if (_pyc_fused_rise) {\n";
-    if (combs.empty()) {
-      // No comb fanout: the wake table would be empty, and _pyc_comb_dirty is
-      // not declared when the function has no combs. Commit directly.
-      for (int64_t loopId : fusedRegLoopIds)
-        os << "      " << regLoopName(loopId) << ".direct_commit();\n";
-    } else {
-      for (auto [k, poll] : llvm::enumerate(ctlPolls)) {
-        std::string cache = "_pyc_fused_ctl_cache_" + std::to_string(k);
-        std::string now = "_pyc_fused_ctl_" + std::to_string(k);
-        os << "      const bool " << now << " = " << nt.get(poll.signal)
-           << ".toBool();\n";
-        os << "      if ("
-           << (poll.level ? now + " | " + cache : cache + " != " + now)
-           << ") {\n";
-        os << "        " << cache << " = " << now << ";\n";
-        for (unsigned w = 0; w < pendingWords; ++w)
-          if (poll.words[w] != 0)
-            os << "        _pyc_fused_pending[" << w << "u] |= 0x"
-               << llvm::utohexstr(poll.words[w]) << "ull;\n";
+  } // !combineStep
+  // Fused-loop commit. Edge-driven: it ran at the end of tick_sample(),
+  // after everything else had sampled. Cycle-combine: it runs inside
+  // tick_commit(), the one tick. A callable, so both can place it.
+  auto emitFusedCommit = [&]() {
+    if (!fusedRegLoopIds.empty()) {
+      // Single-phase update for fused lanes: runs after every other element
+      // sampled its inputs, so no compute stage can observe a fused q early.
+      // Commit walks one registered loop table; per-loop marks, gate state and
+      // wake fanout live in the loop objects instead of in tick_sample.
+      // Cycle-combine: no rising-edge flag -- this code only runs inside the
+      // tick, which only runs inside step(), so the guard is always true.
+      if (!combineStep)
+        os << "    if (_pyc_fused_rise) {\n";
+      if (combs.empty()) {
+        // No comb fanout: the wake table would be empty, and _pyc_comb_dirty is
+        // not declared when the function has no combs. Commit directly.
+        for (int64_t loopId : fusedRegLoopIds)
+          os << "      " << regLoopName(loopId) << ".direct_commit();\n";
+      } else {
+        for (auto [k, poll] : llvm::enumerate(ctlPolls)) {
+          std::string cache = "_pyc_fused_ctl_cache_" + std::to_string(k);
+          std::string now = "_pyc_fused_ctl_" + std::to_string(k);
+          os << "      const bool " << now << " = " << nt.get(poll.signal)
+             << ".toBool();\n";
+          os << "      if ("
+             << (poll.level ? now + " | " + cache : cache + " != " + now)
+             << ") {\n";
+          os << "        " << cache << " = " << now << ";\n";
+          for (unsigned w = 0; w < pendingWords; ++w)
+            if (poll.words[w] != 0)
+              os << "        _pyc_fused_pending[" << w << "u] |= 0x"
+                 << llvm::utohexstr(poll.words[w]) << "ull;\n";
+          os << "      }\n";
+        }
+        os << "      for (unsigned _pyc_fused_w = 0; _pyc_fused_w < "
+           << pendingWords << "u; ++_pyc_fused_w) {\n";
+        os << "        std::uint64_t _pyc_fused_bits = _pyc_fused_pending[_pyc_fused_w]"
+           << (visitEvery ? " | _pyc_fused_visit[_pyc_fused_w]" : "") << ";\n";
+        os << "        _pyc_fused_pending[_pyc_fused_w] = 0;\n";
+        os << "        while (_pyc_fused_bits != 0) {\n";
+        os << "          const unsigned _pyc_fused_b = static_cast<unsigned>(__builtin_ctzll(_pyc_fused_bits));\n";
+        os << "          _pyc_fused_bits &= _pyc_fused_bits - 1;\n";
+        os << "          _pyc_fused_loops[_pyc_fused_w * 64u + _pyc_fused_b]->fused_commit(_pyc_comb_dirty);\n";
+        os << "        }\n";
         os << "      }\n";
       }
-      os << "      for (unsigned _pyc_fused_w = 0; _pyc_fused_w < "
-         << pendingWords << "u; ++_pyc_fused_w) {\n";
-      os << "        std::uint64_t _pyc_fused_bits = _pyc_fused_pending[_pyc_fused_w]"
-         << (visitEvery ? " | _pyc_fused_visit[_pyc_fused_w]" : "") << ";\n";
-      os << "        _pyc_fused_pending[_pyc_fused_w] = 0;\n";
-      os << "        while (_pyc_fused_bits != 0) {\n";
-      os << "          const unsigned _pyc_fused_b = static_cast<unsigned>(__builtin_ctzll(_pyc_fused_bits));\n";
-      os << "          _pyc_fused_bits &= _pyc_fused_bits - 1;\n";
-      os << "          _pyc_fused_loops[_pyc_fused_w * 64u + _pyc_fused_b]->fused_commit(_pyc_comb_dirty);\n";
-      os << "        }\n";
-      os << "      }\n";
+      if (!combineStep)
+        os << "    }\n";
     }
-    os << "    }\n";
-  }
-  os << "  }\n\n";
+  };
+  if (!combineStep)
+    emitFusedCommit();
+  if (!combineStep)
+    os << "  }\n\n";
 
-  os << "  void tick_commit() {\n";
-  if (fastEdge)
+  // Cycle-combine: the tick is not a function of its own -- it is the
+  // middle of step(). Open step() here (public: first, since the header
+  // side of this line lands after the private: block above), settle comb,
+  // and let the tick body follow inline.
+  if (combineStep) {
+    os << "public:\n";
+    os << "  // One call == one whole clock period (comb, state update, comb).\n";
+    os << "  // There is no clock: state advances here, and only here.\n";
+    os << "  void step() {\n";
+    os << "    eval();\n";
+  } else {
+    os << "  void tick_commit() {\n";
+  }
+  if (fastEdge && !combineStep)
     os << "    _pyc_seq_armed = false;\n";
   if (!instInfos.empty()) {
     if (parallelInstances) {
@@ -5341,7 +5431,46 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
     emitGuardedMetadataCombFanout(condition, output, os, *schedule, combIndex,
                                   nt, indent);
   };
-  const bool gateLocalCommit = fastEdge;
+
+  // Cycle-combine: this is the one and only tick. Memories go first, while
+  // every register still holds the previous period's value, so a memory
+  // sees exactly the address / data this period's eval() produced -- the
+  // same inputs the edge-driven path latches in tick_sample().
+  if (combineStep) {
+    for (auto mem : asyncMemNMs) {
+      std::string key = asyncMemNMInstName.lookup(mem.getOperation());
+      std::string changed = "_pyc_commit_changed_" + key;
+      bool anyWake = false;
+      for (Value rd : mem.getRdatas())
+        anyWake |= hasMetadataCombFanout(rd, *schedule, combIndex);
+      if (!anyWake) {
+        os << "    " << key << "->step();\n";
+        continue;
+      }
+      os << "    const auto " << changed << " = " << key << "->step();\n";
+      for (auto [i, rd] : llvm::enumerate(mem.getRdatas()))
+        emitCommitWake(changed + " & (std::remove_reference_t<decltype(*" + key +
+                           ")>::change_mask_t{1} << " + std::to_string(i) + ")",
+                       rd, "    ");
+    }
+    for (auto mem : syncMemNMs) {
+      std::string key = syncMemNMInstName.lookup(mem.getOperation());
+      std::string changed = "_pyc_commit_changed_" + key;
+      bool anyWake = false;
+      for (Value rd : mem.getRdatas())
+        anyWake |= hasMetadataCombFanout(rd, *schedule, combIndex);
+      if (!anyWake) {
+        os << "    " << key << "->step();\n";
+        continue;
+      }
+      os << "    const auto " << changed << " = " << key << "->step();\n";
+      for (auto [i, rd] : llvm::enumerate(mem.getRdatas()))
+        emitCommitWake(changed + " & (std::remove_reference_t<decltype(*" + key +
+                           ")>::change_mask_t{1} << " + std::to_string(i) + ")",
+                       rd, "    ");
+    }
+  }
+  const bool gateLocalCommit = fastEdge && !combineStep;
   if (gateLocalCommit) {
     os << "    if (_pyc_commit_needed) {\n";
     os << "      _pyc_commit_needed = false;\n";
@@ -5351,7 +5480,7 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
   for (int64_t dbk : delayLoopIds) {
     std::string loop = "delay_loop_" + std::to_string(dbk);
     os << "    const auto &_pyc_dloop_res_" << dbk << " = " << loop
-       << ".commit();\n";
+       << "." << commitVerb << "();\n";
     os << "    const auto &_pyc_dloop_tail_" << dbk
        << " = _pyc_dloop_res_" << dbk << ".tailDirty;\n";
     os << "    const auto &_pyc_dloop_adv_" << dbk
@@ -5407,7 +5536,7 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
     }
     wakeOffsets.push_back(wakeEntries.size());
     if (wakeEntries.empty()) {
-      os << "    " << loop << ".commit();\n";
+      os << "    " << loop << "." << commitVerb << "();\n";
       continue;
     }
     std::string wake = "_pyc_commit_wake_" + loop;
@@ -5433,8 +5562,12 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
       os << "}}};\n";
     }
     os << "    " << wake << ".apply(" << loop
-       << ".commit(), _pyc_comb_dirty);\n";
+       << "." << commitVerb << "(), _pyc_comb_dirty);\n";
   }
+  // Cycle-combine: the fused loops commit last, after the memories and the
+  // phased / delay loops have all stepped for this period.
+  if (combineStep)
+    emitFusedCommit();
   for (auto r : regs) {
     std::string key = nt.get(r.getQ()) + "_inst";
     if (!hasMetadataCombFanout(r.getQ(), *schedule, combIndex)) {
@@ -5478,6 +5611,7 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
   }
   if (gateLocalCommit)
     os << "    }\n";
+  if (!combineStep) {   // memories already stepped above; fifo/cdc are gated out
   for (auto fifo : fifos) {
     std::string key = nt.get(fifo.getInReady()) + "_inst";
     std::string changed = "_pyc_commit_changed_" + key;
@@ -5566,6 +5700,7 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
     os << "    const bool " << changed << " = " << key
        << ".tick_commit();\n";
     emitCommitWake(changed, sync.getOut());
+  } // !combineStep
   }
   if (!instInfos.empty()) {
     os << "    // Force re-eval on next eval() only for stateful sub-modules.\n";
@@ -5575,7 +5710,13 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
       }
     }
   }
-	  os << "  }\n\n";
+  if (combineStep) {
+    os << "    eval();\n";
+    os << "  }\n\n";
+  } else {
+    os << "  }\n\n";
+  }
+
 
 	  // Per-cycle surface: eval() (comb), tick_sample() (sequential compute), tick_commit()
 	  // (commit/publish). The comb/tick/commit/transfer/step forwarder aliases

@@ -190,8 +190,17 @@ public:
     dataDirty = false;
   }
 
-  void tick_sample() {
-    const bool posedge = this->rise(this->clk.toBool());
+  void tick_sample() { sample_impl(this->rise(this->clk.toBool())); }
+
+  // Cycle-combine: no clock to look at and no edge to detect. Same latch and
+  // commit as tick_sample() + tick_commit(), with the edge taken as given.
+  change_mask_t step() {
+    sample_impl(true);
+    return tick_commit();
+  }
+
+private:
+  void sample_impl(const bool posedge) {
     for (unsigned k = 0; k < WPorts; ++k) {
       pendingWrite[k] = false;
       if (posedge && wvalid[k]->toBool()) {
@@ -202,6 +211,7 @@ public:
       }
     }
   }
+public:
 
   // True between the edge that staged a write and the commit applying it.
   bool has_pending() const {
