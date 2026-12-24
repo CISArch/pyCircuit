@@ -7,6 +7,7 @@
 
 #include "pyc_bits.hpp"
 #include "pyc_change_scheduler.hpp"
+#include "pyc_clock.hpp"
 
 namespace pyc::cpp {
 
@@ -38,6 +39,8 @@ class BaseLoop {
 public:
   // Caller-supplied clock level: true exactly on a rising edge.
   bool rise(bool clkNow) {
+    if (__builtin_expect(pycStepModeEnabled(), 0))
+      return clkNow;
     const bool isRise = !clkPrev_ && clkNow;
     clkPrev_ = clkNow;
     return isRise;
@@ -807,4 +810,3 @@ private:
 };
 
 }  // namespace pyc::cpp
-

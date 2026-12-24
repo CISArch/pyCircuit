@@ -2777,6 +2777,13 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
   const bool fastEdge = fastClkUnique && !fastClkName.empty();
   if (!fastEdge && !fusedRegLoopIds.empty())
     return f.emitError("tick-fuse loops require a single-clock fast edge");
+  // step() drives the clock itself, so it needs the same single-clock proof
+  // the fused tick relies on: every state element must be on one clock.
+  if (opts.emitStepApi && !fastEdge)
+    return f.emitError(
+        std::string("--cpp-step-api requires every register and delay line "
+                    "to share one clock (found") +
+        (fastClkName.empty() ? " none" : " more than one") + ")");
   if (fastEdge) {
     os << "  bool _pyc_clk_prev = false;\n";
     os << "  bool _pyc_seq_armed = false;\n";
@@ -3207,6 +3214,11 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
   os << "    _pyc_init_runtime_controls();\n";
   if (!fusedRegLoopIds.empty() && !combs.empty())
     os << "    _pyc_fused_register();\n";
+  // Cycle-accurate mode: see pyc_clock.hpp. Set here, after every loop and
+  // memory has been constructed, and again at the top of step(), because the
+  // flag is per-thread and step() may run on a different thread than the ctor.
+  if (opts.emitStepApi)
+    os << "    pyc::cpp::pycSetStepMode(true);\n";
   os << "    #ifdef PYC_ENABLE_CTOR_EVAL\n";
   os << "    eval();\n";
   os << "    #endif\n";
@@ -5129,6 +5141,29 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
     return success();
   };
   if (fastEdge) {
+    // Cycle-accurate mode: step() calls tick_sample() exactly once per period,
+    // with the clock already high, so this is the rising edge by construction.
+    // Emit the rising-edge body straight-line: no clock read, no stored level,
+    // no falling-edge or level branch. The loop objects and the memory
+    // components are switched to step mode (see BaseLoop::setStepMode), so
+    // their own edge checks become "clock is high" as well.
+    if (opts.emitStepApi) {
+      if (!fusedRegLoopIds.empty())
+        os << "    const bool _pyc_fused_rise = true;\n";
+      if (tickEdgeUsed)
+        os << "    const bool _pyc_rise_edge = true;\n"
+              "    const bool _pyc_fall_edge = false;\n";
+      os << "    const bool _pyc_now = true;\n";
+      for (int64_t loopId : phasedRegLoopIds)
+        os << "    " << regLoopName(loopId) << ".compute(_pyc_now);\n";
+      for (int64_t dbk : delayLoopIds)
+        os << "    delay_loop_" << dbk << ".compute(_pyc_now);\n";
+      emitEdgeCall("tick_sample", "    ");
+      if (failed(emitTapUpdates("    ")))
+        return failure();
+      os << "    _pyc_seq_armed = true;\n";
+      os << "    _pyc_commit_needed = true;\n";
+    } else {
     // One edge check for every register on this clock. A falling edge after
     // commit only keeps clkPrev; it does not sample next-state again.
     if (!fusedRegLoopIds.empty())
@@ -5185,6 +5220,7 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
     os << "        _pyc_commit_needed = true;\n";
     os << "      }\n";
     os << "    }\n";
+    }
   } else {
     for (auto r : regs) {
       std::string key = nt.get(r.getQ()) + "_inst";
@@ -5576,6 +5612,34 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
     }
   }
 	  os << "  }\n\n";
+
+	  // Per-cycle entry point (Decision 0027). One step() is one clock period:
+	  // settle comb on the current inputs, take exactly one rising edge, then
+	  // settle comb on the new state. The clock wire is driven here, so the
+	  // caller never toggles it; that is what lets a cycle cost two eval() and
+	  // one sample/commit pair instead of the three eval() and four tick calls
+	  // a caller-driven posedge+negedge sequence needs.
+	  //
+	  // The falling edge is skipped outright: no state element updates on it.
+	  // Its one real job in the caller-driven sequence was to reach tick_sample()
+	  // so the loop stored level (_pyc_clk_prev) followed the wire back down;
+	  // without that, the next rise would compare 1 against 1 and never fire.
+	  // step() resets the stored level directly, which is the same state the
+	  // falling tick_sample() would have left behind, at the cost of one store
+	  // instead of a whole tick pass.
+	  if (opts.emitStepApi) {
+	    os << "  // One call == one clock period (comb, rising edge, comb).\n";
+	    os << "  void step() {\n";
+	    os << "    pyc::cpp::pycSetStepMode(true);\n";
+	    os << "    eval();\n";
+	    os << "    " << fastClkName << " = pyc::cpp::Wire<1>(1);\n";
+	    os << "    tick_sample();\n";
+	    os << "    tick_commit();\n";
+	    os << "    eval();\n";
+	    os << "    " << fastClkName << " = pyc::cpp::Wire<1>(0);\n";
+	    os << "    _pyc_clk_prev = false;\n";
+	    os << "  }\n\n";
+	  }
 
 	  // Per-cycle surface: eval() (comb), tick_sample() (sequential compute), tick_commit()
 	  // (commit/publish). The comb/tick/commit/transfer/step forwarder aliases

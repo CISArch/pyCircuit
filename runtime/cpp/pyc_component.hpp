@@ -3,6 +3,7 @@
 #include <cstdint>
 
 #include "pyc_bits.hpp"
+#include "pyc_clock.hpp"
 
 namespace pyc::cpp {
 
@@ -71,6 +72,8 @@ public:
   // Edge detection for this component's clock domain: the only state is the
   // previous level, which belongs to the component that owns the wire.
   inline bool rise(bool clkNow) {
+    if (__builtin_expect(pycStepModeEnabled(), 0))
+      return clkNow;
     const bool isRise = !clkPrev && clkNow;
     clkPrev = clkNow;
     return isRise;

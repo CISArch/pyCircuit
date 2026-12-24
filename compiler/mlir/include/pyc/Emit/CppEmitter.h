@@ -84,6 +84,11 @@ struct CppEmitterOptions {
   // N >= 2 = fork the independent instances of one stage onto an N-way
   // persistent pool).
   unsigned parallelInstances = 1;
+  // Emit a per-cycle `step()` on the C++ model (Decision 0027: one call =
+  // comb + tick + commit, i.e. exactly one rising edge). 0 keeps the
+  // eval()/tick_sample()/tick_commit() surface only (the event-accurate
+  // default, where the caller drives both clock edges itself).
+  bool emitStepApi = false;
   std::string probePlanPath{};
 };
 
