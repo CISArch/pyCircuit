@@ -71,7 +71,7 @@ PY
 main_dir="${OUT}/main"
 mkdir -p "${main_dir}"
 dirty_cpp="${main_dir}/comb_dirty_scheduler.cpp"
-"${PYCC}" "${INPUT}" --emit=cpp -o "${dirty_cpp}" "${common[@]}"
+"${PYCC}" "${INPUT}" --emit=cpp --no-cpp-step-api -o "${dirty_cpp}" "${common[@]}"
 "${CXX}" -std=c++17 -O0 \
   -I"${main_dir}" -I"${ROOT}/.pycircuit_out/toolchain/install/include" \
   "${DRIVER}" -o "${OUT}/run_dirty"
@@ -106,7 +106,7 @@ fi
 python3 -m pycircuit.cli emit "${STATE_PY}" -o "${OUT}/comb_dirty_state.pyc"
 state_dir="${OUT}/state"
 mkdir -p "${state_dir}"
-"${PYCC}" "${OUT}/comb_dirty_state.pyc" --emit=cpp \
+"${PYCC}" "${OUT}/comb_dirty_state.pyc" --emit=cpp --no-cpp-step-api \
   -o "${state_dir}/comb_dirty_state.cpp" "${common[@]}"
 state_cpp="${state_dir}/comb_dirty_state.cpp"
 if grep -q '_pyc_comb_1_input_0' "${state_cpp}"; then
@@ -135,7 +135,7 @@ python3 -m pycircuit.cli emit "${INSTANCE_PY}" \
   -o "${OUT}/comb_dirty_instance.pyc"
 instance_dir="${OUT}/instance"
 mkdir -p "${instance_dir}"
-"${PYCC}" "${OUT}/comb_dirty_instance.pyc" --emit=cpp \
+"${PYCC}" "${OUT}/comb_dirty_instance.pyc" --emit=cpp --no-cpp-step-api \
   -o "${instance_dir}/comb_dirty_instance.cpp" "${common[@]}"
 instance_cpp="${instance_dir}/comb_dirty_instance.cpp"
 grep -q '_pyc_comb_dirty.markWordUnchecked' "${instance_cpp}"
@@ -149,7 +149,7 @@ python3 -m pycircuit.cli emit "${PRIMITIVES_PY}" \
   -o "${OUT}/comb_dirty_primitives.pyc"
 primitive_dir="${OUT}/primitives"
 mkdir -p "${primitive_dir}"
-"${PYCC}" "${OUT}/comb_dirty_primitives.pyc" --emit=cpp \
+"${PYCC}" "${OUT}/comb_dirty_primitives.pyc" --emit=cpp --no-cpp-step-api \
   -o "${primitive_dir}/comb_dirty_primitives.cpp" "${common[@]}"
 primitive_cpp="${primitive_dir}/comb_dirty_primitives.cpp"
 for required in \
@@ -381,9 +381,9 @@ for name, lines in (("comb_word_dispatch", fixed), ("comb_word_dispatch_topo", t
     with open("%s/%s.mlir" % (out, name), "w", encoding="utf-8") as handle:
         handle.write("\n".join(lines) + "\n")
 PY
-"${PYCC}" "${word_dir}/comb_word_dispatch.mlir" --emit=cpp \
+"${PYCC}" "${word_dir}/comb_word_dispatch.mlir" --emit=cpp --no-cpp-step-api \
   -o "${word_fixed}/comb_word_dispatch.cpp" "${common[@]}"
-"${PYCC}" "${word_dir}/comb_word_dispatch_topo.mlir" --emit=cpp \
+"${PYCC}" "${word_dir}/comb_word_dispatch_topo.mlir" --emit=cpp --no-cpp-step-api \
   -o "${word_topo}/comb_word_dispatch.cpp" "${common[@]}"
 # $1: output dir, $2: FIXED_POINT, $3: label; the rest are extra defines.
 word_run() {

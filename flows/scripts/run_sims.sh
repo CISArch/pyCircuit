@@ -129,6 +129,10 @@ run_case_examples() {
     --logic-depth "${PYC_SIM_LOGIC_DEPTH:-256}"
     --run-verilator
   )
+  # Testbenches with TICK-OBS (phase="pre") checks need the edge-driven C++ model.
+  if grep -q 'phase="pre"' "${tb_src}"; then
+    build_args+=(--cpp-edge-driven)
+  fi
   if [[ -n "${trace_cfg}" ]]; then
     build_args+=(--trace-config "${trace_cfg}")
   fi

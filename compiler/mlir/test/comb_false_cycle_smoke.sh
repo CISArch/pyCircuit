@@ -16,7 +16,7 @@ fi
 rm -rf "${OUT}"
 mkdir -p "${OUT}"
 "${PYCC}" "${ROOT}/compiler/mlir/test/Inputs/comb_false_cycle.mlir" \
-  --emit=cpp --out-dir="${OUT}"
+  --emit=cpp --no-cpp-step-api --out-dir="${OUT}"
 
 grep -q "failed to converge" "${OUT}/FalseCycle.cpp"
 

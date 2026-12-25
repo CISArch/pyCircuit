@@ -32,7 +32,7 @@ require() { grep -qF -- "$1" "$2" || fail "$3"; }
 # instance wake both carry the change mask, and the values still match.
 python3 "${FANOUT}" > "${OUT}/fanout.mlir"
 mkdir -p "${OUT}/fanout"
-"${PYCC}" "${OUT}/fanout.mlir" --emit=cpp --cpp-parallel-instances=2 \
+"${PYCC}" "${OUT}/fanout.mlir" --emit=cpp --no-cpp-step-api --cpp-parallel-instances=2 \
   --cpp-publish-branch-threshold=0 \
   -o "${OUT}/fanout/branchless_poll.cpp"
 cat > "${OUT}/fanout/driver.cpp" <<'CPP'
@@ -87,7 +87,7 @@ int main() {
 }
 CPP
 python3 -m pycircuit.cli emit "${FIFO_PY}" -o "${OUT}/fifo/fifo_loopback.pyc"
-"${PYCC}" "${OUT}/fifo/fifo_loopback.pyc" --emit=cpp -o "${OUT}/fifo/fifo_loopback.cpp"
+"${PYCC}" "${OUT}/fifo/fifo_loopback.pyc" --emit=cpp --no-cpp-step-api -o "${OUT}/fifo/fifo_loopback.cpp"
 "${CXX}" -std=c++17 -O0 -I"${OUT}/fifo" -I"${INC}" "${OUT}/fifo/driver.cpp" \
   -o "${OUT}/run_fifo"
 "${OUT}/run_fifo" > "${OUT}/fifo.out"

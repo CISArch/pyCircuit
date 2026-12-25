@@ -81,6 +81,10 @@ or depth.
 
 **Goal**: Make `TICK-OBS`/`XFER-OBS` real and unify state semantics.
 
+**Update (2026-12-25)**: the default C++ model is clockless and exposes XFER-OBS
+only; TICK-OBS sampling is gated on the Verilog backend or the edge-driven C++
+model (Decision 0113 amendment).
+
 **Gates**
 - Memory litmus tests for tick-read / transfer-write and RDW(old-data) default.
 - Reset/init semantics stable across C++ and Verilog/Verilator.

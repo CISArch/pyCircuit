@@ -49,7 +49,7 @@ trap 'rm -rf "${TMP_DIR}"' EXIT
   --check-prefix=COMB --input-file="${TMP_DIR}/observation-demand-comb.mlir"
 
 "${PYCC}" "${TEST}/observation_demand_comb_module.mlir" \
-  --emit=cpp \
+  --emit=cpp --no-cpp-step-api \
   -o "${TMP_DIR}/observation-demand-comb.hpp" \
   2>"${TMP_DIR}/observation-demand-comb.stderr"
 if grep -qE 'ready_state[[:space:]]*=|ready_alias[[:space:]]*=' \
@@ -88,7 +88,7 @@ python3 "${TEST}/check_state_retime_models.py" \
   --pycc "${PYCC}" --cxx "${CXX:-c++}"
 
 # The model-level eval gate must leave evaluated results unchanged.
-"${PYCC}" "${TEST}/eval_gate_model.mlir" --emit=cpp -o "${TMP_DIR}/eval-gate.hpp"
+"${PYCC}" "${TEST}/eval_gate_model.mlir" --emit=cpp --no-cpp-step-api -o "${TMP_DIR}/eval-gate.hpp"
 grep -q '_pyc_eval_gate_valid' "${TMP_DIR}/eval-gate.hpp"
 grep -q 'const std::uint64_t _pyc_eval_gate_miss = ' "${TMP_DIR}/eval-gate.hpp"
 grep -q '_pyc_eval_gate_miss == 0' "${TMP_DIR}/eval-gate.hpp"

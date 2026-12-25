@@ -193,6 +193,7 @@ def _ensure_built(force: bool = False) -> None:
             str(pyc_compile),
             str(gen_dir / "dodgeball_game.pyc"),
             "--emit=cpp",
+            "--no-cpp-step-api",
             f"--out-dir={gen_dir}",
         ],
         cwd=root,

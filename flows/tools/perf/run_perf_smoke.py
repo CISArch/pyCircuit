@@ -167,6 +167,8 @@ def _run_linx_case(
             str(pyc_compile),
             str(pyc_path),
             "--emit=cpp",
+            # tb_linx_cpu_pyc.cpp drives the clock itself (edge-driven model).
+            "--no-cpp-step-api",
             f"--sim-mode={sim_mode}",
             f"--logic-depth={logic_depth}",
             "--out-dir",

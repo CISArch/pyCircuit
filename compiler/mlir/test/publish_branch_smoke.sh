@@ -34,7 +34,7 @@ reject() { ! grep -qF -- "$1" "$2" || fail "$3"; }
 # branch form for the multi-word mark table while single-mark stays ternary.
 python3 "${FANOUT}" > "${OUT}/fanout.mlir"
 mkdir -p "${OUT}/fanout"
-"${PYCC}" "${OUT}/fanout.mlir" --emit=cpp --cpp-parallel-instances=2 \
+"${PYCC}" "${OUT}/fanout.mlir" --emit=cpp --no-cpp-step-api --cpp-parallel-instances=2 \
   -o "${OUT}/fanout/fanout.cpp"
 cat > "${OUT}/fanout/driver.cpp" <<'CPP'
 #include "fanout.cpp"
@@ -67,7 +67,7 @@ require '_pyc_comb_dirty.markWordUnchecked(_pyc_w, _pyc_m);' "${fanout}" \
   "branch form still masks the fanout mark"
 reject '_pyc_comb_dirty.markWordUnchecked(_pyc_w, _pyc_m & _pyc_ch);' "${fanout}" \
   "threshold model kept the branchless fanout mark"
-"${PYCC}" "${OUT}/fanout.mlir" --emit=cpp --cpp-parallel-instances=2 \
+"${PYCC}" "${OUT}/fanout.mlir" --emit=cpp --no-cpp-step-api --cpp-parallel-instances=2 \
   --cpp-publish-branch-threshold=0 -o "${OUT}/fanout/default.cpp"
 require '_pyc_comb_dirty.markWordUnchecked(_pyc_w, _pyc_m & _pyc_ch);' \
   "${OUT}/fanout/default.cpp" "threshold=0 publish lost its branchless mark"
@@ -78,7 +78,7 @@ reject 'if (pyc_comb_6 != pyc_xor_75) {' "${OUT}/fanout/default.cpp" \
 # and the driver checks changed, unchanged and reset cycles.
 python3 -m pycircuit.cli emit "${STATE_PY}" -o "${OUT}/comb_dirty_state.pyc"
 mkdir -p "${OUT}/state"
-"${PYCC}" "${OUT}/comb_dirty_state.pyc" --emit=cpp \
+"${PYCC}" "${OUT}/comb_dirty_state.pyc" --emit=cpp --no-cpp-step-api \
   -o "${OUT}/state/comb_dirty_state.cpp"
 state_cpp="${OUT}/state/comb_dirty_state.cpp"
 require 'if (pyc_comb_5 != pyc_mux_8) {' "${state_cpp}" \

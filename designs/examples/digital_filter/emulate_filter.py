@@ -12,7 +12,7 @@ Build (from pyCircuit root):
         examples/digital_filter/digital_filter.py \
         -o examples/generated/digital_filter/digital_filter.pyc
     build/bin/pyc-compile examples/generated/digital_filter/digital_filter.pyc \
-        --emit=cpp -o examples/generated/digital_filter/digital_filter_gen.hpp
+        --emit=cpp --no-cpp-step-api -o examples/generated/digital_filter/digital_filter_gen.hpp
     c++ -std=c++17 -O2 -shared -fPIC -I include -I . \
         -o examples/digital_filter/libfilter_sim.dylib \
         examples/digital_filter/filter_capi.cpp

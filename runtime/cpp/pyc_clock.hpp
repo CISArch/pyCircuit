@@ -18,4 +18,12 @@ struct ClockDomain {
 // the class interface stays unchanged for the edge-driven path.
 inline Wire<1> pycNoClock{};
 
+// Cycle-combine models keep eval() private: step() is their whole public
+// surface. A parent still has to settle a child's comb logic from its own
+// eval(), and modules are compiled one at a time, so every generated model
+// befriends this accessor instead of naming its parents.
+struct ChildAccess {
+  template <typename T> static void eval(T &child) { child.eval(); }
+};
+
 } // namespace pyc::cpp

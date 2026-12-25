@@ -1,6 +1,9 @@
 /**
  * regfile_capi.cpp — C API wrapper for the RegisterFile RTL model.
  *
+ * This wrapper drives the clock itself: generate generated/regfile_gen.hpp
+ * with `pycc --emit=cpp --no-cpp-step-api`.
+ *
  * Build (from pyCircuit root):
  *   c++ -std=c++17 -O2 -shared -fPIC -I include \
  *       -o designs/RegisterFile/libregfile_sim.dylib \

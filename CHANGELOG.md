@@ -4,6 +4,14 @@ This project is still in an early prototype stage; APIs and generated outputs ma
 
 ## Unreleased
 
+- **Breaking:** the generated C++ model is now clockless by default. Its public
+  interface is `step()` (one whole clock period); it has no clock port and no
+  `eval()` / `tick_sample()` / `tick_commit()`. Hand-written C++ drivers that use
+  those, and testbenches with `phase="pre"` checks, must opt out with
+  `pycc --no-cpp-step-api` or `pycircuit build --cpp-edge-driven`. The opt-out
+  output is the same as before. `pyc.fifo`, `pyc.async_fifo`, `pyc.cdc_sync` and
+  multi-clock designs require the opt-out. Only the post-commit observation
+  point (XFER-OBS) exists in the default model (Decision 0113 amendment).
 - Replace `pyc.byte_mem` with `pyc.async_mem_nm` (N combinational read ports x M synchronous write ports) and add optional static `init` to `async_mem_nm` / `sync_mem_nm`.
 - C++ emitter: reevaluate fused combinational logic only when an input changes.
   A same-tick dependency schedule marks downstream comb groups dirty, and

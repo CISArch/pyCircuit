@@ -185,12 +185,17 @@ public:
     }
   }
 
+  // Time units one advanceOne() covers. An edge-driven step is one unit (half
+  // a period at halfPeriodSteps=1); a clockless step() is a whole period, so
+  // it covers two and traces keep the same time axis as the other backends.
+  static constexpr std::uint64_t ticksPerStep() { return detail::has_step<Dut>::value ? 2u : 1u; }
+
   void step() {
     advanceOne();
     if (shouldDumpVcd(time_))
       vcd_->dump(time_);
 
-    time_++;
+    time_ += ticksPerStep();
   }
 
   void runSteps(std::uint64_t steps) {
@@ -208,16 +213,16 @@ public:
   void runCycles(std::uint64_t cycles) { runCycles(/*clockIdx=*/0, cycles); }
 
   void runCycles(std::size_t clockIdx, std::uint64_t cycles) {
+    // Clockless model: one step() is one period, so N periods are N calls,
+    // whatever clock (if any) the caller registered.
+    if constexpr (detail::has_step<Dut>::value) {
+      runSteps(cycles);
+      return;
+    }
     if (clockIdx >= clocks_.size())
       return;
     const auto hp = clocks_[clockIdx].half_period_steps;
-    if constexpr (detail::has_step<Dut>::value) {
-      // Clockless model: one step() is one period, so N periods are N
-      // calls -- not 2*hp half-steps. The tb clock only bookkeeps here.
-      runSteps(cycles * hp);
-    } else {
-      runSteps(cycles * 2u * hp);
-    }
+    runSteps(cycles * 2u * hp);
   }
 
   // Fast-path cycle stepping for the common single-clock case:
@@ -268,6 +273,15 @@ public:
       runCyclesAuto(clockIdx, 1);
       return;
     }
+    if constexpr (detail::has_step<Dut>::value) {
+      // Clockless model: there is one observation point, after step() has
+      // committed (XFER-OBS). Every probe is sampled there, whatever phase it
+      // was tagged with.
+      step();
+      trace->writeCombPhase(cycle);
+      trace->writeTickPhase(cycle);
+      trace->writeCommitPhase(cycle);
+    } else {
     if (clockIdx >= clocks_.size()) {
       runCyclesAuto(clockIdx, 1);
       return;
@@ -336,6 +350,7 @@ public:
         vcd_->dump(time_);
       time_++;
     }
+    }
   }
 
   void reset(Wire<1> &rst, std::uint64_t cyclesAsserted = 2, std::uint64_t cyclesDeasserted = 1) {
@@ -389,7 +404,7 @@ private:
   }
   void stepNoDump() {
     advanceOne();
-    time_++;
+    time_ += ticksPerStep();
   }
 
   bool shouldDumpVcd(std::uint64_t step) const {

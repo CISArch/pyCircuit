@@ -64,6 +64,11 @@ struct ext_dct8 {                 // 类名 = [module].name
 运行时每周期 posedge 与 negedge 各调一次 `tick_sample()`/`tick_commit()`，必须自己
 记录上次 clk、只在 0→1 沿推进（`rst` 按同步复位处理）。
 
+默认 C++ 模型（无时钟，父模块只对外提供 `step()`）沿用同一契约：每次 `step()` 内父模块
+先写数据输入，把时钟端口置 1 后依次调 `eval()`、`tick_sample()`、`tick_commit()`，再置 0 后
+调 `tick_sample()`、`tick_commit()`。外接模块的时钟端口必须与父设计使用同一个时钟。
+无时钟端口的外接模块每次 `step()` 调一次三个动词。
+
 ## 仅提供 Verilog
 
 清单没有 `[backends.cpp]`、只有 `[backends.verilog].files` 时，`pycircuit build` 用 Verilator

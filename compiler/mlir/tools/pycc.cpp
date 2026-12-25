@@ -170,9 +170,22 @@ static llvm::cl::opt<unsigned> cppPublishBranchThreshold(
 
 static llvm::cl::opt<bool> cppStepApi(
     "cpp-step-api",
-    llvm::cl::desc("Emit a per-cycle step() on the C++ model: one call = comb + tick + commit, "
-                   "i.e. exactly one rising edge (pyc4.0 Decision 0027). The caller no longer "
-                   "toggles the clock wire; eval()/tick_sample()/tick_commit() stay available"),
+    llvm::cl::desc("Cycle-combine C++ model (default): no clock wire, one step() per whole "
+                   "clock period, rising and falling edge together (pyc4.0 Decision 0027). "
+                  "step() is the only public method besides the data ports. Pass "
+                  "--no-cpp-step-api for the edge-driven model (eval/tick_sample/tick_commit "
+                  "driven by the caller through a clock port)"),
+    llvm::cl::init(true));
+
+// Explicit opt-out. This build does not enable cl::Prefix, so the implicit
+// "--no-<flag>" spelling is not available; declare it instead so the escape
+// hatch is visible in --help and in the gate error messages.
+static llvm::cl::opt<bool> noCppStepApi(
+    "no-cpp-step-api",
+    llvm::cl::desc("Emit the edge-driven C++ model instead of cycle-combine: a clock port, "
+                   "and eval()/tick_sample()/tick_commit() driven by the caller through both "
+                   "edges. For designs the cycle-combine gate rejects (several clocks, "
+                   "fifo / async_fifo / cdc_sync)"),
     llvm::cl::init(false));
 
 static llvm::cl::opt<std::string> cppManifestPath(
@@ -2721,7 +2734,7 @@ int main(int argc, char **argv) {
       cppEmitOpts.probePlanPath = probePlanPath;
       cppEmitOpts.parallelInstances = cppParallelInstances;
       cppEmitOpts.publishBranchThreshold = cppPublishBranchThreshold;
-      cppEmitOpts.emitStepApi = cppStepApi;
+      cppEmitOpts.emitStepApi = cppStepApi && !noCppStepApi;
 
       // Collect direct dependencies per module for header includes.
       llvm::StringMap<llvm::SmallVector<std::string>> deps;
@@ -3083,7 +3096,7 @@ int main(int argc, char **argv) {
     cppEmitOpts.probePlanPath = probePlanPath;
     cppEmitOpts.parallelInstances = cppParallelInstances;
     cppEmitOpts.publishBranchThreshold = cppPublishBranchThreshold;
-    cppEmitOpts.emitStepApi = cppStepApi;
+    cppEmitOpts.emitStepApi = cppStepApi && !noCppStepApi;
     if (failed(pyc::emitCpp(*module, os, cppEmitOpts)))
       return 1;
     if (failed(writeSingleOutputStats()))

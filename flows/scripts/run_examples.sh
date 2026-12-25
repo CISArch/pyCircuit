@@ -648,6 +648,8 @@ module attributes {pyc.top = @top, pyc.frontend.contract = "pycircuit"} {
 }
 MLIR
 
+# Default (cycle-combine, 2026-12-25): the public surface is step() only.
+# eval()/tick_sample()/tick_commit() are private; there is no clock.
 mkdir -p "${m0_phase_dir}/pos_cpp"
 if ! "${PYCC}" "${pos_mlir}" --emit=cpp --cpp-split=module --out-dir "${m0_phase_dir}/pos_cpp" \
     >"${m0_phase_dir}/pos_cpp.stdout" 2>"${m0_phase_dir}/pos_cpp.stderr"; then
@@ -659,26 +661,12 @@ else
     pyc_warn "positive check failed: missing top.hpp for phase API check"
     fail=1
   else
-    # 2026-11-27 contract slimming: the comb/tick/commit/transfer/step
-    # forwarder aliases are gone; the surface is eval()/tick_sample()/tick_commit().
-    if grep -q "void comb();" "${h}"; then
-      pyc_warn "positive check failed: comb() forwarder should be gone"
+    if ! grep -q "void step();" "${h}"; then
+      pyc_warn "positive check failed: missing step() API"
       fail=1
     fi
-    if ! grep -q "void tick_sample();" "${h}"; then
-      pyc_warn "positive check failed: missing tick_sample() API"
-      fail=1
-    fi
-    if grep -q "void commit();" "${h}"; then
-      pyc_warn "positive check failed: commit() forwarder should be gone"
-      fail=1
-    fi
-    if ! grep -q "void tick_commit();" "${h}"; then
-      pyc_warn "positive check failed: missing tick_commit() API"
-      fail=1
-    fi
-    if grep -q "void step();" "${h}"; then
-      pyc_warn "positive check failed: step() forwarder should be gone"
+    if grep -Eq "void (tick_sample|tick_commit|tick|comb|commit)\(\);" "${h}"; then
+      pyc_warn "positive check failed: legacy tick/comb/commit surface is public"
       fail=1
     fi
   fi
@@ -688,20 +676,12 @@ else
     pyc_warn "positive check failed: missing top.cpp for phase API check"
     fail=1
   else
+    if ! grep -q "void top::step() {" "${cpp}"; then
+      pyc_warn "positive check failed: missing real step() body"
+      fail=1
+    fi
     if grep -q "tick_compute" "${cpp}"; then
       pyc_warn "positive check failed: legacy tick_compute name remains"
-      fail=1
-    fi
-    if ! grep -q "void top::tick_sample() {" "${cpp}"; then
-      pyc_warn "positive check failed: missing real tick_sample() body"
-      fail=1
-    fi
-    if ! grep -q "void top::tick_commit() {" "${cpp}"; then
-      pyc_warn "positive check failed: missing real tick_commit() body"
-      fail=1
-    fi
-    if grep -q "void top::comb() { eval(); }" "${cpp}"; then
-      pyc_warn "positive check failed: comb() forwarder should be gone"
       fail=1
     fi
   fi

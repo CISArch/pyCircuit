@@ -29,7 +29,7 @@ mkdir -p "${OUT}/module"
 
 python3 -m pycircuit.cli emit "${DESIGN}" -o "${OUT}/tick_nopoll_instance.pyc"
 
-"${PYCC}" "${OUT}/tick_nopoll_instance.pyc" --emit=cpp \
+"${PYCC}" "${OUT}/tick_nopoll_instance.pyc" --emit=cpp --no-cpp-step-api \
   -o "${OUT}/tick_nopoll_instance.cpp"
 model="${OUT}/tick_nopoll_instance.cpp"
 
@@ -77,7 +77,7 @@ fi
 # Local FIFO dispatch keeps its input poll: a repeated tick at the same clock
 # level must not advance fifo_loopback.
 python3 -m pycircuit.cli emit "${FIFO_DESIGN}" -o "${OUT}/fifo_loopback.pyc"
-"${PYCC}" "${OUT}/fifo_loopback.pyc" --emit=cpp \
+"${PYCC}" "${OUT}/fifo_loopback.pyc" --emit=cpp --no-cpp-step-api \
   -o "${OUT}/fifo_loopback.cpp"
 grep -q '_tick_input_' "${OUT}/fifo_loopback.cpp"
 
@@ -89,14 +89,14 @@ if [[ "${fifo_out}" != "fifo_count=1 after_repeat=1" ]]; then
 fi
 
 # Split emit must produce compilable translation units.
-"${PYCC}" "${OUT}/tick_nopoll_instance.pyc" --emit=cpp \
+"${PYCC}" "${OUT}/tick_nopoll_instance.pyc" --emit=cpp --no-cpp-step-api \
   --out-dir "${OUT}/module" --cpp-split=module
 for cpp in "${OUT}"/module/*.cpp; do
   "${CXX}" "${CC_FLAGS[@]}" -I"${OUT}/module" -I"${INC}" -c "${cpp}" -o /dev/null
 done
 
 # Flattened emit must still work.
-"${PYCC}" "${OUT}/tick_nopoll_instance.pyc" --emit=cpp --flatten \
+"${PYCC}" "${OUT}/tick_nopoll_instance.pyc" --emit=cpp --no-cpp-step-api --flatten \
   -o "${OUT}/flatten.cpp"
 test -s "${OUT}/flatten.cpp"
 

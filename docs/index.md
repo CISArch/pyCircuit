@@ -3,7 +3,7 @@
 pyCircuit is a Python-based hardware construction DSL that compiles to MLIR and
 emits:
 
-- **C++ functional simulation** (module instances become SimObjects with `tick_sample()` / `tick_commit()`)
+- **C++ functional simulation** (clockless by default: one `step()` per clock period; `--cpp-edge-driven` for the `eval()` / `tick_sample()` / `tick_commit()` model)
 - **Verilog** (for RTL integration and Verilator)
 
 pyc4.0 is a hard-break release focused on **ultra-large designs**, scalable DFX,
@@ -16,6 +16,7 @@ and strict IR legality gates.
 - Observation points:
   - **TICK-OBS**: post-tick, pre-transfer
   - **XFER-OBS**: post-transfer
+  - The default C++ model exposes XFER-OBS only; TICK-OBS needs `--cpp-edge-driven` or the Verilog backend.
 - Python control flow is allowed as authoring sugar, but must lower to **static hardware**
   (no residual dynamic control flow in backend IR).
 

@@ -2049,6 +2049,9 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
     std::vector<std::string> inPorts;
     std::vector<std::string> outPorts;
     std::vector<char> clockOnlyIn;
+    // Cycle-combine: the parent has no clock to forward. A pyc child has no
+    // clock port at all; an external one keeps it, and step() pulses it.
+    std::vector<char> parentClockIn;
   };
   std::vector<InstInfo> instInfos;
   instInfos.reserve(instances.size());
@@ -2101,17 +2104,21 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
 
       // An external module runs its own edge handling: no clock-only inference.
       std::vector<char> clockOnlyIn(inst.getNumOperands(), 0);
-      if (callee)
-        for (unsigned i = 0; i < inst.getNumOperands(); ++i)
-          clockOnlyIn[i] =
-              argumentIsClockOnly(callee, i, mod, clockOnlyMemo) ? 1 : 0;
+      std::vector<char> parentClockIn(inst.getNumOperands(), 0);
+      for (unsigned i = 0; i < inst.getNumOperands(); ++i) {
+        parentClockIn[i] = opts.emitStepApi &&
+                           isa<pyc::ClockType>(inst.getOperand(i).getType());
+        clockOnlyIn[i] = parentClockIn[i] ||
+                         (callee && argumentIsClockOnly(callee, i, mod, clockOnlyMemo));
+      }
 
       unsigned idx = static_cast<unsigned>(instInfos.size());
       instIndex.try_emplace(inst.getOperation(), idx);
       instInfos.push_back(InstInfo{inst, callee, ext, std::move(member),
                                    std::move(seg), std::move(childType),
                                    std::move(inPorts), std::move(outPorts),
-                                   std::move(clockOnlyIn)});
+                                   std::move(clockOnlyIn),
+                                   std::move(parentClockIn)});
     }
 
     llvm::DenseMap<Operation *, SeqStateKind> seqMemo{};
@@ -2794,26 +2801,79 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
   // Cycle-combine: there is no clock wire in the model, so every state
   // element must be on the one clock the registers use. That is the same
   // single-clock proof the fused tick relies on, extended to the memories.
-  if (opts.emitStepApi && !fastEdge)
-    return f.emitError(
-        std::string("--cpp-step-api requires every register and delay line "
-                    "to share one clock (found") +
-        (fastClkName.empty() ? " none" : " more than one") + ")");
   if (opts.emitStepApi) {
-    // Memories must sit on that same clock: their step() takes the edge as
-    // given, which is only sound if "once per step()" is once per their
-    // own period. A two-clock primitive (async fifo) can never qualify.
-    for (auto mem : asyncMemNMs)
-      if (nt.get(mem.getClk()) != fastClkName)
-        return mem.emitError("--cpp-step-api requires every memory to be on the "
-                             "register clock");
-    for (auto mem : syncMemNMs)
-      if (nt.get(mem.getClk()) != fastClkName)
-        return mem.emitError("--cpp-step-api requires every memory to be on the "
-                             "register clock");
+    // Cycle-combine gate. Every state element must sit on one clock: a
+    // step() takes the edge as given, which is only sound if "once per
+    // step()" is once per that element's own period.
+    //
+    // A design with no state at all is fine: step() is just eval(); eval();
+    // and there is no clock to speak of, so fastClkName is legitimately
+    // empty. Registers and delay lines (fastEdge above) must agree; the
+    // memories must agree with them -- or with each other, if there are no
+    // registers. Primitives that keep their own edge (fifo, async_fifo,
+    // cdc_sync) have no clockless step(), whether or not anything else in the
+    // module holds state. Sub-instances must be fed that same clock.
     if (!fifos.empty() || !asyncFifos.empty() || !cdcSyncs.empty())
-      return f.emitError("--cpp-step-api does not support fifo / async_fifo / "
-                         "cdc_sync yet: they keep their own clock edge");
+      return f.emitError("cycle-combine (default) does not support fifo / async_fifo / "
+                         "cdc_sync yet: they keep their own clock edge; pass "
+                         "--no-cpp-step-api");
+    const bool noState = regs.empty() && delayLines.empty() && regLoopIds.empty() &&
+                         asyncMemNMs.empty() && syncMemNMs.empty();
+    std::string refClk = fastClkName;
+    if (!noState) {
+      if (refClk.empty() && !syncMemNMs.empty())
+        refClk = nt.get(syncMemNMs.front().getClk());
+      if (refClk.empty() && !asyncMemNMs.empty())
+        refClk = nt.get(asyncMemNMs.front().getClk());
+      if (!fastClkUnique || refClk.empty())
+        return f.emitError(
+            std::string("cycle-combine (default) requires every register, delay line "
+                        "and memory to share one clock") +
+            (fastClkName.empty() && refClk.empty() ? "" : " (found more than one)") +
+            "; pass --no-cpp-step-api for the edge-driven model");
+      for (auto mem : asyncMemNMs)
+        if (nt.get(mem.getClk()) != refClk)
+          return mem.emitError("cycle-combine (default) requires every memory to be on "
+                               "the register clock; pass --no-cpp-step-api for the "
+                               "edge-driven model");
+      for (auto mem : syncMemNMs)
+        if (nt.get(mem.getClk()) != refClk)
+          return mem.emitError("cycle-combine (default) requires every memory to be on "
+                               "the register clock; pass --no-cpp-step-api for the "
+                               "edge-driven model");
+    }
+    // A clock port has no member either, so it may only feed state elements
+    // and sub-instances (through aliases), never be read as a value.
+    llvm::SmallVector<Value> clockValues;
+    for (Value arg : f.getArguments())
+      if (isa<pyc::ClockType>(arg.getType()))
+        clockValues.push_back(arg);
+    while (!clockValues.empty()) {
+      for (OpOperand &use : clockValues.pop_back_val().getUses()) {
+        Operation *user = use.getOwner();
+        if (auto alias = dyn_cast<pyc::AliasOp>(user)) {
+          clockValues.push_back(alias.getResult());
+          continue;
+        }
+        if (isSequentialClockUse(use) || isa<pyc::InstanceOp>(user))
+          continue;
+        return user->emitError("cycle-combine (default) has no clock wire, so a clock "
+                               "cannot be used as a value; pass --no-cpp-step-api");
+      }
+    }
+    for (const InstInfo &ii : instInfos) {
+      pyc::InstanceOp inst = ii.op;
+      for (Value operand : inst.getOperands()) {
+        if (!isa<pyc::ClockType>(operand.getType()))
+          continue;
+        if (refClk.empty())
+          refClk = nt.get(operand);
+        else if (nt.get(operand) != refClk)
+          return inst.emitError("cycle-combine (default) requires sub-instances to share "
+                                "the one clock (found more than one); pass "
+                                "--no-cpp-step-api");
+      }
+    }
   }
   // Clock argument for a state element's constructor. Cycle-combine: the
   // model has no clock wire, so bind the constructor to a placeholder -- the
@@ -3630,8 +3690,13 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
   // Cycle-combine: everything from here on is the model's internals. The
   // public surface is the data ports, the memory handles a driver pokes,
   // the probe / trace registration above, and step() -- nothing else.
-  if (combineStep)
+  if (combineStep) {
+    // A parent settles this module's comb logic from its own eval(). Modules
+    // are compiled one at a time, so a child cannot name its parents; it
+    // befriends the one accessor they all go through. eval() stays private.
+    os << "  friend struct pyc::cpp::ChildAccess;\n";
     os << "private:\n";
+  }
   // eval_comb_pass(): evaluate all combinational ops/assigns.
   //
   // Note: The IR is allowed to have "late" pyc.assign ops (e.g. queue wrappers
@@ -3949,11 +4014,19 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
     os << ") {\n";
     os << "    bool _pyc_inst_changed = false;\n";
     os << "    #ifdef PYC_DISABLE_INSTANCE_EVAL_CACHE\n";
+    auto evalChild = [&](llvm::StringRef indent) {
+      if (opts.emitStepApi && !ii.ext)
+        os << indent << "pyc::cpp::ChildAccess::eval(*" << ii.member << ");\n";
+      else
+        os << indent << ii.member << "->eval();\n";
+    };
     for (unsigned i = 0; i < inst.getNumOperands(); ++i) {
+      if (ii.parentClockIn[i])
+        continue;
       std::string inValue = nt.get(inst.getOperand(i));
       os << "    " << ii.member << "->" << ii.inPorts[i] << " = " << inValue << ";\n";
     }
-    os << "    " << ii.member << "->eval();\n";
+    evalChild("    ");
     os << "    _pyc_inst_changed = true;\n";
     os << "    #else\n";
     std::string changedFlag = ii.member + "_eval_cache_changed";
@@ -3963,7 +4036,7 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
     };
     auto emitClockOnlyAssigns = [&](llvm::StringRef indent) {
       for (unsigned i = 0; i < inst.getNumOperands(); ++i) {
-        if (!clockOnlyIn(i))
+        if (!clockOnlyIn(i) || ii.parentClockIn[i])
           continue;
         os << indent << ii.member << "->" << ii.inPorts[i] << " = "
            << nt.get(inst.getOperand(i)) << ";\n";
@@ -3982,10 +4055,12 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
          << " = true;\n";
       os << "    if (" << changedFlag << ") {\n";
       for (unsigned i = 0; i < inst.getNumOperands(); ++i) {
+        if (ii.parentClockIn[i])
+          continue;
         std::string inValue = nt.get(inst.getOperand(i));
         os << "      " << ii.member << "->" << ii.inPorts[i] << " = " << inValue << ";\n";
       }
-      os << "      " << ii.member << "->eval();\n";
+      evalChild("      ");
       os << "      " << ii.member << "_eval_cache_words = _pyc_inputs;\n";
       os << "    } else {\n";
       emitClockOnlyAssigns("      ");
@@ -4038,7 +4113,7 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
         std::string cacheName = ii.member + "_eval_cache_in_" + std::to_string(i);
         os << "      " << ii.member << "->" << ii.inPorts[i] << " = " << cacheName << ";\n";
       }
-      os << "      " << ii.member << "->eval();\n";
+      evalChild("      ");
       os << "    } else {\n";
       emitClockOnlyAssigns("      ");
       os << "    }\n";
@@ -4061,7 +4136,7 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
         os << "      " << cacheName << " = " << inValue << ";\n";
       }
       emitClockOnlyAssigns("      ");
-      os << "      " << ii.member << "->eval();\n";
+      evalChild("      ");
       os << "    } else {\n";
       emitClockOnlyAssigns("      ");
       os << "    }\n";
@@ -5095,7 +5170,9 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
 
   // Emit chunked submodule tick helpers.
   unsigned subParts = 0;
-  if (!instInfos.empty()) {
+  // Cycle-combine drives children with step() inline; these helpers are the
+  // edge-driven tick_sample/tick_commit forms and are not emitted there.
+  if (!instInfos.empty() && !combineStep) {
     if (parallelInstances) {
       for (unsigned i = 0; i < instInfos.size(); ++i)
         emitTickInstanceMethods(i);
@@ -5122,8 +5199,6 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
   // element is updated in one clockless verb (RegLoop::step,
   // pycSyncMemNM::step, ...) from the single tick below.
   const char *commitVerb = combineStep ? "step" : "commit";
-  if (!instInfos.empty() && combineStep)
-    return f.emitError("--cpp-step-api does not support sub-module instances yet");
   if (!combineStep) {
   os << "  void tick_sample() {\n";
   if (!instInfos.empty()) {
@@ -5408,7 +5483,7 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
   }
   if (fastEdge && !combineStep)
     os << "    _pyc_seq_armed = false;\n";
-  if (!instInfos.empty()) {
+  if (!instInfos.empty() && !combineStep) {
     if (parallelInstances) {
       os << "    // Sub-modules: independent commits, forked.\n";
       os << "    pyc::cpp::ForkJoinPool<" << parallelThreads << ">::instance().run("
@@ -5436,6 +5511,45 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
   // every register still holds the previous period's value, so a memory
   // sees exactly the address / data this period's eval() produced -- the
   // same inputs the edge-driven path latches in tick_sample().
+  // Cycle-combine: sub-instances advance one period here. They go
+  // before any parent register is written, like the memories below, so they
+  // read the comb this period's eval() settled.
+  if (combineStep && !instInfos.empty()) {
+    // A generated pyc child advances with its public step(). Inputs first.
+    // External black boxes keep the documented 3-verb ABI (docs/external-modules.md):
+    // eval(), then tick_sample() + tick_commit(). A clocked one still sees both
+    // edges, as that ABI promises: one full clock pulse per step().
+    for (const InstInfo &ii : instInfos) {
+      auto inst = ii.op;
+      for (unsigned j = 0; j < inst.getNumOperands(); ++j) {
+        if (ii.parentClockIn[j])
+          continue;
+        os << "    " << ii.member << "->" << ii.inPorts[j] << " = "
+           << nt.get(inst.getOperand(j)) << ";\n";
+      }
+      if (ii.ext) {
+        auto setClocks = [&](unsigned level) {
+          for (unsigned j = 0; j < inst.getNumOperands(); ++j)
+            if (ii.parentClockIn[j])
+              os << "    " << ii.member << "->" << ii.inPorts[j] << " = pyc::cpp::Wire<1>("
+                 << level << "u);\n";
+        };
+        auto tick = [&] {
+          os << "    " << ii.member << "->tick_sample();\n";
+          os << "    " << ii.member << "->tick_commit();\n";
+        };
+        setClocks(1u);
+        os << "    " << ii.member << "->eval();\n";
+        tick();
+        if (llvm::is_contained(ii.parentClockIn, char(1))) {
+          setClocks(0u);
+          tick();
+        }
+      } else {
+        os << "    " << ii.member << "->step();\n";
+      }
+    }
+  }
   if (combineStep) {
     for (auto mem : asyncMemNMs) {
       std::string key = asyncMemNMInstName.lookup(mem.getOperation());

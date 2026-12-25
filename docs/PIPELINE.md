@@ -30,6 +30,29 @@ Backend responsibilities:
   - Verilog netlist (`--emit=verilog`)
   - testbench text (for `.pyc` files containing `pyc.tb.payload`)
 
+### C++ model interface
+
+By default the C++ model is clockless ("cycle-combine"): no clock port, and one
+public method, `step()`, which runs one whole clock period. Outputs read after
+`step()` are post-commit values (XFER-OBS). Reset is an ordinary input.
+
+```cpp
+dut.en = pyc::cpp::Wire<1>(1u);
+dut.step();          // one period
+auto v = dut.q;      // post-commit
+```
+
+Registers, delay lines, memories and sub-instance clock inputs must share one
+clock. Sub-modules are driven by their parent. A clocked external module still
+receives a rising and a falling edge per `step()`
+([external-modules.md](external-modules.md)).
+
+`pycc --no-cpp-step-api` (`pycircuit build --cpp-edge-driven`) emits the
+edge-driven model instead: a clock port plus `eval()`, `tick_sample()` and
+`tick_commit()`. It is required for `pyc.fifo`, `pyc.async_fifo`,
+`pyc.cdc_sync`, multi-clock designs, `phase="pre"` testbench checks and C++
+wrappers that drive the clock themselves.
+
 Default backend hierarchy policy:
 - `--hierarchy-policy=strict`
 - `--inline-policy=off` for hierarchy-preserving module builds

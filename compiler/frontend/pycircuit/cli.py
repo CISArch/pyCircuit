@@ -585,13 +585,19 @@ def _render_tb_cpp_sidecar(
     iface: _TopIface,
     t: Tb,
     *,
+    step_model: bool = True,
     trace_plan: TracePlan | None = None,
     schedule_path: Path | None = None,
 ) -> str:
-    has_clocks = bool(t.clocks)
+    # Cycle-combine (step_model): the C++ model has no clock member and one
+    # step() is a whole period, so nothing is wired to the tb clock.
+    # steps_per_cycle below still reads the clock spec for trace windows.
+    has_clocks = bool(t.clocks) and not step_model
     has_reset = t.reset_spec is not None
-    if has_reset and not has_clocks:
+    if has_reset and not has_clocks and not step_model:
         raise SystemExit("tb() with reset requires at least one clock via t.clock(...)")
+    # (cycle-combine: the model has no clock port; tb.reset() advances by
+    # step() and needs no clock registered)
     if trace_plan and trace_plan.enabled_signals:
         raise SystemExit("sidecar C++ TB currently does not support trace-config binary traces; use --tb-schedule-mode=inline")
     if schedule_path is None:
@@ -922,7 +928,17 @@ def _render_tb_cpp_sidecar(
     lines.append(f"    out_dir /= \"tb_{iface.sym}\";\n")
     lines.append("    std::filesystem::create_directories(out_dir);\n")
     lines.append(f"    tb.enableVcd((out_dir / \"tb_{iface.sym}.vcd\").string(), /*top=*/\"tb_{iface.sym}\");\n")
+    # cycle-combine: the clock port has no member in the model (step_model).
+    # Key on the port TYPE, not on t.clocks: a CycleAwareTb declares its clock
+    # on the domain rather than via t.clock().
+    _clock_sns = (
+        {sn for sn, ty in zip(iface.in_names, iface.in_tys) if ty == "!pyc.clock"}
+        if step_model
+        else set()
+    )
     for sn in [*iface.in_names, *iface.out_names]:
+        if sn in _clock_sns:
+            continue
         lines.append(f"    tb.vcdTrace(dut.{sn}, \"{sn}\");\n")
     lines.append("  }\n\n")
 
@@ -970,7 +986,7 @@ def _render_tb_cpp_sidecar(
     lines.append("      if (!checkExpect(dut, schedule.pre_expect_events[pre_expect_idx], \"pre\")) return 1;\n")
     lines.append("      ++pre_expect_idx;\n")
     lines.append("    }\n")
-    if has_clocks:
+    if has_clocks or step_model:
         lines.append("    tb.runCycleAutoTrace(cyc, nullptr);\n")
     else:
         lines.append("    tb.runSteps(1);\n")
@@ -1027,6 +1043,7 @@ def _render_tb_cpp(
     iface: _TopIface,
     t: Tb,
     *,
+    step_model: bool = True,
     trace_plan: TracePlan | None = None,
     schedule_mode: str = "inline",
     schedule_path: Path | None = None,
@@ -1036,16 +1053,22 @@ def _render_tb_cpp(
         return _render_tb_cpp_sidecar(
             iface,
             t,
+            step_model=step_model,
             trace_plan=trace_plan,
             schedule_path=schedule_path,
         )
     if mode != "inline":
         raise SystemExit(f"unsupported C++ TB schedule mode: {schedule_mode!r}")
 
-    has_clocks = bool(t.clocks)
+    # Cycle-combine (step_model): the C++ model has no clock member and one
+    # step() is a whole period, so nothing is wired to the tb clock.
+    # steps_per_cycle below still reads the clock spec for trace windows.
+    has_clocks = bool(t.clocks) and not step_model
     has_reset = t.reset_spec is not None
-    if has_reset and not has_clocks:
+    if has_reset and not has_clocks and not step_model:
         raise SystemExit("tb() with reset requires at least one clock via t.clock(...)")
+    # (cycle-combine: the model has no clock port; tb.reset() advances by
+    # step() and needs no clock registered)
 
     top = _sanitize_id(iface.sym)
     hdr = f"{iface.sym}.hpp"
@@ -1337,10 +1360,20 @@ def _render_tb_cpp(
         lines.append("      bin_trace.reset();\n")
         lines.append("    }\n")
     else:
+        # cycle-combine (step_model): the clock port has no member in the
+        # model, so there is nothing to wire into the trace.
+        # Key on the port TYPE, not on t.clocks: a CycleAwareTb declares its
+        # clock on the domain rather than via t.clock().
+        _clock_sns = (
+            {sn for sn, ty in zip(iface.in_names, iface.in_tys) if ty == "!pyc.clock"}
+            if step_model
+            else set()
+        )
         for sn in [*iface.in_names, *iface.out_names]:
+            if sn in _clock_sns:
+                continue
             lines.append(f"    tb.vcdTrace(dut.{sn}, \"{sn}\");\n")
     lines.append("  }\n\n")
-
     if has_clocks:
         for c in t.clocks:
             dir_, sn, _ = iface.resolve(c.port)
@@ -1376,6 +1409,9 @@ def _render_tb_cpp(
         if begin is not None and end is not None:
             hp = int(t.clocks[0].half_period_steps) if has_clocks else 0
             steps_per_cycle = 1 if not has_clocks else max(1, 2 * hp)
+            if step_model:
+                # One step() is one period, stamped like the two edges it replaces.
+                steps_per_cycle = 2
             lines.append("  // Bounded trace window (cycles are relative to post-reset cycle 0).\n")
             lines.append("  if (trace_cfg_enabled) {\n")
             lines.append("    const std::uint64_t trace_base_steps = tb.timeSteps();\n")
@@ -1428,7 +1464,7 @@ def _render_tb_cpp(
         lines.append("    default: break;\n")
         lines.append("    }\n")
 
-    if has_clocks:
+    if has_clocks or step_model:
         if trace_plan and trace_plan.enabled_signals and trace_plan.window:
             begin = trace_plan.window.begin_cycle
             end = trace_plan.window.end_cycle
@@ -1934,6 +1970,8 @@ def _collect_testbench_payload(
     mod: object,
     iface: _TopIface,
     *,
+    cpp_edge_driven: bool = False,
+    builds_cpp: bool = False,
     trace_plan: TracePlan | None = None,
     tb_probes: TbProbes | None = None,
     tb_schedule_mode: str = "inline",
@@ -1955,6 +1993,16 @@ def _collect_testbench_payload(
         raise SystemExit(f"tb() failed: {e}") from e
     except ProbeError as e:
         raise SystemExit(f"tb() probe access failed: {e}") from e
+    if builds_cpp and not cpp_edge_driven:
+        # A cycle-combine model is observable only after step() commits; a
+        # pre-step check would read the previous cycle's values.
+        pre = [e for e in t.expects if str(getattr(e, "phase", "post")).strip().lower() == "pre"]
+        if pre:
+            raise SystemExit(
+                f'tb() has {len(pre)} expect(..., phase="pre") check(s) (first: port {pre[0].port!r}, '
+                f"cycle {int(pre[0].at)}); the default cycle-combine C++ model cannot observe "
+                "pre-step values. Pass --cpp-edge-driven to build the edge-driven model."
+            )
     payload_obj = testbench_payload_from_tb(
         top_symbol=iface.sym,
         in_raw=list(iface.in_raw),
@@ -1982,6 +2030,7 @@ def _collect_testbench_payload(
     payload["cpp_text"] = _render_tb_cpp(
         iface,
         t,
+        step_model=not cpp_edge_driven,
         trace_plan=trace_plan,
         schedule_mode=tb_schedule_mode,
         schedule_path=tb_runtime_schedule_path,
@@ -2354,6 +2403,10 @@ def _cmd_build(args: argparse.Namespace) -> int:
         "tb_schedule_mode": str(args.tb_schedule_mode),
         "frontend_contract": FRONTEND_CONTRACT,
     }
+    # The C++ model's shape (cycle-combine vs edge-driven) changes every line
+    # of the device code and the testbench: it must be part of the cache key.
+    if args.cpp_edge_driven:
+        build_flags["cpp_edge_driven"] = True
     cpp_build_flags = {
         **build_flags,
         "cpp_pch": bool(args.cpp_pch),
@@ -2454,6 +2507,8 @@ def _cmd_build(args: argparse.Namespace) -> int:
         tb_name, tb_payload_json = _collect_testbench_payload(
             mod,
             iface,
+            cpp_edge_driven=bool(args.cpp_edge_driven),
+            builds_cpp=do_cpp,
             trace_plan=trace_plan,
             tb_probes=tb_probes,
             tb_schedule_mode=str(args.tb_schedule_mode),
@@ -2534,6 +2589,8 @@ def _cmd_build(args: argparse.Namespace) -> int:
             ]
             if args.cpp_pch:
                 cpp_args.append("--cpp-pch")
+            if args.cpp_edge_driven:
+                cpp_args.append("--no-cpp-step-api")
             pycc_jobs.append(
                 (
                     f"cpp:{sym}",
@@ -2972,6 +3029,14 @@ def main(argv: list[str] | None = None) -> int:
         "--cpp-pch",
         action="store_true",
         help="Precompile device module hpp headers in generated CMake build",
+    )
+    build.add_argument(
+        "--cpp-edge-driven",
+        action="store_true",
+        help="Emit the edge-driven C++ model instead of cycle-combine: a clock port, "
+        "eval/tick_sample/tick_commit driven by the caller. Needed for designs the "
+        "cycle-combine gate rejects (several clocks, fifo/async_fifo/cdc_sync) "
+        "and for testbenches with phase=\"pre\" checks",
     )
     build.add_argument(
         "--cpp-shard-max-ast-nodes",
