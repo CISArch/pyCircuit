@@ -177,9 +177,6 @@ static llvm::cl::opt<bool> cppStepApi(
                   "driven by the caller through a clock port)"),
     llvm::cl::init(true));
 
-// Explicit opt-out. This build does not enable cl::Prefix, so the implicit
-// "--no-<flag>" spelling is not available; declare it instead so the escape
-// hatch is visible in --help and in the gate error messages.
 static llvm::cl::opt<bool> noCppStepApi(
     "no-cpp-step-api",
     llvm::cl::desc("Emit the edge-driven C++ model instead of cycle-combine: a clock port, "

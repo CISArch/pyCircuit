@@ -73,8 +73,6 @@ public:
 
   void tick_sample() { sample_impl(this->rise(this->clk.toBool())); }
 
-  // Cycle-combine: no clock to look at and no edge to detect. Same latch and
-  // commit as tick_sample() + tick_commit(), with the edge taken as given.
   change_mask_t step() {
     sample_impl(true);
     return tick_commit();

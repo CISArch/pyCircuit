@@ -1598,10 +1598,6 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
     std::string name = nt.unique(getPortName(f, i, /*isResult=*/false));
     inNames.push_back(name);
     nt.names.try_emplace(arg, name);
-    // Cycle-combine: the model has no clock wire, so a clock-typed port is
-    // not a member at all. Nothing in the generated code reads it (state
-    // advances in step(), unconditionally), and the caller drives only the
-    // data inputs. Edge-driven models keep it: tick_sample() reads it.
     if (!(opts.emitStepApi && isa<pyc::ClockType>(arg.getType())))
       os << "  " << cppType(arg.getType()) << " " << name << "{};\n";
   }
@@ -2049,8 +2045,6 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
     std::vector<std::string> inPorts;
     std::vector<std::string> outPorts;
     std::vector<char> clockOnlyIn;
-    // Cycle-combine: the parent has no clock to forward. A pyc child has no
-    // clock port at all; an external one keeps it, and step() pulses it.
     std::vector<char> parentClockIn;
   };
   std::vector<InstInfo> instInfos;
@@ -2321,8 +2315,6 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
     os << "      if (enabledSig(p)) tb.vcdTrace(sig, p);\n";
 	  os << "    };\n";
 	  for (unsigned i = 0; i < inNames.size(); ++i) {
-	    // A port with no member (the clock in cycle-combine mode) has no
-	    // signal to trace.
 	    if (opts.emitStepApi && isa<pyc::ClockType>(f.getArgument(i).getType()))
 	      continue;
 	    os << "    trace_port(" << inNames[i] << ", " << cppStringLiteral(inCanon[i]) << ");\n";
@@ -2375,8 +2367,6 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
 	  os << "      return p;\n";
 	  os << "    };\n";
 		  for (auto [i, arg] : llvm::enumerate(f.getArguments())) {
-		    // Cycle-combine: a clock-typed port has no member (see the
-		    // member declaration above), so there is nothing to register.
 		    if (opts.emitStepApi && isa<pyc::ClockType>(arg.getType()))
 		      continue;
 		    unsigned w = bitWidth(arg.getType());
@@ -2798,21 +2788,7 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
   const bool fastEdge = fastClkUnique && !fastClkName.empty();
   if (!fastEdge && !fusedRegLoopIds.empty())
     return f.emitError("tick-fuse loops require a single-clock fast edge");
-  // Cycle-combine: there is no clock wire in the model, so every state
-  // element must be on the one clock the registers use. That is the same
-  // single-clock proof the fused tick relies on, extended to the memories.
   if (opts.emitStepApi) {
-    // Cycle-combine gate. Every state element must sit on one clock: a
-    // step() takes the edge as given, which is only sound if "once per
-    // step()" is once per that element's own period.
-    //
-    // A design with no state at all is fine: step() is just eval(); eval();
-    // and there is no clock to speak of, so fastClkName is legitimately
-    // empty. Registers and delay lines (fastEdge above) must agree; the
-    // memories must agree with them -- or with each other, if there are no
-    // registers. Primitives that keep their own edge (fifo, async_fifo,
-    // cdc_sync) have no clockless step(), whether or not anything else in the
-    // module holds state. Sub-instances must be fed that same clock.
     if (!fifos.empty() || !asyncFifos.empty() || !cdcSyncs.empty())
       return f.emitError("cycle-combine (default) does not support fifo / async_fifo / "
                          "cdc_sync yet: they keep their own clock edge; pass "
@@ -2842,8 +2818,6 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
                                "the register clock; pass --no-cpp-step-api for the "
                                "edge-driven model");
     }
-    // A clock port has no member either, so it may only feed state elements
-    // and sub-instances (through aliases), never be read as a value.
     llvm::SmallVector<Value> clockValues;
     for (Value arg : f.getArguments())
       if (isa<pyc::ClockType>(arg.getType()))
@@ -2875,18 +2849,12 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
       }
     }
   }
-  // Clock argument for a state element's constructor. Cycle-combine: the
-  // model has no clock wire, so bind the constructor to a placeholder -- the
-  // element is only ever driven through step(), which never reads it.
   auto clkArg = [&](Value clk) -> std::string {
     if (opts.emitStepApi)
       return "pyc::cpp::pycNoClock";
     return nt.get(clk);
   };
   if (fastEdge && !opts.emitStepApi) {
-    // Edge-driven bookkeeping. None of it exists in cycle-combine mode: with
-    // no clock wire there is no level to remember, nothing is ever "armed"
-    // for a later falling edge, and every commit has work to do.
     os << "  bool _pyc_clk_prev = false;\n";
     os << "  bool _pyc_seq_armed = false;\n";
     os << "  bool _pyc_commit_needed = false;\n";
@@ -3685,15 +3653,8 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
   llvm::SmallVector<Operation *> fullOrdered;
   bool hasFullTopo = topoOrder(/*includePrims=*/true, fullOrdered);
 
-  // Cycle-combine (--cpp-step-api): one clockless step() per period.
   const bool combineStep = opts.emitStepApi;
-  // Cycle-combine: everything from here on is the model's internals. The
-  // public surface is the data ports, the memory handles a driver pokes,
-  // the probe / trace registration above, and step() -- nothing else.
   if (combineStep) {
-    // A parent settles this module's comb logic from its own eval(). Modules
-    // are compiled one at a time, so a child cannot name its parents; it
-    // befriends the one accessor they all go through. eval() stays private.
     os << "  friend struct pyc::cpp::ChildAccess;\n";
     os << "private:\n";
   }
@@ -5170,8 +5131,6 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
 
   // Emit chunked submodule tick helpers.
   unsigned subParts = 0;
-  // Cycle-combine drives children with step() inline; these helpers are the
-  // edge-driven tick_sample/tick_commit forms and are not emitted there.
   if (!instInfos.empty() && !combineStep) {
     if (parallelInstances) {
       for (unsigned i = 0; i < instInfos.size(); ++i)
@@ -5194,10 +5153,6 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
   const bool tickEdgeUsed = usesTickEdge(fifos) || usesTickEdge(asyncMemNMs) ||
                             usesTickEdge(syncMemNMs) ||
                             usesTickEdge(asyncFifos) || usesTickEdge(cdcSyncs);
-  // Cycle-combine: there is no tick_sample(). Nothing in the model looks at
-  // a clock, so there is nothing to sample ahead of a commit: every state
-  // element is updated in one clockless verb (RegLoop::step,
-  // pycSyncMemNM::step, ...) from the single tick below.
   const char *commitVerb = combineStep ? "step" : "commit";
   if (!combineStep) {
   os << "  void tick_sample() {\n";
@@ -5218,7 +5173,7 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
     }
   }
   os << "    // Local sequential primitives.\n";
-  } // !combineStep
+  }
   // Call every edge-driven leaf. arg is the already-classified clock level,
   // so leaves never re-read the clock wire on the fast path.
   auto emitEdgeCall = [&](const char *method, llvm::StringRef indent,
@@ -5268,7 +5223,9 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
     }
     return success();
   };
-  if (!combineStep) {   // ---- edge-driven sampling: not emitted in cycle-combine mode
+  if (!combineStep) {
+  // One edge check for every register on this clock. A falling edge after
+  // commit only keeps clkPrev; it does not sample next-state again.
   if (fastEdge) {
     if (!fusedRegLoopIds.empty())
       os << "    bool _pyc_fused_rise = false;\n";
@@ -5412,18 +5369,13 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
                            os << indent << key << ".tick_sample();\n";
                          });
   }
-  } // !combineStep
-  // Fused-loop commit. Edge-driven: it ran at the end of tick_sample(),
-  // after everything else had sampled. Cycle-combine: it runs inside
-  // tick_commit(), the one tick. A callable, so both can place it.
+  }
   auto emitFusedCommit = [&]() {
     if (!fusedRegLoopIds.empty()) {
       // Single-phase update for fused lanes: runs after every other element
       // sampled its inputs, so no compute stage can observe a fused q early.
       // Commit walks one registered loop table; per-loop marks, gate state and
       // wake fanout live in the loop objects instead of in tick_sample.
-      // Cycle-combine: no rising-edge flag -- this code only runs inside the
-      // tick, which only runs inside step(), so the guard is always true.
       if (!combineStep)
         os << "    if (_pyc_fused_rise) {\n";
       if (combs.empty()) {
@@ -5468,14 +5420,8 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
   if (!combineStep)
     os << "  }\n\n";
 
-  // Cycle-combine: the tick is not a function of its own -- it is the
-  // middle of step(). Open step() here (public: first, since the header
-  // side of this line lands after the private: block above), settle comb,
-  // and let the tick body follow inline.
   if (combineStep) {
     os << "public:\n";
-    os << "  // One call == one whole clock period (comb, state update, comb).\n";
-    os << "  // There is no clock: state advances here, and only here.\n";
     os << "  void step() {\n";
     os << "    eval();\n";
   } else {
@@ -5507,18 +5453,7 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
                                   nt, indent);
   };
 
-  // Cycle-combine: this is the one and only tick. Memories go first, while
-  // every register still holds the previous period's value, so a memory
-  // sees exactly the address / data this period's eval() produced -- the
-  // same inputs the edge-driven path latches in tick_sample().
-  // Cycle-combine: sub-instances advance one period here. They go
-  // before any parent register is written, like the memories below, so they
-  // read the comb this period's eval() settled.
   if (combineStep && !instInfos.empty()) {
-    // A generated pyc child advances with its public step(). Inputs first.
-    // External black boxes keep the documented 3-verb ABI (docs/external-modules.md):
-    // eval(), then tick_sample() + tick_commit(). A clocked one still sees both
-    // edges, as that ABI promises: one full clock pulse per step().
     for (const InstInfo &ii : instInfos) {
       auto inst = ii.op;
       for (unsigned j = 0; j < inst.getNumOperands(); ++j) {
@@ -5678,8 +5613,6 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
     os << "    " << wake << ".apply(" << loop
        << "." << commitVerb << "(), _pyc_comb_dirty);\n";
   }
-  // Cycle-combine: the fused loops commit last, after the memories and the
-  // phased / delay loops have all stepped for this period.
   if (combineStep)
     emitFusedCommit();
   for (auto r : regs) {
@@ -5725,7 +5658,7 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
   }
   if (gateLocalCommit)
     os << "    }\n";
-  if (!combineStep) {   // memories already stepped above; fifo/cdc are gated out
+  if (!combineStep) {
   for (auto fifo : fifos) {
     std::string key = nt.get(fifo.getInReady()) + "_inst";
     std::string changed = "_pyc_commit_changed_" + key;
@@ -5814,7 +5747,7 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
     os << "    const bool " << changed << " = " << key
        << ".tick_commit();\n";
     emitCommitWake(changed, sync.getOut());
-  } // !combineStep
+  }
   }
   if (!instInfos.empty()) {
     os << "    // Force re-eval on next eval() only for stateful sub-modules.\n";

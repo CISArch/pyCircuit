@@ -80,10 +80,6 @@ public:
   bool clkPrev = false;
   bool pending = false;
 
-  // Cycle-combine: there is no clock to look at, so there is no edge to
-  // detect -- the model's step() calls this once per period, by
-  // construction. Same sample-then-commit sequence as tick_sample() followed
-  // by tick_commit(), minus the rise() probe and the stored clock level.
   inline void step() {
     pending = static_cast<Derived *>(this)->sample();
     static_cast<Derived *>(this)->tick_commit();

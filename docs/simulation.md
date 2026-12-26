@@ -70,7 +70,7 @@ class pyc_reg {
 
 默认生成的 C++ 模型没有时钟：`Testbench` 检测到 DUT 提供 `step()` 时，每个周期只调一次
 `dut.step()`（组合求值 → 状态提交 → 组合求值），不翻转时钟。下面描述的是用
-`pycc --no-cpp-step-api`（`pycircuit build --cpp-edge-driven`）生成的沿驱动模型。
+`pycc --no-cpp-step-api` 生成的沿驱动模型。
 
 每个仿真步（half-cycle step）按固定顺序执行，**没有事件队列**：
 

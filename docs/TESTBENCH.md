@@ -9,10 +9,10 @@ Observation points (pyc4.0):
 - `phase="pre"` samples at **TICK-OBS** (after combinational settle, before state commit).
 - `phase="post"` samples at **XFER-OBS** (after state commit).
 
-The default C++ model advances a whole period per `step()` and therefore only
-has XFER-OBS. Building it from a testbench with `phase="pre"` checks is an error.
-Pass `--cpp-edge-driven` to `pycircuit build` to get the edge-driven model, which
-has both points. A Verilator-only build (`--target verilator`) is unaffected.
+The C++ model advances a whole period per `step()` and therefore only has
+XFER-OBS. Building it from a testbench with `phase="pre"` checks is an error.
+TICK-OBS checks are supported by the Verilog testbench: build them with
+`--target verilog` or `--target verilator`.
 
 ## Authoring
 

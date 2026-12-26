@@ -20,8 +20,6 @@ pytestmark = pytest.mark.skipif(
     reason="needs PYCC and PYC_TOOLCHAIN_ROOT",
 )
 
-# Two levels of hierarchy, one module per C++ translation unit: a child cannot
-# name its parents, and no clock port crosses a boundary.
 _HIER = '''
 from pycircuit import Circuit, module
 
@@ -123,9 +121,8 @@ def _rejected(res: subprocess.CompletedProcess[str], needle: str) -> None:
     assert needle in log, log[-2000:]
 
 
-@pytest.mark.parametrize("mode", [[], ["--cpp-edge-driven"]], ids=["default", "edge"])
-def test_hierarchy_builds_and_runs(tmp_path: Path, mode: list[str]) -> None:
-    res = _build(_design(tmp_path, _HIER, _HIER_TB), tmp_path / "out", *mode)
+def test_hierarchy_builds_and_runs(tmp_path: Path) -> None:
+    res = _build(_design(tmp_path, _HIER, _HIER_TB), tmp_path / "out")
     assert res.returncode == 0, (res.stdout + res.stderr)[-2000:]
     _run(tmp_path / "out")
 

@@ -29,10 +29,7 @@ run_case() {
     --target both
     --jobs "${PYC_SIM_JOBS:-4}"
     --logic-depth "${PYC_SIM_LOGIC_DEPTH:-256}"
-    --run-verilator
-    # These cases check TICK-OBS (phase="pre") values, which only the
-    # edge-driven C++ model exposes.
-    --cpp-edge-driven)
+    --run-verilator)
   if [[ -n "${trace_cfg}" ]]; then
     cmd+=(--trace-config "${trace_cfg}")
   fi

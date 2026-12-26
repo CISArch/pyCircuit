@@ -84,10 +84,6 @@ struct CppEmitterOptions {
   // N >= 2 = fork the independent instances of one stage onto an N-way
   // persistent pool).
   unsigned parallelInstances = 1;
-  // Cycle-combine (default): the C++ model has no clock wire and one step()
-  // advances a whole period (Decision 0027: one call = comb + tick + commit).
-  // step() is the only public method besides the data ports. false keeps the
-  // edge-driven model (eval()/tick_sample()/tick_commit(), caller-driven clock).
   bool emitStepApi = true;
   std::string probePlanPath{};
 };

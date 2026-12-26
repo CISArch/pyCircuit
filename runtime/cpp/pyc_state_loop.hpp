@@ -127,18 +127,6 @@ public:
 
   std::size_t size() const { return q_.size(); }
 
-  // Cycle-combine: one call is the whole register update for one clock
-  // period. There is no clock argument and no edge to detect -- step() is
-  // only ever called from the model's own step(), once per period -- so
-  // nothing is latched and nothing is staged through qStore_: every lane goes
-  // straight from its next value (or its reset value) to q, and the lane's
-  // dirty bit is set right there. The per-lane pending bookkeeping that the
-  // two-phase compute()/commit() pair keeps for a possible falling-edge tick
-  // does not exist here, because there is no second tick.
-  //
-  // Same observable result as compute(true) followed by commit(): q holds the
-  // new value, dirty_ has a bit set for every lane whose value changed, and a
-  // write-intent probe bound to a lane sees the same thing.
   std::vector<std::uint64_t> &step() {
     const std::size_t n = q_.size();
     if (n == 0)
@@ -736,11 +724,6 @@ public:
     const std::vector<std::uint64_t> &advanced;
   };
 
-  // Cycle-combine counterpart of compute(true) + commit(): no clock argument,
-  // no edge to detect, and none of the three staging buffers (qNext_ /
-  // sampled_ / pendingReset_ / pending_) that the two-phase pair needs to
-  // carry a sampled-but-uncommitted value across to a later commit. Each lane
-  // reads its control, writes q, and advances its ring in one go.
   CommitResult step() {
     const std::size_t n = lanes_.size();
     zero_words(dirty_);
@@ -751,7 +734,6 @@ public:
       const bool e = lane.en->toBool();
       if (__builtin_expect(!(r | e), 0))
         continue;
-      // What the tail of the ring will hold after this step.
       const std::uint64_t *next = r ? lane.init
           : stages_[i].data() + std::size_t(next_head(i, lane.depth)) * lane.words;
       std::uint64_t *q = lane.q;

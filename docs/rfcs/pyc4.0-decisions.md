@@ -2389,7 +2389,7 @@ one whole period and settles again. The caller cannot stop between the two, so
 
 TICK-OBS stays a defined observation point of the dialect. It is available from
 the Verilog backend and from the edge-driven C++ model
-(`pycc --no-cpp-step-api`, `pycircuit build --cpp-edge-driven`).
+(`pycc --no-cpp-step-api`; `pycircuit build` always emits the clockless model).
 
 The default model accepts designs whose registers, delay lines, memories and
 sub-instance clock inputs share one clock. `pyc.fifo`, `pyc.async_fifo`,

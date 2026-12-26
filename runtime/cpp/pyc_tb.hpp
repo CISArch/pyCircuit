@@ -73,9 +73,6 @@ struct has_tick_negedge : std::false_type {};
 template <typename T>
 struct has_tick_negedge<T, std::void_t<decltype(std::declval<T &>().tick_negedge())>> : std::true_type {};
 
-// Cycle-combine model (pycc --cpp-step-api): one step() is a whole clock
-// period and the model owns no clock wire, so there is nothing for a tb to
-// toggle. Such a model keeps eval() private, which makes has_eval false.
 template <typename T, typename = void>
 struct has_step : std::false_type {};
 
@@ -167,27 +164,28 @@ public:
 
   void clearVcdWindow() { vcd_window_.reset(); }
 
-  // One clock period of the DUT. A clockless model (pycc --cpp-step-api)
-  // advances a whole period per step() and owns no clock, so the tb's clock
-  // wire is not toggled; an edge-driven model gets the comb/tick sequence.
   void advanceOne() {
     if constexpr (detail::has_step<Dut>::value) {
       dut_.step();
     } else {
+      // Drive combinational logic before clock edges.
       detail::maybe_comb(dut_);
+
+      // Toggle all clocks that have an edge on this step.
       for (const auto &c : clocks_) {
         if (c.shouldToggle(time_))
           c.toggle();
       }
+
+      // Sequential update (modules detect posedges internally).
       dut_.tick_sample();
       detail::maybe_tick_commit(dut_);
+
+      // Re-evaluate combinational logic after state updates.
       detail::maybe_comb(dut_);
     }
   }
 
-  // Time units one advanceOne() covers. An edge-driven step is one unit (half
-  // a period at halfPeriodSteps=1); a clockless step() is a whole period, so
-  // it covers two and traces keep the same time axis as the other backends.
   static constexpr std::uint64_t ticksPerStep() { return detail::has_step<Dut>::value ? 2u : 1u; }
 
   void step() {
@@ -213,8 +211,6 @@ public:
   void runCycles(std::uint64_t cycles) { runCycles(/*clockIdx=*/0, cycles); }
 
   void runCycles(std::size_t clockIdx, std::uint64_t cycles) {
-    // Clockless model: one step() is one period, so N periods are N calls,
-    // whatever clock (if any) the caller registered.
     if constexpr (detail::has_step<Dut>::value) {
       runSteps(cycles);
       return;
@@ -274,9 +270,6 @@ public:
       return;
     }
     if constexpr (detail::has_step<Dut>::value) {
-      // Clockless model: there is one observation point, after step() has
-      // committed (XFER-OBS). Every probe is sampled there, whatever phase it
-      // was tagged with.
       step();
       trace->writeCombPhase(cycle);
       trace->writeTickPhase(cycle);

@@ -648,8 +648,6 @@ module attributes {pyc.top = @top, pyc.frontend.contract = "pycircuit"} {
 }
 MLIR
 
-# Default (cycle-combine, 2026-12-25): the public surface is step() only.
-# eval()/tick_sample()/tick_commit() are private; there is no clock.
 mkdir -p "${m0_phase_dir}/pos_cpp"
 if ! "${PYCC}" "${pos_mlir}" --emit=cpp --cpp-split=module --out-dir "${m0_phase_dir}/pos_cpp" \
     >"${m0_phase_dir}/pos_cpp.stdout" 2>"${m0_phase_dir}/pos_cpp.stderr"; then
