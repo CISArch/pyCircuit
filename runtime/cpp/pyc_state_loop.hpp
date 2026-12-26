@@ -127,6 +127,38 @@ public:
 
   std::size_t size() const { return q_.size(); }
 
+  std::vector<std::uint64_t> &step() {
+    const std::size_t n = q_.size();
+    std::fill(dirty_.begin(), dirty_.end(), std::uint64_t{0});
+    if (n == 0)
+      return dirty_;
+    const bool r = rst_->toBool();
+    const bool go = r | en_->toBool();
+    mark_pending(go ? 1 : 0);
+    if (!go)
+      return dirty_;
+    const std::uint64_t *const *const srcs = r ? init_.data() : d_.data();
+    std::uint64_t *const *const qp = q_.data();
+    const unsigned *const words = words_.data();
+    for (std::size_t i = 0; i < n; ++i) {
+      const std::uint64_t *src = srcs[i];
+      std::uint64_t *q = qp[i];
+      bool changed = false;
+      if (words[i] == 1) {
+        changed = q[0] != src[0];
+        q[0] = src[0];
+      } else {
+        for (unsigned w = 0; w < words[i]; ++w) {
+          changed |= q[w] != src[w];
+          q[w] = src[w];
+        }
+      }
+      if (changed)
+        mark_bit(dirty_.data(), i);
+    }
+    return dirty_;
+  }
+
   // Called on every tick, so the stored level never goes stale even when a
   // falling tick has no uncommitted sample to drop.
   void compute(bool clkNow) {
@@ -694,6 +726,42 @@ public:
     const std::vector<std::uint64_t> &advanced;
   };
 
+  CommitResult step() {
+    const std::size_t n = lanes_.size();
+    zero_words(dirty_);
+    zero_words(advanced_);
+    for (std::size_t i = 0; i < n; ++i) {
+      const Lane &lane = lanes_[i];
+      const bool r = lane.rst->toBool();
+      const bool e = lane.en->toBool();
+      if (__builtin_expect(!(r | e), 0))
+        continue;
+      const std::uint64_t *next = r ? lane.init
+          : stages_[i].data() + std::size_t(next_head(i, lane.depth)) * lane.words;
+      std::uint64_t *q = lane.q;
+      bool changed = false;
+      for (unsigned w = 0; w < lane.words; ++w) {
+        changed |= q[w] != next[w];
+        q[w] = next[w];
+      }
+      if (r) {
+        for (unsigned s = 0; s < lane.depth; ++s)
+          for (unsigned w = 0; w < lane.words; ++w)
+            stages_[i][std::size_t(s) * lane.words + w] = lane.init[w];
+        head_[i] = 0;
+      } else {
+        std::uint64_t *stage = stages_[i].data() + std::size_t(head_[i]) * lane.words;
+        for (unsigned w = 0; w < lane.words; ++w)
+          stage[w] = lane.d[w];
+        head_[i] = next_head(i, lane.depth);
+      }
+      mark_bit(advanced_.data(), i);
+      if (changed)
+        mark_bit(dirty_.data(), i);
+    }
+    return CommitResult{dirty_, advanced_};
+  }
+
   CommitResult commit() {
     const std::size_t n = lanes_.size();
     zero_words(dirty_);
@@ -807,4 +875,3 @@ private:
 };
 
 }  // namespace pyc::cpp
-

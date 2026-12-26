@@ -18,7 +18,7 @@ struct SimContext {
     pyc::gen::digital_filter dut{};
     pyc::cpp::Testbench<pyc::gen::digital_filter> tb;
     uint64_t cycle = 0;
-    SimContext() : tb(dut) { tb.addClock(dut.clk, 1); }
+    SimContext() : tb(dut) {}
 };
 
 extern "C" {
@@ -28,7 +28,6 @@ void        fir_destroy(SimContext* c)         { delete c; }
 
 void fir_reset(SimContext* c, uint64_t n) {
     c->tb.reset(c->dut.rst, n, 1);
-    c->dut.eval();
     c->cycle = 0;
 }
 

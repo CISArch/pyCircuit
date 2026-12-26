@@ -79,6 +79,8 @@ public:
   Wire<1> &clk;
   bool clkPrev = false;
   bool pending = false;
+
+  inline void step_sample() { pending = static_cast<Derived *>(this)->sample(); }
 };
 
 } // namespace pyc::cpp

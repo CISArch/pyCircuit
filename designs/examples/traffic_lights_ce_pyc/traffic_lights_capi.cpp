@@ -21,9 +21,7 @@ struct SimContext {
     pyc::cpp::Testbench<pyc::gen::traffic_lights_ce_pyc> tb;
     uint64_t cycle = 0;
 
-    SimContext() : tb(dut) {
-        tb.addClock(dut.clk, /*halfPeriodSteps=*/1);
-    }
+    SimContext() : tb(dut) {}
 };
 
 extern "C" {
@@ -38,7 +36,6 @@ void tl_destroy(SimContext* ctx) {
 
 void tl_reset(SimContext* ctx, uint64_t cycles) {
     ctx->tb.reset(ctx->dut.rst, /*cyclesAsserted=*/cycles, /*cyclesDeasserted=*/1);
-    ctx->dut.eval();
     ctx->cycle = 0;
 }
 

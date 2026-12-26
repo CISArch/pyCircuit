@@ -71,8 +71,15 @@ public:
     return h;
   }
 
-  void tick_sample() {
-    const bool posedge = this->rise(this->clk.toBool());
+  void tick_sample() { sample_impl(this->rise(this->clk.toBool())); }
+
+  change_mask_t step() {
+    sample_impl(true);
+    return tick_commit();
+  }
+
+private:
+  void sample_impl(const bool posedge) {
     for (unsigned k = 0; k < WPorts; ++k) {
       pendingWrite[k] = false;
       if (posedge && wvalid[k]->toBool()) {
@@ -106,6 +113,7 @@ public:
       rdataNext[i] = v;
     }
   }
+public:
 
   // True between the edge that staged a write or a read and the commit
   // applying it.

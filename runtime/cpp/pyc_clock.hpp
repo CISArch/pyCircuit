@@ -1,5 +1,7 @@
 #pragma once
 
+#include "pyc_bits.hpp"
+
 namespace pyc::cpp {
 
 struct ClockDomain {
@@ -7,5 +9,10 @@ struct ClockDomain {
   bool rst = false;
 };
 
-} // namespace pyc::cpp
+inline Wire<1> pycNoClock{};
 
+struct ChildAccess {
+  template <typename T> static void eval(T &child) { child.eval(); }
+};
+
+} // namespace pyc::cpp
