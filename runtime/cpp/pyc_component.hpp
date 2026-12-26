@@ -80,10 +80,7 @@ public:
   bool clkPrev = false;
   bool pending = false;
 
-  inline void step() {
-    pending = static_cast<Derived *>(this)->sample();
-    static_cast<Derived *>(this)->tick_commit();
-  }
+  inline void step_sample() { pending = static_cast<Derived *>(this)->sample(); }
 };
 
 } // namespace pyc::cpp

@@ -25,9 +25,7 @@ struct SimContext {
     pyc::cpp::Testbench<pyc::gen::digital_clock> tb;
     uint64_t cycle = 0;
 
-    SimContext() : tb(dut) {
-        tb.addClock(dut.clk, /*halfPeriodSteps=*/1);
-    }
+    SimContext() : tb(dut) {}
 };
 
 // ── C API ──────────────────────────────────────────────────────
@@ -43,7 +41,6 @@ void dc_destroy(SimContext* ctx) {
 
 void dc_reset(SimContext* ctx, uint64_t cycles) {
     ctx->tb.reset(ctx->dut.rst, /*cyclesAsserted=*/cycles, /*cyclesDeasserted=*/1);
-    ctx->dut.eval();
     ctx->cycle = 0;
 }
 

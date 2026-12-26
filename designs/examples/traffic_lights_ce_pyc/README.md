@@ -57,7 +57,7 @@ PYC_TL_CLK_FREQ=1000 PYTHONPATH=python python3 -m pycircuit.cli emit \
   --emit=verilog --out-dir=examples/generated/traffic_lights_ce_pyc
 
 ./build/bin/pyc-compile /tmp/traffic_lights_ce_pyc.pyc \
-  --emit=cpp --no-cpp-step-api --out-dir=examples/generated/traffic_lights_ce_pyc
+  --emit=cpp --out-dir=examples/generated/traffic_lights_ce_pyc
 
 c++ -std=c++17 -O2 -shared -fPIC -I include -I . \
   -o examples/traffic_lights_ce_pyc/libtraffic_lights_sim.dylib \

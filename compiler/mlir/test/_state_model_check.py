@@ -36,7 +36,7 @@ def emit(
     pycc: Path, source: Path, output: Path, *extra: str
 ) -> dict[str, object]:
     run([
-        str(pycc), str(source), "--emit=cpp", "--no-cpp-step-api", *extra,
+        str(pycc), str(source), "--emit=cpp", *extra,
         "-o", str(output),
     ])
     return json.loads(Path(f"{output}.stats.json").read_text(encoding="utf-8"))

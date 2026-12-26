@@ -129,10 +129,12 @@ public:
 
   std::vector<std::uint64_t> &step() {
     const std::size_t n = q_.size();
+    std::fill(dirty_.begin(), dirty_.end(), std::uint64_t{0});
     if (n == 0)
       return dirty_;
     const bool r = rst_->toBool();
     const bool go = r | en_->toBool();
+    mark_pending(go ? 1 : 0);
     if (!go)
       return dirty_;
     const std::uint64_t *const *const srcs = r ? init_.data() : d_.data();

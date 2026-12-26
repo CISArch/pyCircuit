@@ -74,7 +74,7 @@ PYTHONPATH=python:. python -m pycircuit.cli emit \
     examples/fmac/bf16_fmac.py \
     -o examples/generated/fmac/bf16_fmac.pyc
 build/bin/pyc-compile examples/generated/fmac/bf16_fmac.pyc \
-    --emit=cpp --no-cpp-step-api -o examples/generated/fmac/bf16_fmac_gen.hpp
+    --emit=cpp -o examples/generated/fmac/bf16_fmac_gen.hpp
 
 # 2. Build shared library
 c++ -std=c++17 -O2 -shared -fPIC -I include -I . \

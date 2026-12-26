@@ -228,7 +228,7 @@ if [[ "${need_regen}" -ne 0 ]]; then
 
   rm -rf "${CPP_OUT_DIR}"
   mkdir -p "${CPP_OUT_DIR}"
-  compile_cmd=("${PYCC}" "${PYC_PATH}" --emit=cpp --no-cpp-step-api --out-dir="${CPP_OUT_DIR}")
+  compile_cmd=("${PYCC}" "${PYC_PATH}" --emit=cpp --out-dir="${CPP_OUT_DIR}")
   if [[ "${PYC_SUPPORTS_SIM_MODE}" -ne 0 ]]; then
     compile_cmd+=("--sim-mode=${SIM_MODE}")
   fi

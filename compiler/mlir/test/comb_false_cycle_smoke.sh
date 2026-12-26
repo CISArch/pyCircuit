@@ -16,7 +16,7 @@ fi
 rm -rf "${OUT}"
 mkdir -p "${OUT}"
 "${PYCC}" "${ROOT}/compiler/mlir/test/Inputs/comb_false_cycle.mlir" \
-  --emit=cpp --no-cpp-step-api --out-dir="${OUT}"
+  --emit=cpp --out-dir="${OUT}"
 
 grep -q "failed to converge" "${OUT}/FalseCycle.cpp"
 
@@ -26,7 +26,7 @@ cat > "${OUT}/main.cpp" <<'EOF'
 int main() {
   pyc::gen::FalseCycle dut;
   dut.a = pyc::cpp::Wire<1>({1});
-  dut.eval();
+  dut.step();
   if (dut.o.toBool())
     return 0;
   std::printf("fail: stale output after one eval()\n");

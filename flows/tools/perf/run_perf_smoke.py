@@ -167,7 +167,6 @@ def _run_linx_case(
             str(pyc_compile),
             str(pyc_path),
             "--emit=cpp",
-            "--no-cpp-step-api",
             f"--sim-mode={sim_mode}",
             f"--logic-depth={logic_depth}",
             "--out-dir",

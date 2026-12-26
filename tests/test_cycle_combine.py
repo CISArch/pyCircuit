@@ -130,7 +130,7 @@ def test_hierarchy_builds_and_runs(tmp_path: Path) -> None:
 def test_second_clock_across_instances_is_rejected(tmp_path: Path) -> None:
     tb = _design(tmp_path, _TWO_CLOCKS_ACROSS_INSTANCES,
                  '\n    t.clock("clk_a")\n    t.clock("clk_b")\n    t.timeout(8)\n    t.finish(at=2)\n')
-    _rejected(_build(tb, tmp_path / "out"), "share the one clock")
+    _rejected(_build(tb, tmp_path / "out"), "sub-instances must share")
 
 
 def test_clock_used_as_a_value_is_rejected(tmp_path: Path) -> None:
@@ -146,7 +146,7 @@ def test_clock_used_as_a_value_is_rejected(tmp_path: Path) -> None:
     ("example", "needle"),
     [
         ("fifo_loopback", "does not support fifo"),
-        ("multiclock_regs", "share one clock"),
+        ("multiclock_regs", "every register, delay line and memory must share it"),
         ("obs_points", 'phase="pre"'),
     ],
 )

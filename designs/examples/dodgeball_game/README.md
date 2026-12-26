@@ -49,7 +49,7 @@ PYTHONPATH=python:. python3 -m pycircuit.cli emit \
   -o examples/generated/dodgeball_game/dodgeball_game.pyc
 
 ./build/bin/pyc-compile examples/generated/dodgeball_game/dodgeball_game.pyc \
-  --emit=cpp --no-cpp-step-api --out-dir=examples/generated/dodgeball_game
+  --emit=cpp --out-dir=examples/generated/dodgeball_game
 
 c++ -std=c++17 -O2 -shared -fPIC -I include -I . \
   -o examples/dodgeball_game/libdodgeball_sim.dylib \

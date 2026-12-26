@@ -13,7 +13,7 @@
 pyCircuit is a Python-based hardware construction DSL that compiles Python
 modules to an MLIR hardware dialect and emits:
 
-- **C++ functional simulation** (clockless: one `step()` per clock period; `pycc --no-cpp-step-api` for the `eval()` / `tick_sample()` / `tick_commit()` model)
+- **C++ functional simulation** (clockless: one `step()` per clock period)
 - **Verilog** (RTL integration + Verilator)
 
 pyc4.0 is a hard-break release focused on **ultra-large designs**, scalable DFX,

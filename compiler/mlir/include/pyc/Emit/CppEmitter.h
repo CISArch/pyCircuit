@@ -84,7 +84,6 @@ struct CppEmitterOptions {
   // N >= 2 = fork the independent instances of one stage onto an N-way
   // persistent pool).
   unsigned parallelInstances = 1;
-  bool emitStepApi = true;
   std::string probePlanPath{};
 };
 

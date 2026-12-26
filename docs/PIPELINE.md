@@ -47,12 +47,10 @@ clock. Sub-modules are driven by their parent. A clocked external module still
 receives a rising and a falling edge per `step()`
 ([external-modules.md](external-modules.md)).
 
-`pycc --no-cpp-step-api` emits the edge-driven model instead: a clock port plus
-`eval()`, `tick_sample()` and `tick_commit()`. It is required for `pyc.fifo`,
-`pyc.async_fifo`, `pyc.cdc_sync`, multi-clock designs and C++ wrappers that
-drive the clock themselves. `pycircuit build` always emits the clockless model
-and has no opt-out; designs the gate rejects must be compiled with `pycc
---no-cpp-step-api` directly.
+This is the only C++ model `pycc` emits. `pyc.fifo`, `pyc.async_fifo`,
+`pyc.cdc_sync` and multi-clock designs are compile errors; build them for
+Verilog. A hand-written C++ driver calls `step()` (directly or through
+`pyc::cpp::Testbench`, which does so on its own for this model).
 
 Default backend hierarchy policy:
 - `--hierarchy-policy=strict`

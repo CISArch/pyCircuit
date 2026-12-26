@@ -168,23 +168,6 @@ static llvm::cl::opt<unsigned> cppPublishBranchThreshold(
     llvm::cl::desc("Emit a conditional-branch comb result publish when the result has at least this many marks (0 = always branchless; default 2)"),
     llvm::cl::init(2));
 
-static llvm::cl::opt<bool> cppStepApi(
-    "cpp-step-api",
-    llvm::cl::desc("Cycle-combine C++ model (default): no clock wire, one step() per whole "
-                   "clock period, rising and falling edge together (pyc4.0 Decision 0027). "
-                  "step() is the only public method besides the data ports. Pass "
-                  "--no-cpp-step-api for the edge-driven model (eval/tick_sample/tick_commit "
-                  "driven by the caller through a clock port)"),
-    llvm::cl::init(true));
-
-static llvm::cl::opt<bool> noCppStepApi(
-    "no-cpp-step-api",
-    llvm::cl::desc("Emit the edge-driven C++ model instead of cycle-combine: a clock port, "
-                   "and eval()/tick_sample()/tick_commit() driven by the caller through both "
-                   "edges. For designs the cycle-combine gate rejects (several clocks, "
-                   "fifo / async_fifo / cdc_sync)"),
-    llvm::cl::init(false));
-
 static llvm::cl::opt<std::string> cppManifestPath(
     "cpp-manifest",
     llvm::cl::desc("C++ compile manifest path (default: <out-dir>/cpp_compile_manifest.json)"),
@@ -2731,7 +2714,6 @@ int main(int argc, char **argv) {
       cppEmitOpts.probePlanPath = probePlanPath;
       cppEmitOpts.parallelInstances = cppParallelInstances;
       cppEmitOpts.publishBranchThreshold = cppPublishBranchThreshold;
-      cppEmitOpts.emitStepApi = cppStepApi && !noCppStepApi;
 
       // Collect direct dependencies per module for header includes.
       llvm::StringMap<llvm::SmallVector<std::string>> deps;
@@ -3093,7 +3075,6 @@ int main(int argc, char **argv) {
     cppEmitOpts.probePlanPath = probePlanPath;
     cppEmitOpts.parallelInstances = cppParallelInstances;
     cppEmitOpts.publishBranchThreshold = cppPublishBranchThreshold;
-    cppEmitOpts.emitStepApi = cppStepApi && !noCppStepApi;
     if (failed(pyc::emitCpp(*module, os, cppEmitOpts)))
       return 1;
     if (failed(writeSingleOutputStats()))

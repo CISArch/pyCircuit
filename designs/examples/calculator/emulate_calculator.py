@@ -11,7 +11,7 @@ Build (from pyCircuit root):
         designs/examples/calculator/calculator.py \
         -o .pycircuit_out/examples/calculator/calculator.pyc
     build/bin/pycc .pycircuit_out/examples/calculator/calculator.pyc \
-        --emit=cpp --no-cpp-step-api -o .pycircuit_out/examples/calculator/calculator_gen.hpp
+        --emit=cpp -o .pycircuit_out/examples/calculator/calculator_gen.hpp
     c++ -std=c++17 -O2 -shared -fPIC -I runtime -I . \
         -o designs/examples/calculator/libcalculator_sim.dylib \
         designs/examples/calculator/calculator_capi.cpp

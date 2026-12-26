@@ -53,7 +53,7 @@ PYTHONPATH=python:. python -m pycircuit.cli emit \
     examples/digital_filter/digital_filter.py \
     -o examples/generated/digital_filter/digital_filter.pyc
 build/bin/pyc-compile examples/generated/digital_filter/digital_filter.pyc \
-    --emit=cpp --no-cpp-step-api -o examples/generated/digital_filter/digital_filter_gen.hpp
+    --emit=cpp -o examples/generated/digital_filter/digital_filter_gen.hpp
 
 # 2. Build shared library
 c++ -std=c++17 -O2 -shared -fPIC -I include -I . \

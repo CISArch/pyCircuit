@@ -35,7 +35,7 @@ trap 'rm -rf "${TMP_DIR}"' EXIT
 "${FILECHECK_BIN}" "${TEST}/merge_reg_copies.mlir" \
   --input-file="${TMP_DIR}/merged.mlir"
 
-"${PYCC}" "${TEST}/merge_reg_copies_model.mlir" --emit=cpp --no-cpp-step-api \
+"${PYCC}" "${TEST}/merge_reg_copies_model.mlir" --emit=cpp \
   -o "${TMP_DIR}/model.hpp"
 "${CXX}" -std=c++17 -O2 -I"${ROOT}/runtime" \
   -DMODEL_HEADER="\"${TMP_DIR}/model.hpp\"" \
