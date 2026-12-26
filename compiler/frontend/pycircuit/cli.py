@@ -511,6 +511,9 @@ class _TopIface:
             all_names.append(base if n == 1 else f"{base}_{n}")
         self.in_names = all_names[: len(self.in_raw)]
         self.out_names = all_names[len(self.in_raw) :]
+        self.cpp_member_names = [
+            sn for sn, ty in zip(self.in_names, self.in_tys) if ty != "!pyc.clock"
+        ] + self.out_names
 
         self._by_raw: dict[str, tuple[str, str, str]] = {}
         for rn, sn, ty in zip(self.in_raw, self.in_names, self.in_tys):
@@ -915,10 +918,7 @@ def _render_tb_cpp_sidecar(
     lines.append(f"    out_dir /= \"tb_{iface.sym}\";\n")
     lines.append("    std::filesystem::create_directories(out_dir);\n")
     lines.append(f"    tb.enableVcd((out_dir / \"tb_{iface.sym}.vcd\").string(), /*top=*/\"tb_{iface.sym}\");\n")
-    _clock_sns = {sn for sn, ty in zip(iface.in_names, iface.in_tys) if ty == "!pyc.clock"}
-    for sn in [*iface.in_names, *iface.out_names]:
-        if sn in _clock_sns:
-            continue
+    for sn in iface.cpp_member_names:
         lines.append(f"    tb.vcdTrace(dut.{sn}, \"{sn}\");\n")
     lines.append("  }\n\n")
 
@@ -1312,10 +1312,7 @@ def _render_tb_cpp(
         lines.append("      bin_trace.reset();\n")
         lines.append("    }\n")
     else:
-        _clock_sns = {sn for sn, ty in zip(iface.in_names, iface.in_tys) if ty == "!pyc.clock"}
-        for sn in [*iface.in_names, *iface.out_names]:
-            if sn in _clock_sns:
-                continue
+        for sn in iface.cpp_member_names:
             lines.append(f"    tb.vcdTrace(dut.{sn}, \"{sn}\");\n")
     lines.append("  }\n\n")
     if has_reset:
