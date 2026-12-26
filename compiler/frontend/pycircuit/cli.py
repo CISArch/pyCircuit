@@ -511,9 +511,6 @@ class _TopIface:
             all_names.append(base if n == 1 else f"{base}_{n}")
         self.in_names = all_names[: len(self.in_raw)]
         self.out_names = all_names[len(self.in_raw) :]
-        self.cpp_member_names = [
-            sn for sn, ty in zip(self.in_names, self.in_tys) if ty != "!pyc.clock"
-        ] + self.out_names
 
         self._by_raw: dict[str, tuple[str, str, str]] = {}
         for rn, sn, ty in zip(self.in_raw, self.in_names, self.in_tys):
@@ -526,6 +523,15 @@ class _TopIface:
         if r not in self._by_raw:
             raise SystemExit(f"unknown DUT port referenced by TB: {r!r}")
         return self._by_raw[r]
+
+    def without_clock(self) -> _TopIface:
+        return _TopIface(
+            sym=self.sym,
+            in_raw=[r for r, ty in zip(self.in_raw, self.in_tys) if ty != "!pyc.clock"],
+            in_tys=[ty for ty in self.in_tys if ty != "!pyc.clock"],
+            out_raw=list(self.out_raw),
+            out_tys=list(self.out_tys),
+        )
 
 
 def _top_iface(design: Module | Design) -> _TopIface:
@@ -918,7 +924,7 @@ def _render_tb_cpp_sidecar(
     lines.append(f"    out_dir /= \"tb_{iface.sym}\";\n")
     lines.append("    std::filesystem::create_directories(out_dir);\n")
     lines.append(f"    tb.enableVcd((out_dir / \"tb_{iface.sym}.vcd\").string(), /*top=*/\"tb_{iface.sym}\");\n")
-    for sn in iface.cpp_member_names:
+    for sn in [*iface.in_names, *iface.out_names]:
         lines.append(f"    tb.vcdTrace(dut.{sn}, \"{sn}\");\n")
     lines.append("  }\n\n")
 
@@ -1312,7 +1318,7 @@ def _render_tb_cpp(
         lines.append("      bin_trace.reset();\n")
         lines.append("    }\n")
     else:
-        for sn in iface.cpp_member_names:
+        for sn in [*iface.in_names, *iface.out_names]:
             lines.append(f"    tb.vcdTrace(dut.{sn}, \"{sn}\");\n")
     lines.append("  }\n\n")
     if has_reset:
@@ -1935,7 +1941,7 @@ def _collect_testbench_payload(
     if trace_plan is not None:
         payload["trace_plan"] = trace_plan.as_dict()
     payload["cpp_text"] = _render_tb_cpp(
-        iface,
+        iface.without_clock(),
         t,
         trace_plan=trace_plan,
         schedule_mode=tb_schedule_mode,
