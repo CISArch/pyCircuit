@@ -202,7 +202,7 @@ def tb_alu_add(t: Tb):
     tb.drive("in_valid", 1)
 
     # Cycle 3: expect result (combinational)
-    tb.expect("result", 0x0000_0000_0000_0008, phase="pre")
+    tb.expect("result", 0x0000_0000_0000_0008)
 
     tb.next()
     tb.drive("in_valid", 0)

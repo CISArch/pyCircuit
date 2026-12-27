@@ -2326,12 +2326,11 @@ class CycleAwareTb:
         port: str,
         value: "int | bool | list[int] | tuple[int, ...]",
         *,
-        phase: str = "post",
         msg: str | None = None,
     ) -> None:
         """Check *port* at the current cycle.  See :meth:`drive` for value forms."""
         packed = self._coerce_value(port, value)
-        self._t.expect(port, packed, at=self._cycle, phase=phase, msg=msg)
+        self._t.expect(port, packed, at=self._cycle, msg=msg)
 
     def _coerce_value(self, port: str, value: "int | bool | list[int] | tuple[int, ...]") -> int:
         """Translate a drive/expect value into the integer the backend expects."""

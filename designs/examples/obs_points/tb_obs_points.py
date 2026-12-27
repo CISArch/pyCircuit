@@ -24,18 +24,16 @@ def tb(t: Tb) -> None:
     # --- cycle 0 ---
     # Default drives.
     tb.drive("x", 0)
-    # Cycle 0: comb changes visible at pre; state updates visible at post.
+    # Cycle 0: at XFER-OBS the state commit and the comb over it are visible.
     tb.drive("x", 10)
-    tb.expect("y", 11, phase="pre", msg="TICK-OBS: comb must reflect current drives")
-    tb.expect("q", 0, phase="pre", msg="TICK-OBS: state is pre-commit")
-    tb.expect("q", 11, phase="post", msg="XFER-OBS: state commit is visible")
+    tb.expect("y", 11, msg="XFER-OBS: comb reflects current drives")
+    tb.expect("q", 11, msg="XFER-OBS: state commit is visible")
 
     tb.next()  # --- cycle 1 ---
-    # Cycle 1: repeat with a new drive to validate both obs points again.
+    # Cycle 1: repeat with a new drive to validate the observation point again.
     tb.drive("x", 20)
-    tb.expect("y", 21, phase="pre")
-    tb.expect("q", 11, phase="pre")
-    tb.expect("q", 21, phase="post")
+    tb.expect("y", 21)
+    tb.expect("q", 21)
 
     tb.finish(at=int(p["finish"]))
 

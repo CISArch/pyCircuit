@@ -516,12 +516,11 @@ def tb(t: Tb) -> None:
     t.reset("rst", cycles_asserted=2, cycles_deasserted=1)
     t.timeout(64)
     t.drive("enable", 1, at=1)
-    t.expect("count", 1, at=2, phase="post")
+    t.expect("count", 1, at=2)
     t.finish(at=10)
 ```
 
-- `phase="pre"`：时钟沿计算后、提交前观测（TICK-OBS）
-- `phase="post"`（默认）：提交后观测（XFER-OBS）
+- `expect` 在提交后观测（XFER-OBS）
 - 其余 API：`print` / `print_every` / `sva_assert` / `random`
 
 ### 11.2 CycleAwareTb（隐式周期推进）
@@ -555,7 +554,7 @@ def tb(t: Tb) -> None:
 | `CycleAwareTb(t)` | 包装 `Tb` |
 | `next()` / `cycle` | 推进 / 读当前周期 |
 | `drive(port, value)` | 当前周期驱动 |
-| `expect(port, value, *, phase="post", msg=None)` | 当前周期检查 |
+| `expect(port, value, *, msg=None)` | 当前周期检查 |
 | `finish(*, at=None)` / `print(...)` / `timeout(n)` | 结束 / 打印 / 超时 |
 | `clock` / `reset` / `sva_assert` / `random` | 透传 `Tb` |
 

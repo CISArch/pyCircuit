@@ -93,7 +93,7 @@ def tb(t: Tb) -> None:
     tb.clock("clk")
     tb.reset("rst", cycles_asserted=2, cycles_deasserted=1)
     tb.timeout(len(cycles) + 64)
-    tb.expect("occupancy", 0, phase="pre")
+    tb.expect("occupancy", 0)
     tb.print_every("issq", start=0, every=8, ports=["occupancy", "issued_total"])
 
     # --- cycle 0 ---

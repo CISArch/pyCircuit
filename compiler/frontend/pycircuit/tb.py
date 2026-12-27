@@ -146,7 +146,6 @@ class Expect:
     port: str
     value: int | bool
     at: int
-    phase: str = "post"
     msg: str | None = None
 
 
@@ -231,7 +230,6 @@ class Tb:
         value: int | bool,
         *,
         at: int,
-        phase: str = "post",
         msg: str | None = None,
     ) -> None:
         p = str(port).strip()
@@ -242,10 +240,7 @@ class Tb:
             raise TbError("expect cycle must be >= 0")
         if not isinstance(value, (bool, int)):
             raise TbError("expect value must be bool or int")
-        ph = str(phase).strip().lower()
-        if ph not in {"pre", "post"}:
-            raise TbError("expect phase must be 'pre' or 'post'")
-        self.expects.append(Expect(port=p, value=value, at=cyc, phase=ph, msg=(None if msg is None else str(msg))))
+        self.expects.append(Expect(port=p, value=value, at=cyc, msg=(None if msg is None else str(msg))))
 
     def timeout(self, cycles: int) -> None:
         t = int(cycles)

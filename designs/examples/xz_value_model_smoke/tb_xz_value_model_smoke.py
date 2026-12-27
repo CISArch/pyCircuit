@@ -23,11 +23,11 @@ def tb(t: Tb) -> None:
 
     # --- cycle 0 ---
     tb.drive("in_a", 0x12)
-    tb.expect("y", 0x12, phase="post")
+    tb.expect("y", 0x12)
 
     tb.next()  # --- cycle 1 ---
     tb.drive("in_a", 0x56)
-    tb.expect("y", 0x56, phase="post")
+    tb.expect("y", 0x56)
 
     tb.finish(at=int(p["finish"]))
 

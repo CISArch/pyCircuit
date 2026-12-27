@@ -22,8 +22,7 @@ def tb(t: Tb) -> None:
     t.clock("clk")
     t.reset("rst", cycles_asserted=2, cycles_deasserted=1)
     t.drive("in_valid", 1, at=0)
-    t.expect("out_valid", 1, at=0, phase="pre")   # TICK-OBS
-    t.expect("out_valid", 1, at=0, phase="post")  # XFER-OBS
+    t.expect("out_valid", 1, at=0)  # XFER-OBS
     t.finish(at=1)
 ```
 

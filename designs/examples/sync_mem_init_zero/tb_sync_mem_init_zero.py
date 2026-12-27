@@ -31,12 +31,12 @@ def tb(t: Tb) -> None:
     # Read from unwritten addresses: deterministic sim init must be 0.
     tb.drive("ren", 1)
     tb.drive("raddr", 1)
-    tb.expect("rdata", 0, phase="post", msg="sync_mem must initialize entries to 0 (deterministic sim)")
+    tb.expect("rdata", 0, msg="sync_mem must initialize entries to 0 (deterministic sim)")
 
     tb.next()  # --- cycle 1 ---
     tb.drive("ren", 1)
     tb.drive("raddr", 3)
-    tb.expect("rdata", 0, phase="post")
+    tb.expect("rdata", 0)
 
     tb.finish(at=int(p["finish"]))
 

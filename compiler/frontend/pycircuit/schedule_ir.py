@@ -48,7 +48,6 @@ def _value_from_words(words: Sequence[int]) -> int:
 
 def _expect_events_to_ir(
     *,
-    phase: str,
     rows: Iterable[tuple[int, int, str, int, list[int], str]],
 ) -> list[dict[str, Any]]:
     events: list[dict[str, Any]] = []
@@ -57,7 +56,6 @@ def _expect_events_to_ir(
             {
                 "kind": "expect",
                 "cycle": int(cyc),
-                "phase": phase,
                 "port": int(pid),
                 "value": f"0x{_value_from_words(words):x}",
                 "message": str(msg),
@@ -191,14 +189,10 @@ def build_sidecar_schedule_ir(
     drive_events: Sequence[tuple[int, int, str, int, list[int]]],
     drive_ports: Sequence[tuple[int, str, int]],
     drive_frame_rows: Sequence[tuple[int, list[int], list[list[int]]]],
-    pre_expect_events: Sequence[tuple[int, int, str, int, list[int], str]],
-    post_expect_events: Sequence[tuple[int, int, str, int, list[int], str]],
+    expect_events: Sequence[tuple[int, int, str, int, list[int], str]],
     generate_s: float,
 ) -> dict[str, Any]:
-    events = [
-        *_expect_events_to_ir(phase="pre", rows=pre_expect_events),
-        *_expect_events_to_ir(phase="post", rows=post_expect_events),
-    ]
+    events = _expect_events_to_ir(rows=expect_events)
     frames = _drive_frames_to_ir(drive_ports=drive_ports, drive_frame_rows=drive_frame_rows)
     port_list = [dict(port) for port in ports]
     patterns = _detect_periodic_drive_patterns(ports=port_list, frames=frames)
@@ -213,8 +207,7 @@ def build_sidecar_schedule_ir(
         "sidecar_source": {
             "drive_events": len(drive_events),
             "drive_frames": len(drive_frame_rows),
-            "pre_expect_events": len(pre_expect_events),
-            "post_expect_events": len(post_expect_events),
+            "expect_events": len(expect_events),
             "max_event_words": int(max_event_words),
         },
     }
@@ -235,7 +228,7 @@ def build_sidecar_schedule_ir(
             "clocking": str(clocking),
         },
         "ports": sorted(port_list, key=lambda x: int(x["id"])),
-        "events": sorted(events, key=lambda x: (int(x["cycle"]), str(x.get("phase", "post")), int(x["port"]))),
+        "events": sorted(events, key=lambda x: (int(x["cycle"]), int(x["port"]))),
         "frames": frames,
         "patterns": patterns,
         "stats": stats,
@@ -257,7 +250,6 @@ _DIRECTION_ID = {"input": 0, "output": 1, "inout": 2}
 _ROLE_ID = {"unknown": 0, "data": 1, "valid": 2, "ready": 3, "tag": 4, "control": 5, "clock": 6, "reset": 7}
 _EVENT_KIND_ID = {"drive": 0, "expect": 1, "sample": 2, "marker": 3}
 _FRAME_KIND_ID = {"drive_frame": 0, "expect_frame": 1}
-_PHASE_ID = {"pre": 0, "post": 1}
 
 
 class _StringTable:
@@ -361,7 +353,7 @@ def _pack_sidecar_events(schedule_ir: Mapping[str, Any], strings: _StringTable, 
                 _SIDECAR_EVENT_PREFIX_FMT,
                 int(event["cycle"]),
                 _EVENT_KIND_ID.get(str(event.get("kind", "marker")), 3),
-                _PHASE_ID.get(str(event.get("phase", "post")), 1),
+                1,
                 0,
                 port,
                 _nwords(value),

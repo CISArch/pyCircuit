@@ -1,7 +1,6 @@
 """Testbench for IssueQueue — MLIR smoke (L1) + functional directed (L2).
 
 Vector ports use lane lists (auto-packed by CycleAwareTb, lane0 = LSB).
-Expects use phase='pre' because issue/dequeue are combinational from Q.
 """
 from __future__ import annotations
 
@@ -72,9 +71,9 @@ def tb_issue_queue_functional(t: Tb) -> None:
     tb.timeout(40)
 
     _drive_idle(tb)
-    tb.expect("iq_issue_valid", [0], phase="pre", msg="T1: no issue when empty")
-    tb.expect("iq_ready", 1, phase="pre", msg="T1: has room")
-    tb.expect("iq_free_count", ENTRIES, phase="pre", msg=f"T1: {ENTRIES} free")
+    tb.expect("iq_issue_valid", [0], msg="T1: no issue when empty")
+    tb.expect("iq_ready", 1, msg="T1: has room")
+    tb.expect("iq_free_count", ENTRIES, msg=f"T1: {ENTRIES} free")
 
     tb.next()
     _drive_idle(tb)
@@ -86,14 +85,14 @@ def tb_issue_queue_functional(t: Tb) -> None:
     tb.drive("iq_enq_src2_ready", [1, 0])
     tb.drive("iq_enq_rob_idx", [1, 0])
     tb.drive("iq_enq_fu_type", [0, 0])
-    tb.expect("iq_issue_valid", [0], phase="pre", msg="T2: no issue on enqueue cycle")
+    tb.expect("iq_issue_valid", [0], msg="T2: no issue on enqueue cycle")
 
     tb.next()
     _drive_idle(tb)
-    tb.expect("iq_issue_valid", [1], phase="pre", msg="T2: issue after 1 cycle")
-    tb.expect("iq_issue_pdest", [5], phase="pre", msg="T2: correct pdest")
-    tb.expect("iq_issue_rob_idx", [1], phase="pre", msg="T2: correct rob_idx")
-    tb.expect("iq_issue_fu_type", [0], phase="pre", msg="T2: correct fu_type")
+    tb.expect("iq_issue_valid", [1], msg="T2: issue after 1 cycle")
+    tb.expect("iq_issue_pdest", [5], msg="T2: correct pdest")
+    tb.expect("iq_issue_rob_idx", [1], msg="T2: correct rob_idx")
+    tb.expect("iq_issue_fu_type", [0], msg="T2: correct fu_type")
 
     tb.next()
     _drive_idle(tb)
@@ -105,19 +104,19 @@ def tb_issue_queue_functional(t: Tb) -> None:
     tb.drive("iq_enq_src2_ready", [1, 1])
     tb.drive("iq_enq_rob_idx", [2, 3])
     tb.drive("iq_enq_fu_type", [0, 1])
-    tb.expect("iq_issue_valid", [0], phase="pre", msg="T3: previous op drained; enqueue cycle")
+    tb.expect("iq_issue_valid", [0], msg="T3: previous op drained; enqueue cycle")
 
     tb.next()
     _drive_idle(tb)
-    tb.expect("iq_issue_valid", [1], phase="pre", msg="T3: A issues (both srcs ready)")
-    tb.expect("iq_issue_pdest", [6], phase="pre", msg="T3: A pdest=6")
+    tb.expect("iq_issue_valid", [1], msg="T3: A issues (both srcs ready)")
+    tb.expect("iq_issue_pdest", [6], msg="T3: A pdest=6")
 
     tb.next()
     _drive_idle(tb)
     tb.drive("iq_wb_valid", [1, 0])
     tb.drive("iq_wb_pdest", [6, 0])
-    tb.expect("iq_issue_valid", [1], phase="pre", msg="T3: B issues after wakeup")
-    tb.expect("iq_issue_pdest", [7], phase="pre", msg="T3: B pdest=7")
+    tb.expect("iq_issue_valid", [1], msg="T3: B issues after wakeup")
+    tb.expect("iq_issue_pdest", [7], msg="T3: B pdest=7")
 
     tb.next()
     _drive_idle(tb)
@@ -140,19 +139,19 @@ def tb_issue_queue_functional(t: Tb) -> None:
     tb.drive("iq_enq_src2_ready", [1, 0])
     tb.drive("iq_enq_rob_idx", [5, 0])
     tb.drive("iq_enq_fu_type", [1, 0])
-    tb.expect("iq_issue_valid", [0], phase="pre", msg="T4: C/D not ready, no issue")
+    tb.expect("iq_issue_valid", [0], msg="T4: C/D not ready, no issue")
 
     tb.next()
     _drive_idle(tb)
     tb.drive("iq_wb_valid", [1, 0])
     tb.drive("iq_wb_pdest", [10, 0])
-    tb.expect("iq_issue_valid", [1], phase="pre", msg="T4: oldest-ready issues")
-    tb.expect("iq_issue_pdest", [8], phase="pre", msg="T4: C (older) pdest=8")
+    tb.expect("iq_issue_valid", [1], msg="T4: oldest-ready issues")
+    tb.expect("iq_issue_pdest", [8], msg="T4: C (older) pdest=8")
 
     tb.next()
     _drive_idle(tb)
-    tb.expect("iq_issue_valid", [1], phase="pre", msg="T4: D issues next cycle")
-    tb.expect("iq_issue_pdest", [9], phase="pre", msg="T4: D pdest=9")
+    tb.expect("iq_issue_valid", [1], msg="T4: D issues next cycle")
+    tb.expect("iq_issue_pdest", [9], msg="T4: D pdest=9")
 
     tb.next()
     _drive_idle(tb)
@@ -164,13 +163,13 @@ def tb_issue_queue_functional(t: Tb) -> None:
     tb.next()
     _drive_idle(tb)
     tb.drive("iq_flush", 1)
-    tb.expect("iq_issue_valid", [0], phase="pre", msg="T5: flush suppresses issue")
-    tb.expect("iq_ready", 0, phase="pre", msg="T5: not ready while flush")
+    tb.expect("iq_issue_valid", [0], msg="T5: flush suppresses issue")
+    tb.expect("iq_ready", 0, msg="T5: not ready while flush")
 
     tb.next()
     _drive_idle(tb)
-    tb.expect("iq_issue_valid", [0], phase="pre", msg="T5: empty after flush")
-    tb.expect("iq_free_count", ENTRIES, phase="pre", msg="T5: all free after flush")
+    tb.expect("iq_issue_valid", [0], msg="T5: empty after flush")
+    tb.expect("iq_free_count", ENTRIES, msg="T5: all free after flush")
 
     tb.finish()
 

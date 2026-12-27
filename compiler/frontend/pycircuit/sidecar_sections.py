@@ -22,7 +22,7 @@ SIDECAR_NONE = 0xFFFFFFFF
 _DIRECTION_NAME = {0: "input", 1: "output", 2: "inout"}
 _ROLE_NAME = {0: "unknown", 1: "data", 2: "valid", 3: "ready", 4: "tag", 5: "control", 6: "clock", 7: "reset"}
 _EVENT_KIND_NAME = {0: "drive", 1: "expect", 2: "sample", 3: "marker"}
-_PHASE_NAME = {0: "pre", 1: "post"}
+_PHASE_NAME = {1: "post"}
 _FRAME_KIND_NAME = {0: "drive_frame", 1: "expect_frame"}
 _PATTERN_KIND_NAME = {1: "periodic_drive"}
 

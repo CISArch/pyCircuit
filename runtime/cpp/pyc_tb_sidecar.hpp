@@ -437,8 +437,7 @@ bool convertSidecarToRunnerSchedule(const SidecarSchedule& src,
 
   std::vector<std::uint32_t> drive_ids(drive_port_ids.begin(), drive_port_ids.end());
   out->drive_frames.clear();
-  out->pre_expect_events.clear();
-  out->post_expect_events.clear();
+  out->expect_events.clear();
 
   for (const auto& frame : src.frames) {
     if (frame.kind != 0) continue;
@@ -472,13 +471,10 @@ bool convertSidecarToRunnerSchedule(const SidecarSchedule& src,
     for (std::uint32_t word = 0; word < event.nwords; ++word) {
       dst.words[word] = event.words[word];
     }
-    if (event.phase == 0) {
-      out->pre_expect_events.push_back(std::move(dst));
-    } else if (event.phase == 1) {
-      out->post_expect_events.push_back(std::move(dst));
-    } else {
+    if (event.phase != 1) {
       return detail::fail(error, "sidecar expect event has unsupported phase");
     }
+    out->expect_events.push_back(std::move(dst));
   }
 
   for (const auto& pattern : src.periodic_drives) {

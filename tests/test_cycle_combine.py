@@ -5,6 +5,7 @@ Builds real designs through the CLI, so it needs a staged toolchain
 """
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import subprocess
@@ -147,12 +148,25 @@ def test_clock_used_as_a_value_is_rejected(tmp_path: Path) -> None:
     [
         ("fifo_loopback", "does not support fifo"),
         ("multiclock_regs", "every register, delay line and memory must share it"),
-        ("obs_points", 'phase="pre"'),
     ],
 )
 def test_unsupported_examples_are_rejected(tmp_path: Path, example: str, needle: str) -> None:
     rel = example if example.endswith(".py") else f"{example}/tb_{example}.py"
     _rejected(_build(_REPO / "designs" / "examples" / rel, tmp_path / "out"), needle)
+
+
+def test_expect_has_a_single_observation_point(tmp_path: Path) -> None:
+    design = (
+        "from pycircuit import Circuit, module\n\n@module\ndef build(m: Circuit) -> None:\n"
+        '    m.output("y", m.input("x", width=8) + 1)\n'
+    )
+    tb = _design(tmp_path, design, '\n    t.timeout(8)\n    t.expect("y", 3, at=0)\n    t.drive("x", 2, at=0)\n    t.finish(at=1)\n')
+    from pycircuit import Tb
+
+    assert "phase" not in inspect.signature(Tb.expect).parameters
+    res = _build(tb, tmp_path / "out")
+    assert res.returncode == 0, (res.stdout + res.stderr)[-2000:]
+    _run(tmp_path / "out")
 
 
 def test_clocked_external_module_gets_a_full_clock_pulse(tmp_path: Path) -> None:

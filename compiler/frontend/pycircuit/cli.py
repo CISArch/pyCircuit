@@ -670,8 +670,7 @@ def _render_tb_cpp_sidecar(
         register_port(str(raw), "output", str(ty))
 
     drive_events: list[tuple[int, int, str, int, list[int]]] = []
-    pre_expect_events: list[tuple[int, int, str, int, list[int], str]] = []
-    post_expect_events: list[tuple[int, int, str, int, list[int], str]] = []
+    expect_events: list[tuple[int, int, str, int, list[int], str]] = []
 
     for d in t.drives:
         dir_, sn, ty = iface.resolve(d.port)
@@ -684,12 +683,7 @@ def _render_tb_cpp_sidecar(
         _dir, sn, ty = iface.resolve(e.port)
         w = _as_int_width(ty)
         msg = e.msg if e.msg is not None else f"{sn} mismatch"
-        row = (int(e.at), get_port_id(sn), sn, w, value_words(e.value, w), str(msg))
-        ph = str(getattr(e, "phase", "post")).strip().lower()
-        if ph == "pre":
-            pre_expect_events.append(row)
-        else:
-            post_expect_events.append(row)
+        expect_events.append((int(e.at), get_port_id(sn), sn, w, value_words(e.value, w), str(msg)))
 
     prints_at: dict[int, list[tuple[str, list[tuple[str, str, int]]]]] = {}
     prints_every: list[tuple[str, int, int, list[tuple[str, str, int]]]] = []
@@ -710,8 +704,7 @@ def _render_tb_cpp_sidecar(
             prints_every.append((fmt, st, ev, port_specs))
 
     drive_events.sort(key=lambda x: (x[0], x[1]))
-    pre_expect_events.sort(key=lambda x: (x[0], x[1]))
-    post_expect_events.sort(key=lambda x: (x[0], x[1]))
+    expect_events.sort(key=lambda x: (x[0], x[1]))
 
     rand_specs: list[tuple[str, int, int, int, int]] = []
     if t.random_streams:
@@ -742,9 +735,7 @@ def _render_tb_cpp_sidecar(
     max_words = 1
     for _cyc, _pid, _sn, _w, words in drive_events:
         max_words = max(max_words, len(words))
-    for _cyc, _pid, _sn, _w, words, _msg in pre_expect_events:
-        max_words = max(max_words, len(words))
-    for _cyc, _pid, _sn, _w, words, _msg in post_expect_events:
+    for _cyc, _pid, _sn, _w, words, _msg in expect_events:
         max_words = max(max_words, len(words))
 
     drive_ports = sorted({(pid, sn, w) for _cyc, pid, sn, w, _words in drive_events}, key=lambda x: x[0])
@@ -765,7 +756,7 @@ def _render_tb_cpp_sidecar(
                     values[slot][word_idx] = int(word) & ((1 << 64) - 1)
             drive_frame_rows.append((int(cyc), masks, values))
     expect_ports = sorted(
-        {(pid, sn, w) for _cyc, pid, sn, w, _words, _msg in [*pre_expect_events, *post_expect_events]},
+        {(pid, sn, w) for _cyc, pid, sn, w, _words, _msg in expect_events},
         key=lambda x: x[0],
     )
 
@@ -805,8 +796,7 @@ def _render_tb_cpp_sidecar(
         drive_events=drive_events,
         drive_ports=drive_ports,
         drive_frame_rows=drive_frame_rows,
-        pre_expect_events=pre_expect_events,
-        post_expect_events=post_expect_events,
+        expect_events=expect_events,
         generate_s=schedule_generate_s,
     )
     schedule_sidecar_blob = schedule_ir_to_sidecar_bytes(schedule_ir)
@@ -866,14 +856,14 @@ def _render_tb_cpp_sidecar(
     lines.append("}\n\n")
 
     lines.append("template <typename Dut>\n")
-    lines.append("bool checkExpect(Dut &dut, const SidecarEvent &ev, const char *phase) {\n")
+    lines.append("bool checkExpect(Dut &dut, const SidecarEvent &ev) {\n")
     lines.append("  switch (ev.port_id) {\n")
     for pid, sn, w in expect_ports:
         exp_expr = wire_from_event_expr(w)
         lines.append(f"  case {int(pid)}u: {{\n")
         lines.append(f"    const auto expected = {exp_expr};\n")
         lines.append(f"    if (!(dut.{sn} == expected)) {{\n")
-        lines.append("      std::cerr << \"ERROR(\" << phase << \"): cycle=\" << ev.cycle")
+        lines.append("      std::cerr << \"ERROR: cycle=\" << ev.cycle")
         lines.append(f" << \" port={sn}\";\n")
         lines.append("      if (!ev.msg.empty()) std::cerr << \" msg=\" << ev.msg;\n")
         lines.append("      std::cerr << \" got=0x\" << std::hex;\n")
@@ -934,8 +924,7 @@ def _render_tb_cpp_sidecar(
     lines.append(f"  const std::uint64_t timeout_cycles = {int(t.timeout_cycles)}ull;\n")
     lines.append(f"  bool ok = {str(t.finish_cycle is None).lower()};\n")
     lines.append("  std::size_t drive_frame_idx = 0;\n")
-    lines.append("  std::size_t pre_expect_idx = 0;\n")
-    lines.append("  std::size_t post_expect_idx = 0;\n")
+    lines.append("  std::size_t expect_idx = 0;\n")
     lines.append("  for (std::uint64_t cyc = 0; cyc < timeout_cycles; ++cyc) {\n")
 
     if rand_specs:
@@ -957,17 +946,10 @@ def _render_tb_cpp_sidecar(
     lines.append("      applyDriveFrame(dut, schedule.drive_frames[drive_frame_idx]);\n")
     lines.append("      ++drive_frame_idx;\n")
     lines.append("    }\n")
-    lines.append("    if (pre_expect_idx < schedule.pre_expect_events.size() && schedule.pre_expect_events[pre_expect_idx].cycle == cyc) {\n")
-    lines.append("      pyc::cpp::detail::maybe_comb(dut);\n")
-    lines.append("    }\n")
-    lines.append("    while (pre_expect_idx < schedule.pre_expect_events.size() && schedule.pre_expect_events[pre_expect_idx].cycle == cyc) {\n")
-    lines.append("      if (!checkExpect(dut, schedule.pre_expect_events[pre_expect_idx], \"pre\")) return 1;\n")
-    lines.append("      ++pre_expect_idx;\n")
-    lines.append("    }\n")
     lines.append("    tb.runCycleAutoTrace(cyc, nullptr);\n")
-    lines.append("    while (post_expect_idx < schedule.post_expect_events.size() && schedule.post_expect_events[post_expect_idx].cycle == cyc) {\n")
-    lines.append("      if (!checkExpect(dut, schedule.post_expect_events[post_expect_idx], \"post\")) return 1;\n")
-    lines.append("      ++post_expect_idx;\n")
+    lines.append("    while (expect_idx < schedule.expect_events.size() && schedule.expect_events[expect_idx].cycle == cyc) {\n")
+    lines.append("      if (!checkExpect(dut, schedule.expect_events[expect_idx])) return 1;\n")
+    lines.append("      ++expect_idx;\n")
     lines.append("    }\n")
     if prints_at or prints_every:
         if prints_at:
@@ -1116,20 +1098,20 @@ def _render_tb_cpp(
             parts.append(term)
         return "(" + " | ".join(parts or ["0ull"]) + ")"
 
-    def expect_lines(sn: str, value: int | bool, msg: str, ty: str, *, indent: str, phase: str) -> list[str]:
+    def expect_lines(sn: str, value: int | bool, msg: str, ty: str, *, indent: str) -> list[str]:
         info = _port_info(ty)
         if not info.is_vector:
             vv = mask_value(value, info.leaf_width)
             exp = wire_literal(value, info.leaf_width)
             if info.leaf_width == 1:
                 return [
-                    f"{indent}if (dut.{sn}.value() != {vv}u) {{ std::cerr << \"ERROR{phase}: {msg}: got=\" << dut.{sn}.value() << \" exp={vv}\\n\"; return 1; }}\n"
+                    f"{indent}if (dut.{sn}.value() != {vv}u) {{ std::cerr << \"ERROR: {msg}: got=\" << dut.{sn}.value() << \" exp={vv}\\n\"; return 1; }}\n"
                 ]
             if info.leaf_width <= 64:
                 return [
-                    f"{indent}if (dut.{sn}.value() != {vv}u) {{ std::cerr << \"ERROR{phase}: {msg}: got=0x\" << std::hex << dut.{sn}.value() << \" exp=0x{vv:x}\" << std::dec << \"\\n\"; return 1; }}\n"
+                    f"{indent}if (dut.{sn}.value() != {vv}u) {{ std::cerr << \"ERROR: {msg}: got=0x\" << std::hex << dut.{sn}.value() << \" exp=0x{vv:x}\" << std::dec << \"\\n\"; return 1; }}\n"
                 ]
-            return [f"{indent}if (!(dut.{sn} == {exp})) {{ std::cerr << \"ERROR{phase}: {msg}\\n\"; return 1; }}\n"]
+            return [f"{indent}if (!(dut.{sn} == {exp})) {{ std::cerr << \"ERROR: {msg}\\n\"; return 1; }}\n"]
 
         out: list[str] = []
         for lane, idx in enumerate(flat_indices(info.shape)):
@@ -1138,21 +1120,21 @@ def _render_tb_cpp(
             lane_msg = f"{msg}[{']['.join(str(i) for i in idx)}]"
             if info.leaf_width == 1:
                 out.append(
-                    f"{indent}if ({access}.value() != {vv}u) {{ std::cerr << \"ERROR{phase}: {lane_msg}: got=\" << {access}.value() << \" exp={vv}\\n\"; return 1; }}\n"
+                    f"{indent}if ({access}.value() != {vv}u) {{ std::cerr << \"ERROR: {lane_msg}: got=\" << {access}.value() << \" exp={vv}\\n\"; return 1; }}\n"
                 )
             elif info.leaf_width <= 64:
                 out.append(
-                    f"{indent}if ({access}.value() != {vv}u) {{ std::cerr << \"ERROR{phase}: {lane_msg}: got=0x\" << std::hex << {access}.value() << \" exp=0x{vv:x}\" << std::dec << \"\\n\"; return 1; }}\n"
+                    f"{indent}if ({access}.value() != {vv}u) {{ std::cerr << \"ERROR: {lane_msg}: got=0x\" << std::hex << {access}.value() << \" exp=0x{vv:x}\" << std::dec << \"\\n\"; return 1; }}\n"
                 )
             else:
                 out.append(
-                    f"{indent}if (!({access} == {wire_literal(vv, info.leaf_width)})) {{ std::cerr << \"ERROR{phase}: {lane_msg}\\n\"; return 1; }}\n"
+                    f"{indent}if (!({access} == {wire_literal(vv, info.leaf_width)})) {{ std::cerr << \"ERROR: {lane_msg}\\n\"; return 1; }}\n"
                 )
         return out
 
     # Group actions by cycle for compact emission.
     drives_by: dict[int, list[tuple[str, int | bool, str]]] = {}
-    expects_post_by: dict[int, list[tuple[str, int | bool, str | None, str]]] = {}
+    expects_by: dict[int, list[tuple[str, int | bool, str | None, str]]] = {}
     prints_at: dict[int, list[tuple[str, list[tuple[str, str, int]]]]] = {}
     prints_every: list[tuple[str, int, int, list[tuple[str, str, int]]]] = []
     for d in t.drives:
@@ -1162,9 +1144,7 @@ def _render_tb_cpp(
         drives_by.setdefault(int(d.at), []).append((sn, d.value, ty))
     for e in t.expects:
         _dir, sn, ty = iface.resolve(e.port)
-        ph = str(getattr(e, "phase", "post")).strip().lower()
-        if ph != "pre":
-            expects_post_by.setdefault(int(e.at), []).append((sn, e.value, e.msg, ty))
+        expects_by.setdefault(int(e.at), []).append((sn, e.value, e.msg, ty))
 
     for p in getattr(t, "prints", []):
         fmt = str(p.fmt)
@@ -1397,14 +1377,14 @@ def _render_tb_cpp(
 
     # Binary trace sampling is performed inside Testbench stepping (Decision 0113).
 
-    if expects_post_by:
+    if expects_by:
         lines.append("    // Post-step expects for this cycle.\n")
         lines.append("    switch (cyc) {\n")
-        for cyc in sorted(expects_post_by.keys()):
+        for cyc in sorted(expects_by.keys()):
             lines.append(f"    case {cyc}: {{\n")
-            for sn, val, msg, ty in expects_post_by[cyc]:
+            for sn, val, msg, ty in expects_by[cyc]:
                 m = msg if msg is not None else f"{sn} mismatch"
-                lines.extend(expect_lines(sn, val, m, ty, indent="      ", phase=""))
+                lines.extend(expect_lines(sn, val, m, ty, indent="      "))
             lines.append("      break; }\n")
         lines.append("    default: break;\n")
         lines.append("    }\n")
@@ -1517,14 +1497,12 @@ def _render_tb_sv(iface: _TopIface, t: Tb, *, trace_plan: TracePlan | None = Non
         hi = 63 if info.total_width >= 64 else (info.total_width - 1)
         return [f"{indent}{name} = {expr}[{hi}:0];\n"]
 
-    def sv_expect_lines(name: str, value: int | bool, msg: str, ty: str, *, indent: str, phase: str) -> list[str]:
+    def sv_expect_lines(name: str, value: int | bool, msg: str, ty: str, *, indent: str) -> list[str]:
         info = _port_info(ty)
-        prefix = "PRE: " if phase == "pre" else ""
-        return [f"{indent}if ({name} !== {sv_lit(info.total_width, value)}) $fatal(1, \"{prefix}{msg}\");\n"]
+        return [f"{indent}if ({name} !== {sv_lit(info.total_width, value)}) $fatal(1, \"{msg}\");\n"]
 
     drives_by: dict[int, list[tuple[str, int | bool, str]]] = {}
-    expects_pre_by: dict[int, list[tuple[str, int | bool, str | None, str]]] = {}
-    expects_post_by: dict[int, list[tuple[str, int | bool, str | None, str]]] = {}
+    expects_by: dict[int, list[tuple[str, int | bool, str | None, str]]] = {}
     prints_at: dict[int, list[tuple[str, list[tuple[str, str, str]]]]] = {}
     prints_every: list[tuple[str, int, int, list[tuple[str, str, str]]]] = []
     for d in t.drives:
@@ -1534,11 +1512,7 @@ def _render_tb_sv(iface: _TopIface, t: Tb, *, trace_plan: TracePlan | None = Non
         drives_by.setdefault(int(d.at), []).append((sn, d.value, ty))
     for e in t.expects:
         _dir, sn, ty = iface.resolve(e.port)
-        ph = str(getattr(e, "phase", "post")).strip().lower()
-        if ph == "pre":
-            expects_pre_by.setdefault(int(e.at), []).append((sn, e.value, e.msg, ty))
-        else:
-            expects_post_by.setdefault(int(e.at), []).append((sn, e.value, e.msg, ty))
+        expects_by.setdefault(int(e.at), []).append((sn, e.value, e.msg, ty))
     for p in getattr(t, "prints", []):
         fmt = str(p.fmt)
         ports = []
@@ -1715,22 +1689,6 @@ def _render_tb_sv(iface: _TopIface, t: Tb, *, trace_plan: TracePlan | None = Non
         lines.append("        default: begin end\n")
         lines.append("      endcase\n")
 
-    if expects_pre_by:
-        # Allow a delta-cycle for combinational logic to settle after procedural
-        # drives in this TB process. This keeps pre-step sampling stable and
-        # avoids racey reads of DUT outputs.
-        lines.append("      #0;\n")
-        lines.append("      // Pre-step expects for this cycle (checked before posedge).\n")
-        lines.append("      unique case (cyc)\n")
-        for cyc in sorted(expects_pre_by.keys()):
-            lines.append(f"        {cyc}: begin\n")
-            for sn, val, msg, ty in expects_pre_by[cyc]:
-                m = msg if msg is not None else f"{sn} mismatch"
-                lines.extend(sv_expect_lines(sn, val, m, ty, indent="          ", phase="pre"))
-            lines.append("        end\n")
-        lines.append("        default: begin end\n")
-        lines.append("      endcase\n")
-
     if has_clocks:
         lines.append(f"      @(posedge {clk_sn});\n")
         lines.append(f"      @(negedge {clk_sn});\n")
@@ -1738,14 +1696,14 @@ def _render_tb_sv(iface: _TopIface, t: Tb, *, trace_plan: TracePlan | None = Non
         lines.append("      #1;\n")
     lines.append("      __pyc_tb_active = 1'b1;\n")
 
-    if expects_post_by:
+    if expects_by:
         lines.append("      // Expects for this cycle (checked after posedge updates).\n")
         lines.append("      unique case (cyc)\n")
-        for cyc in sorted(expects_post_by.keys()):
+        for cyc in sorted(expects_by.keys()):
             lines.append(f"        {cyc}: begin\n")
-            for sn, val, msg, ty in expects_post_by[cyc]:
+            for sn, val, msg, ty in expects_by[cyc]:
                 m = msg if msg is not None else f"{sn} mismatch"
-                lines.extend(sv_expect_lines(sn, val, m, ty, indent="          ", phase="post"))
+                lines.extend(sv_expect_lines(sn, val, m, ty, indent="          "))
             lines.append("        end\n")
         lines.append("        default: begin end\n")
         lines.append("      endcase\n")
@@ -1908,14 +1866,6 @@ def _collect_testbench_payload(
         raise SystemExit(f"tb() failed: {e}") from e
     except ProbeError as e:
         raise SystemExit(f"tb() probe access failed: {e}") from e
-    if builds_cpp:
-        pre = [e for e in t.expects if str(getattr(e, "phase", "post")).strip().lower() == "pre"]
-        if pre:
-            raise SystemExit(
-                f'tb() has {len(pre)} expect(..., phase="pre") check(s) (first: port {pre[0].port!r}, '
-                f"cycle {int(pre[0].at)}); the cycle-combine C++ model cannot observe pre-step "
-                "(TICK-OBS) values. Build with --target verilog for a TICK-OBS testbench."
-            )
     payload_obj = testbench_payload_from_tb(
         top_symbol=iface.sym,
         in_raw=list(iface.in_raw),

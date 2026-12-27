@@ -44,7 +44,7 @@ def tb(t: Tb) -> None:
     tb.drive("waddr", 0)
     tb.drive("wdata", 0x22222222)
     tb.drive("wstrb", 0xF)
-    tb.expect("rdata", 0x11111111, phase="post", msg="RDW must return old-data")
+    tb.expect("rdata", 0x11111111, msg="RDW must return old-data")
 
     tb.next()  # --- cycle 2 ---
     # Cycle 2: read again -> expect new data.
@@ -52,7 +52,7 @@ def tb(t: Tb) -> None:
     tb.drive("wstrb", 0)
     tb.drive("ren", 1)
     tb.drive("raddr", 0)
-    tb.expect("rdata", 0x22222222, phase="post")
+    tb.expect("rdata", 0x22222222)
 
     tb.finish(at=int(p["finish"]))
 

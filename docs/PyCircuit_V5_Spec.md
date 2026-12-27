@@ -1049,7 +1049,7 @@ from pycircuit import CycleAwareTb, Tb, testbench
 | `tb.next()` | 推进到下一个时钟周期 |
 | `tb.cycle` | 属性：当前周期索引 |
 | `tb.drive(port, value)` | 在当前周期驱动端口 |
-| `tb.expect(port, value, *, phase="post", msg=None)` | 在当前周期检查端口值 |
+| `tb.expect(port, value, *, msg=None)` | 在当前周期检查端口值 |
 | `tb.finish(*, at=None)` | 在当前周期（或指定周期）结束仿真 |
 | `tb.print(fmt, *, ports=())` | 在当前周期打印 |
 | `tb.sva_assert(expr, **kw)` | SVA 断言（透传） |

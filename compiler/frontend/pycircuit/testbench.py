@@ -108,7 +108,6 @@ def testbench_payload_from_tb(
                 "port": str(e.port),
                 "value": int(e.value),
                 "at": int(e.at),
-                "phase": str(e.phase),
                 "msg": (None if e.msg is None else str(e.msg)),
             }
             for e in tb.expects

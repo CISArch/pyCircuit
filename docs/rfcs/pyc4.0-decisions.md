@@ -2382,13 +2382,14 @@ and one public verb: `step()` settles combinational logic, advances state by
 one whole period and settles again. The caller cannot stop between the two, so
 **TICK-OBS is not observable in that model**:
 
-- a testbench with `phase="pre"` checks is a build error for C++ targets
-  (never silently dropped or moved to another observation point);
 - binary-trace records tagged comb or tick are all sampled at XFER-OBS;
 - cross-backend equivalence runs that use it compare at XFER-OBS only.
 
-TICK-OBS stays a defined observation point of the dialect. It is available from
-the Verilog backend; the C++ backend no longer has an edge-driven model.
+The testbench API follows: `expect` has no `phase` argument and samples at
+XFER-OBS in the C++ and the SystemVerilog testbench alike.
+
+TICK-OBS stays a defined observation point of the dialect. Neither generated
+testbench samples it.
 
 The C++ model accepts designs whose registers, delay lines, memories and
 sub-instance clock inputs share one clock. `pyc.fifo`, `pyc.async_fifo`,

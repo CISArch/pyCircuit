@@ -28,8 +28,7 @@ struct SidecarDriveFrame {
 template <std::size_t MaxWords, std::size_t MaxDrivePorts>
 struct SidecarRunnerSchedule {
   std::vector<SidecarDriveFrame<MaxWords, MaxDrivePorts>> drive_frames;
-  std::vector<SidecarEvent<MaxWords>> pre_expect_events;
-  std::vector<SidecarEvent<MaxWords>> post_expect_events;
+  std::vector<SidecarEvent<MaxWords>> expect_events;
 };
 
 }  // namespace pyc::cpp

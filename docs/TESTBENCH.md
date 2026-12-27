@@ -4,15 +4,10 @@
 - frontend emits a TB `.pyc` payload (JSON encoded in module attrs)
 - backend (`pycc`) lowers that payload to C++ or SystemVerilog testbench text
 
-Observation points (pyc4.0):
+Observation point (pyc4.0):
 
-- `phase="pre"` samples at **TICK-OBS** (after combinational settle, before state commit).
-- `phase="post"` samples at **XFER-OBS** (after state commit).
-
-The C++ model advances a whole period per `step()` and therefore only has
-XFER-OBS. Building it from a testbench with `phase="pre"` checks is an error.
-TICK-OBS checks are supported by the Verilog testbench: build them with
-`--target verilog` or `--target verilator`.
+- `expect` samples at **XFER-OBS**: after the cycle's drives and the state
+  commit, in both the C++ and the SystemVerilog testbench.
 
 ## Authoring
 
@@ -31,7 +26,7 @@ def tb(t: Tb):
     t.reset("rst", cycles_asserted=2, cycles_deasserted=1)
     t.timeout(100)
     t.drive("in_valid", 0, at=0)
-    t.expect("out_valid", 0, at=0, phase="pre")
+    t.expect("out_valid", 0, at=0)
     t.finish(at=10)
 ```
 
@@ -42,7 +37,7 @@ def tb(t: Tb):
 - `t.clock(port, half_period_steps=..., phase_steps=..., start_high=...)`
 - `t.reset(port, cycles_asserted=..., cycles_deasserted=...)`
 - `t.drive(port, value, at=cycle)`
-- `t.expect(port, value, at=cycle, phase="pre"|"post", msg=None)`
+- `t.expect(port, value, at=cycle, msg=None)`
 - `t.timeout(cycles)`
 - `t.finish(at=cycle)`
 - `t.print(fmt, at=cycle, ports=[...])`

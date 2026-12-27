@@ -43,9 +43,9 @@ def tb(t: Tb) -> None:
         tb.drive(f"ren{i}", 1)
         tb.drive(f"raddr{i}", 1)
     tb.drive("wvalid0", 0)
-    tb.expect("rdata0", 0xAAAAAAAA, phase="post")
-    tb.expect("rdata1", 0xAAAAAAAA, phase="post")
-    tb.expect("rdata2", 0xAAAAAAAA, phase="post")
+    tb.expect("rdata0", 0xAAAAAAAA)
+    tb.expect("rdata1", 0xAAAAAAAA)
+    tb.expect("rdata2", 0xAAAAAAAA)
 
     tb.next()  # --- cycle 2 ---
     # Both write ports hit entry 2 while reading it: the higher write index
@@ -62,7 +62,7 @@ def tb(t: Tb) -> None:
     tb.drive("wstrb1", 0xF)
     tb.drive("ren0", 1)
     tb.drive("raddr0", 2)
-    tb.expect("rdata0", 0x22222222, phase="post", msg="higher write port must win")
+    tb.expect("rdata0", 0x22222222, msg="higher write port must win")
 
     tb.next()  # --- cycle 3 ---
     # Read back the committed entry.
@@ -70,7 +70,7 @@ def tb(t: Tb) -> None:
     tb.drive("wvalid1", 0)
     tb.drive("ren0", 1)
     tb.drive("raddr0", 2)
-    tb.expect("rdata0", 0x22222222, phase="post")
+    tb.expect("rdata0", 0x22222222)
 
     tb.next()  # --- cycle 4 ---
     # Byte strobe on write port 1 touches lane 0 only.
@@ -85,7 +85,7 @@ def tb(t: Tb) -> None:
     tb.drive("wstrb1", 0)
     tb.drive("ren0", 1)
     tb.drive("raddr0", 2)
-    tb.expect("rdata0", 0x222222EF, phase="post")
+    tb.expect("rdata0", 0x222222EF)
 
     tb.finish(at=int(p["finish"]))
 
