@@ -4899,7 +4899,7 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
   constexpr unsigned kTickChunk = 256;
 
   auto emitStateTickCompute =
-      [&](bool fallRefreshes, llvm::StringRef key, OperandRange operands,
+      [&](llvm::StringRef key, OperandRange operands,
           llvm::StringRef indent, auto &&emitCall) {
         llvm::SmallVector<unsigned> inputs = tickSnapshotInputs(operands);
         std::string dirty = "_pyc_tick_dirty_" + key.str();
@@ -4966,20 +4966,12 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
           }
           return;
         }
-        // A rising edge is due regardless; the falling edge still calls but
-        // keeps the snapshots, except for a fifo (steps per call).
-        os << indent << "if (_pyc_rise_edge"
-           << (fallRefreshes ? " | _pyc_fall_edge" : "") << " | !" << key
-           << "_tick_inputs_valid) {\n";
+        os << indent << "if (!" << key << "_tick_inputs_valid) {\n";
         for (unsigned index : inputs)
           os << indent << "  " << key << "_tick_input_" << index << " = "
              << nt.get(operands[index]) << ";\n";
         os << indent << "  " << key << "_tick_inputs_valid = true;\n";
         emitCall((indent + "  ").str());
-        if (!fallRefreshes) {
-          os << indent << "} else if (_pyc_fall_edge) {\n";
-          emitCall((indent + "  ").str());
-        }
         os << indent << "}";
         if (inputs.empty()) {
           os << "\n";
@@ -5134,14 +5126,14 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
   } else {
     for (auto r : regs) {
       std::string key = nt.get(r.getQ()) + "_inst";
-      emitStateTickCompute(false, key, r->getOperands(), "    ",
+      emitStateTickCompute(key, r->getOperands(), "    ",
                            [&](llvm::StringRef indent) {
                              os << indent << key << "->tick_sample();\n";
                            });
     }
     for (auto delay : delayLines) {
       std::string key = nt.get(delay.getQ()) + "_inst";
-      emitStateTickCompute(false, key, delay->getOperands(), "    ",
+      emitStateTickCompute(key, delay->getOperands(), "    ",
                            [&](llvm::StringRef indent) {
                              os << indent << key << "->tick_sample();\n";
                            });
@@ -5159,7 +5151,7 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
   }
   for (auto fifo : fifos) {
     std::string key = nt.get(fifo.getInReady()) + "_inst";
-    emitStateTickCompute(true, key, fifo->getOperands(), "    ",
+    emitStateTickCompute(key, fifo->getOperands(), "    ",
                          [&](llvm::StringRef indent) {
                            os << indent << key << ".tick_sample();\n";
                          });
@@ -5175,20 +5167,18 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
     if (onFastClock(mem->getOperands()))
       edgeTicks.push_back(syncMemNMInstName.lookup(mem.getOperation()) +
                           "->tick_sample();");
-  for (auto sync : cdcSyncs)
-    if (onFastClock(sync->getOperands()))
-      edgeTicks.push_back(nt.get(sync.getOut()) + "_inst.tick_sample();");
+    for (auto sync : cdcSyncs)
+      if (onFastClock(sync->getOperands()))
+        edgeTicks.push_back(nt.get(sync.getOut()) + "_inst.tick_sample();");
   if (!edgeTicks.empty()) {
-    os << "    if (_pyc_rise_edge | _pyc_fall_edge) {\n";
     for (const std::string &tick : edgeTicks)
-      os << "      " << tick << "\n";
-    os << "    }\n";
+      os << "    " << tick << "\n";
   }
   for (auto mem : asyncMemNMs) {
     if (onFastClock(mem->getOperands()))
       continue;
     std::string key = asyncMemNMInstName.lookup(mem.getOperation());
-    emitStateTickCompute(false, key, mem->getOperands(), "    ",
+    emitStateTickCompute(key, mem->getOperands(), "    ",
                          [&](llvm::StringRef indent) {
                            os << indent << key << "->tick_sample();\n";
                          });
@@ -5197,14 +5187,14 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
     if (onFastClock(mem->getOperands()))
       continue;
     std::string key = syncMemNMInstName.lookup(mem.getOperation());
-    emitStateTickCompute(false, key, mem->getOperands(), "    ",
+    emitStateTickCompute(key, mem->getOperands(), "    ",
                          [&](llvm::StringRef indent) {
                            os << indent << key << "->tick_sample();\n";
                          });
   }
   for (auto fifo : asyncFifos) {
     std::string key = nt.get(fifo.getInReady()) + "_inst";
-    emitStateTickCompute(false, key, fifo->getOperands(), "    ",
+    emitStateTickCompute(key, fifo->getOperands(), "    ",
                          [&](llvm::StringRef indent) {
                            os << indent << key << ".tick_sample();\n";
                          });
@@ -5213,7 +5203,7 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
     if (onFastClock(sync->getOperands()))
       continue;
     std::string key = nt.get(sync.getOut()) + "_inst";
-    emitStateTickCompute(false, key, sync->getOperands(), "    ",
+    emitStateTickCompute(key, sync->getOperands(), "    ",
                          [&](llvm::StringRef indent) {
                            os << indent << key << ".tick_sample();\n";
                          });
