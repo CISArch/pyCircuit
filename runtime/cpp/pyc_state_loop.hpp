@@ -17,35 +17,14 @@ namespace pyc::cpp {
 // VCD paths need no adaptation.
 //
 // Semantics contract (matches the per-object pycReg / pycDelayLine):
-//   compute(clkNow)   == tick_sample(clkNow) for every lane: one entry that
-//     detects the edge from the level stored on the previous tick (rising
-//     samples, falling drops the uncommitted sample, unchanged keeps the
-//     no-sample path), so callers pass the level instead of picking a verb.
-//   commit()          == tick_commit() for every lane; returns per-lane dirty
+//   step()            == tick_sample() + tick_commit() for every lane, called
+//     by the model's step() at the rising edge; returns per-lane dirty
 //     bitmaps (one bit per lane, 64 lanes per word) so the change-driven
 //     fanout wake stays exactly as precise as the per-object path.
 
 constexpr std::size_t loop_word_count(std::size_t lanes) {
   return (lanes + 63) / 64;
 }
-
-// Root of the state-loop family (RegLoop / DelayLoop). The only state shared
-// by every loop is the previous clock level: edge detection takes the clock
-// level from the caller (group counterpart of ClockedElement::rise). Sampling
-// and commit stay per-loop -- the two loops intentionally differ in pending
-// bookkeeping and commit signatures, so this base is deliberately tiny.
-class BaseLoop {
-public:
-  // Caller-supplied clock level: true exactly on a rising edge.
-  bool rise(bool clkNow) {
-    const bool isRise = !clkPrev_ && clkNow;
-    clkPrev_ = clkNow;
-    return isRise;
-  }
-
-protected:
-  bool clkPrev_ = false;
-};
 
 // RegLoop: lanes of different widths share one loop, so the
 // emitter groups by (loop id, fused) instead of (loop id, width, fused).
@@ -56,7 +35,7 @@ protected:
 // copy of the state is kept for observation. Semantics mirror the
 // per-object pycReg exactly; the per-lane compare/copy loops are bounded
 // by the runtime word count.
-class RegLoop : public BaseLoop {
+class RegLoop {
   // State the per-edge walks read, ahead of the lane tables. A loop of one
   // lane (nearly every loop) resolves that lane through the inline pointers.
   std::uint64_t *q0_ = nullptr;           // lane 0 q
@@ -73,7 +52,6 @@ class RegLoop : public BaseLoop {
   bool single_ = false;      // exactly one lane
   bool always0_ = false;     // lane 0 next value has no comb producer
   bool fusedStale_ = true;
-  bool go_ = false;          // the last rising edge enabled the loop
   bool probeBound_ = false;  // a consumer bound a lane via lane_pending()
 
 public:
@@ -104,8 +82,6 @@ public:
       d_.push_back(lane.d);
       init_.push_back(lane.init);
       words_.push_back(lane.words);
-      laneOff_.push_back(qStore_.size());
-      qStore_.resize(qStore_.size() + lane.words, 0);
       pending_.push_back(0);
     }
     dirty_.assign(loop_word_count(q_.size()), 0);
@@ -159,86 +135,9 @@ public:
     return dirty_;
   }
 
-  // Called on every tick, so the stored level never goes stale even when a
-  // falling tick has no uncommitted sample to drop.
-  void compute(bool clkNow) {
-    if (__builtin_expect(!rise(clkNow), 1)) {
-      pendingValid_ = false;
-      // commit() is gated by pendingValid_ alone: only a probe bound to a
-      // lane reads the dropped flags, so an unbound loop skips the clear.
-      if (!pendingLanes_.empty())
-        clear_pending();
-      return;
-    }
-    pendingValid_ = true;
-    const std::size_t n = q_.size();
-    // One control read per loop (not per lane).
-    const bool r = rst_->toBool();
-    const bool e = en_->toBool();
-    const bool go = r | e;
-    go_ = go;
-    // A disabled edge samples nothing: qNext keeps its value and commit()
-    // skips the walk. Only a lane a consumer bound carries a write-intent
-    // flag; nobody reads the flag of an unbound lane.
-    if (!pendingLanes_.empty())
-      for (const std::size_t k : pendingLanes_)
-        pending_[k] = static_cast<char>(go);
-    if (!go)
-      return;
-    // Base pointers hoisted out of the walk (same shape as commit()).
-    const std::uint64_t *const *const srcs = r ? init_.data() : d_.data();
-    const unsigned *const words = words_.data();
-    const std::size_t *const laneOff = laneOff_.data();
-    std::uint64_t *const store = qStore_.data();
-    for (std::size_t i = 0; i < n; ++i) {
-      const std::uint64_t *src = srcs[i];
-      std::uint64_t *next = store + laneOff[i];
-      if (words[i] == 1) {
-        next[0] = src[0];
-      } else {
-        for (unsigned w = 0; w < words[i]; ++w)
-          next[w] = src[w];
-      }
-    }
-  }
-
-  // Applies pending updates, writes back through the lane's q pointer, and
-  // returns the per-lane dirty bitmap (bit i set == lane i's q changed).
-  // The returned bitmap is consumed (and cleared) by the wake walk
-  // (FusedLaneWake/FlatLaneWake::apply), so no upfront memset: the only
-  // reader in generated code clears as it walks, and add_lanes
-  // zero-initializes once.
-  std::vector<std::uint64_t> &commit() {
-    // One commit per edge: the runner calls commit() again on the falling
-    // edge, where there is nothing left to apply. pending_ is deliberately
-    // not cleared per lane: writes are observed after commit (see
-    // lane_pending), so the flag has to outlive the apply.
-    if (__builtin_expect(!pendingValid_, 0))
-      return dirty_;
-    pendingValid_ = false;
-    const std::size_t n = q_.size();
-    // One rst/en per loop: lane 0's flag stands for every lane, so an edge
-    // that found the loop disabled sampled nothing and skips the walk.
-    if (n == 0 || !go_)
-      return dirty_;
-    for (std::size_t i = 0; i < n; ++i) {
-      std::uint64_t *q = q_[i];
-      const std::uint64_t *next = qStore_.data() + laneOff_[i];
-      bool changed = false;
-      for (unsigned w = 0; w < words_[i]; ++w) {
-        changed |= q[w] != next[w];
-        q[w] = next[w];
-      }
-      if (changed)
-        mark_bit(dirty_.data(), i);
-    }
-    return dirty_;
-  }
-
   // Tick-fuse single-phase update: consumed (and cleared) by the wake walk
   // (FusedLaneWake/FlatLaneWake::apply) — see commit().
   std::vector<std::uint64_t> &direct_commit() {
-    clkPrev_ = true;
     // One control read per loop; a disabled edge skips the whole lane walk
     // (qNext keeps its last value, exactly as a per-lane `continue` would).
     const bool r = rst_->toBool();
@@ -266,7 +165,6 @@ public:
   // (lane_write_data), which this walk writes directly.
   std::vector<std::uint64_t> &direct_commit_marked(const std::uint64_t *marks,
                                                    std::size_t words) {
-    clkPrev_ = true;
     const bool r = rst_->toBool();
     if (__builtin_expect(r | en_->toBool(), 1)) {
       if (__builtin_expect(oneWord_, 1)) {
@@ -384,7 +282,6 @@ public:
     }
     const bool r = rst_->toBool();
     const bool go = r | en_->toBool();
-    clkPrev_ = true;
     if (go) {
       // A stale loop or a reset selects every lane; otherwise the
       // always-marked lanes join the marks set since the last visit.
@@ -438,7 +335,6 @@ public:
     const bool go = r | en_->toBool();
     const bool fanout = marks0_ != nullptr;
     const std::uint64_t marked = fanout ? *marks0_ : 0;
-    clkPrev_ = true;
     if (go) {
       // No comb fanout commits on every enabled edge; otherwise the lane is
       // selected by a stale loop (its last visit found it disabled), by an
@@ -606,23 +502,15 @@ private:
       pending_[lanes[k]] = v;
   }
 
-  void clear_pending() {
-    char *const p = pending_.data();
-    for (std::size_t i = 0; i < pending_.size(); ++i)
-      p[i] = 0;
-  }
 
   std::vector<std::uint64_t *> q_;
   std::vector<std::uint64_t *> d_;
   std::vector<const std::uint64_t *> init_;
   std::vector<unsigned> words_;
-  std::vector<std::uint64_t> qStore_;
-  std::vector<std::size_t> laneOff_;
   std::vector<char> pending_;
   std::vector<std::size_t> pendingLanes_;  // lanes bound via lane_pending()
   std::vector<char> pendingSeen_;
   std::vector<std::uint64_t> dirty_;
-  bool pendingValid_ = false;  // compute ran, commit still owes this edge
   std::size_t n_ = 0;
   std::size_t pendingCount_ = 0;
   const std::size_t *pendingBase_ = nullptr;
@@ -639,7 +527,7 @@ private:
 // so stage rings, sampled and qNext are per-lane word vectors of
 // lane.words entries; tap reads build a Wire<W> on the fly via the
 // explicit template argument the emitter knows.
-class DelayLoop : public BaseLoop {
+class DelayLoop {
 public:
   struct Lane {
     std::uint64_t *q;
@@ -653,15 +541,9 @@ public:
 
   void add_lanes(std::initializer_list<Lane> lanes) {
     for (const Lane &lane : lanes) {
-      if (!lanes_.empty() && (lane.rst != lanes_.front().rst ||
-                              lane.en != lanes_.front().en))
-        sharedCtrl_ = false;
       lanes_.push_back(lane);
       stages_.emplace_back(std::size_t(lane.depth) * lane.words, 0);
       head_.push_back(0);
-      sampled_.emplace_back(lane.words, 0);
-      qNext_.emplace_back(lane.words, 0);
-      pendingReset_.push_back(0);
       pending_.push_back(0);
     }
     dirty_.assign(loop_word_count(lanes_.size()), 0);
@@ -669,57 +551,6 @@ public:
   }
 
   std::size_t size() const { return lanes_.size(); }
-
-  // Same single verb as RegLoop: the level decides the edge, so a tick that
-  // reports the falling level keeps the stored level honest for the next one.
-  void compute(bool clkNow) {
-    if (__builtin_expect(!rise(clkNow), 1)) {
-      clear_pending();
-      return;
-    }
-    const std::size_t n = lanes_.size();
-    if (sharedCtrl_) {
-      // Uniform rst/en: one read replaces two dependent loads per lane.
-      const bool r = lanes_[0].rst->toBool();
-      const bool e = lanes_[0].en->toBool();
-      const bool go = r | e;
-      for (std::size_t i = 0; i < n; ++i) {
-        const Lane &lane = lanes_[i];
-        pendingReset_[i] = r;
-        pending_[i] = static_cast<char>(go);
-        if (r) {
-          for (unsigned w = 0; w < lane.words; ++w)
-            qNext_[i][w] = lane.init[w];
-        } else if (e) {
-          for (unsigned w = 0; w < lane.words; ++w)
-            sampled_[i][w] = lane.d[w];
-          const std::uint64_t *stage =
-              stages_[i].data() + std::size_t(next_head(i, lane.depth)) * lane.words;
-          for (unsigned w = 0; w < lane.words; ++w)
-            qNext_[i][w] = stage[w];
-        }
-      }
-      return;
-    }
-    for (std::size_t i = 0; i < n; ++i) {
-      const Lane &lane = lanes_[i];
-      const bool r = lane.rst->toBool();
-      const bool e = lane.en->toBool();
-      pendingReset_[i] = r;
-      pending_[i] = static_cast<char>(r | e);
-      if (r) {
-        for (unsigned w = 0; w < lane.words; ++w)
-          qNext_[i][w] = lane.init[w];
-      } else if (e) {
-        for (unsigned w = 0; w < lane.words; ++w)
-          sampled_[i][w] = lane.d[w];
-        const std::uint64_t *stage =
-            stages_[i].data() + std::size_t(next_head(i, lane.depth)) * lane.words;
-        for (unsigned w = 0; w < lane.words; ++w)
-          qNext_[i][w] = stage[w];
-      }
-    }
-  }
 
   struct CommitResult {
     const std::vector<std::uint64_t> &tailDirty;
@@ -734,6 +565,7 @@ public:
       const Lane &lane = lanes_[i];
       const bool r = lane.rst->toBool();
       const bool e = lane.en->toBool();
+      pending_[i] = static_cast<char>(r | e);
       if (__builtin_expect(!(r | e), 0))
         continue;
       const std::uint64_t *next = r ? lane.init
@@ -762,47 +594,12 @@ public:
     return CommitResult{dirty_, advanced_};
   }
 
-  CommitResult commit() {
-    const std::size_t n = lanes_.size();
-    zero_words(dirty_);
-    zero_words(advanced_);
-    for (std::size_t i = 0; i < n; ++i) {
-      if (__builtin_expect(pending_[i] != 0, 0)) {
-        const Lane &lane = lanes_[i];
-        std::uint64_t *q = lane.q;
-        const std::uint64_t *next = qNext_[i].data();
-        bool changed = false;
-        for (unsigned w = 0; w < lane.words; ++w) {
-          changed |= q[w] != next[w];
-          q[w] = next[w];
-        }
-        if (pendingReset_[i]) {
-          for (unsigned s = 0; s < lane.depth; ++s)
-            for (unsigned w = 0; w < lane.words; ++w)
-              stages_[i][std::size_t(s) * lane.words + w] = lane.init[w];
-          head_[i] = 0;
-        } else {
-          std::uint64_t *stage =
-              stages_[i].data() + std::size_t(head_[i]) * lane.words;
-          for (unsigned w = 0; w < lane.words; ++w)
-            stage[w] = sampled_[i][w];
-          head_[i] = next_head(i, lane.depth);
-        }
-        pending_[i] = 0;
-        mark_bit(advanced_.data(), i);
-        if (changed)
-          mark_bit(dirty_.data(), i);
-      }
-    }
-    return CommitResult{dirty_, advanced_};
-  }
-
   bool *lane_pending(std::size_t i) {
     return reinterpret_cast<bool *>(&pending_[i]);
   }
   // Per-lane segment of lane.words entries; callers reinterpret it as
   // Wire<W> (Bits is standard-layout with words_ as its only member).
-  void *lane_qnext_raw(std::size_t i) { return qNext_[i].data(); }
+  void *lane_write_data(std::size_t i) { return lanes_[i].q; }
 
   // Committed tap read for lane i (mirror pycDelayLine::tap); the
   // emitter passes the width it knows as an explicit template argument.
@@ -811,28 +608,6 @@ public:
     Wire<Width> out;
     tapWords(i, depth, out.data());
     return out;
-  }
-
-  // tap_next for per-tap _qNext wires: recompute exactly like
-  // pycDelayLine::tap_next for lane i.
-  template <unsigned Width>
-  Wire<Width> lane_tap_next(std::size_t i, unsigned depth) const {
-    const Lane &lane = lanes_[i];
-    if (pendingReset_[i]) {
-      Wire<Width> out;
-      for (unsigned w = 0; w < lane.words; ++w)
-        out.data()[w] = lane.init[w];
-      return out;
-    }
-    if (!pending_[i])
-      return lane_tap<Width>(i, depth);
-    if (depth == 1) {
-      Wire<Width> out;
-      for (unsigned w = 0; w < lane.words; ++w)
-        out.data()[w] = sampled_[i][w];
-      return out;
-    }
-    return lane_tap<Width>(i, depth - 1);
   }
 
 private:
@@ -856,22 +631,13 @@ private:
     for (std::size_t i = 0; i < v.size(); ++i)
       v[i] = 0;
   }
-  void clear_pending() {
-    char *const p = pending_.data();
-    for (std::size_t i = 0; i < pending_.size(); ++i)
-      p[i] = 0;
-  }
 
   std::vector<Lane> lanes_;
   std::vector<std::vector<std::uint64_t>> stages_;
   std::vector<unsigned> head_;
-  std::vector<std::vector<std::uint64_t>> sampled_;
-  std::vector<std::vector<std::uint64_t>> qNext_;
   std::vector<char> pending_;       // 0/1, stable address via lane_pending
-  std::vector<char> pendingReset_;  // 0/1
   std::vector<std::uint64_t> dirty_;
   std::vector<std::uint64_t> advanced_;
-  bool sharedCtrl_ = true;  // all lanes share one rst and one en pointer
 };
 
 }  // namespace pyc::cpp

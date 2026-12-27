@@ -190,18 +190,18 @@ public:
     dataDirty = false;
   }
 
-  void tick_sample() { sample_impl(this->rise(this->clk.toBool())); }
+  void tick_sample() { sample_impl(); }
 
   change_mask_t step() {
-    sample_impl(true);
+    sample_impl();
     return tick_commit();
   }
 
 private:
-  void sample_impl(const bool posedge) {
+  void sample_impl() {
     for (unsigned k = 0; k < WPorts; ++k) {
       pendingWrite[k] = false;
-      if (posedge && wvalid[k]->toBool()) {
+      if (wvalid[k]->toBool()) {
         pendingWrite[k] = true;
         latchedWaddr[k] = toIndex(*waddr[k]);
         latchedWdata[k] = *wdata[k];

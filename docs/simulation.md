@@ -61,7 +61,7 @@ class pyc_reg {
     Wire<Width> qNext{};
     bool pending = false;
 
-    void tick_sample();  // 阶段1: 检测上升沿，计算 qNext
+    void tick_sample();  // 阶段1: 计算 qNext（由调用者保证在上升沿调用）
     void tick_commit();   // 阶段2: 原子提交 q = qNext
 };
 ```

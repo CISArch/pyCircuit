@@ -39,15 +39,14 @@ enum ComponentFlags : std::uint32_t {
 };
 
 // Clocked single-port element: owns the clock wiring and exposes exactly three
-// entries.
+// entries. The caller invokes them at a rising edge of the element's clock.
 //
-//   eval()         single phase: detect the edge, sample, publish, return the
-//                  change mask. The parent schedule calls it where no reader can
-//                  observe the new value in the same pass.
-//   tick_sample()  fallback, first half: detects the edge and stages the next
-//                  value. Called every step, so it also keeps the stored clock
-//                  level in sync.
-//   tick_commit()  fallback, second half: publish what was staged (derived).
+//   eval()         single phase: sample, publish, return the change mask. The
+//                  parent schedule calls it where no reader can observe the new
+//                  value in the same pass.
+//   tick_sample()  two-phase form, first half: stage the next value.
+//   tick_commit()  two-phase form, second half: publish what was staged
+//                  (derived).
 template <class Derived>
 class ClockedElement : public BaseElement {
 public:
@@ -56,31 +55,14 @@ public:
   explicit ClockedElement(Wire<1> &clk) : clk(clk) {}
 
   inline change_mask_t eval() {
-    if (__builtin_expect(!rise(clk.toBool()), 1))
-      return 0;
     pending = static_cast<Derived *>(this)->sample();
     return static_cast<Derived *>(this)->tick_commit();
   }
 
-  inline void tick_sample() {
-    if (__builtin_expect(!rise(clk.toBool()), 1))
-      return;
-    pending = static_cast<Derived *>(this)->sample();
-  }
-
-  // Edge detection for this component's clock domain: the only state is the
-  // previous level, which belongs to the component that owns the wire.
-  inline bool rise(bool clkNow) {
-    const bool isRise = !clkPrev && clkNow;
-    clkPrev = clkNow;
-    return isRise;
-  }
+  inline void tick_sample() { pending = static_cast<Derived *>(this)->sample(); }
 
   Wire<1> &clk;
-  bool clkPrev = false;
   bool pending = false;
-
-  inline void step_sample() { pending = static_cast<Derived *>(this)->sample(); }
 };
 
 } // namespace pyc::cpp

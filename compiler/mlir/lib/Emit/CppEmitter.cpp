@@ -1854,7 +1854,7 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
           const std::string loop = "delay_loop_" + std::to_string(key);
           return {"", loop + ".lane_pending(" + std::to_string(lane) + "u)",
                   "reinterpret_cast<pyc::cpp::Wire<" + std::to_string(dw) +
-                      "> *>(" + loop + ".lane_qnext_raw(" +
+                      "> *>(" + loop + ".lane_write_data(" +
                       std::to_string(lane) + "u))"};
         }
       }
@@ -2578,7 +2578,7 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
                                      std::to_string(lane) + "u)";
                           loopQNext = "reinterpret_cast<pyc::cpp::Wire<" +
                                       std::to_string(dw) + "> *>(" + loop +
-                                      ".lane_qnext_raw(" +
+                                      ".lane_write_data(" +
                                       std::to_string(lane) + "u))";
                           tapViewRef = "&" + loop;
                           tapLane = std::to_string(lane) + "u";
@@ -5129,9 +5129,9 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
        << "." << commitVerb << "(), _pyc_comb_dirty);\n";
   }
   for (auto r : regs)
-    os << "    " << nt.get(r.getQ()) << "_inst->step_sample();\n";
+    os << "    " << nt.get(r.getQ()) << "_inst->tick_sample();\n";
   for (auto delay : delayLines)
-    os << "    " << nt.get(delay.getQ()) << "_inst->step_sample();\n";
+    os << "    " << nt.get(delay.getQ()) << "_inst->tick_sample();\n";
   emitFusedCommit();
   for (auto r : regs) {
     std::string key = nt.get(r.getQ()) + "_inst";
