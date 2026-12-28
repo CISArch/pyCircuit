@@ -1,18 +1,19 @@
-// Model-level eval gate fixture: 17 combs and one register so the gate is
-// emitted (>=16 combs) and post-commit state changes must invalidate it.
+// Model-level eval gate fixture: 17 combs, one register and one tapped delay
+// line so the gate is emitted (>=16 combs) and post-commit state changes must
+// invalidate it.
 module attributes {pyc.top = @eval_gate_model,
                    pyc.frontend.contract = "pycircuit"} {
   func.func @eval_gate_model(
-      %clk: !pyc.clock, %rst: !pyc.reset, %a: i8, %b: i8) -> (i8, i8)
-      attributes {arg_names = ["clk", "rst", "a", "b"],
-                  result_names = ["sum", "state"],
+      %clk: !pyc.clock, %rst: !pyc.reset, %a: i8, %b: i8, %d: i8)
+      -> (i8, i8, i8, i8, i8)
+      attributes {arg_names = ["clk", "rst", "a", "b", "d"],
+                  result_names = ["sum", "state", "tap", "tap_plus", "tail"],
                   pyc.kind = "module", pyc.inline = "false", pyc.params = "{}",
                   pyc.base = "eval_gate_model",
                   pyc.struct.metrics = "{\"ast_node_count\":0,\"collection_count\":0,\"collection_instance_count\":0,\"estimated_inline_cost\":0,\"hardware_call_count\":0,\"instance_count\":0,\"loop_count\":0,\"module_call_count\":0,\"module_family_collection_count\":0,\"repeat_pressure\":0,\"repeated_body_clusters\":[],\"source_loc\":0,\"state_alloc_count\":0,\"state_call_count\":0}",
                   pyc.struct.collections = "[]", pyc.value_params = [],
                   pyc.value_param_types = []} {
     %init = pyc.constant 0 : i8
-    %en = pyc.constant 1 : i1
     %c1 = pyc.comb(%a, %b) : (i8, i8) -> i8 {
     ^bb0(%x: i8, %y: i8):
       %r1 = pyc.add %x, %y : i8, i8 -> i8
@@ -99,6 +100,12 @@ module attributes {pyc.top = @eval_gate_model,
       %r17 = pyc.add %x, %y : i8, i8 -> i8
       pyc.yield %r17 : i8
     }
-    func.return %c17, %q : i8, i8
+    %z0 = pyc.reg %clk, %rst, %d, %init : i8
+    %z1 = pyc.reg %clk, %rst, %z0, %init : i8
+    %z2 = pyc.reg %clk, %rst, %z1, %init : i8
+    %z3 = pyc.reg %clk, %rst, %z2, %init : i8
+    %five = pyc.constant 5 : i8
+    %z1_plus = pyc.add %z1, %five : i8, i8 -> i8
+    func.return %c17, %q, %z2, %z1_plus, %z3 : i8, i8, i8, i8, i8
   }
 }

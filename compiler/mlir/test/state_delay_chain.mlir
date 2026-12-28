@@ -14,8 +14,12 @@
 // CHECK: pyc.alias
 // CHECK-SAME: pyc.name = "architectural_tap"
 // CHECK-NOT: pyc.reg
-// CHECK-LABEL: func.func @keep_fanout
+// CHECK-LABEL: func.func @keep_fully_read_chain
+// CHECK-COUNT-2: pyc.reg
+// CHECK-NOT: pyc.delay_line
+// CHECK-LABEL: func.func @tap_partly_read_chain
 // CHECK: pyc.delay_line
+// CHECK-SAME: depth = 3 : i64
 // CHECK: pyc.delay_tap
 // CHECK-SAME: depth = 1 : i64
 // CHECK-NOT: pyc.reg
@@ -63,11 +67,19 @@ module {
     func.return %q1 : i8
   }
 
-  func.func @keep_fanout(%clk: !pyc.clock, %rst: !pyc.reset, %in: i8) -> (i8, i8) {
+  func.func @keep_fully_read_chain(%clk: !pyc.clock, %rst: !pyc.reset, %in: i8) -> (i8, i8) {
     %init = pyc.constant 0 : i8
     %q0 = pyc.reg %clk, %rst, %in, %init : i8
     %q1 = pyc.reg %clk, %rst, %q0, %init : i8
     func.return %q0, %q1 : i8, i8
+  }
+
+  func.func @tap_partly_read_chain(%clk: !pyc.clock, %rst: !pyc.reset, %in: i8) -> (i8, i8) {
+    %init = pyc.constant 0 : i8
+    %q0 = pyc.reg %clk, %rst, %in, %init : i8
+    %q1 = pyc.reg %clk, %rst, %q0, %init : i8
+    %q2 = pyc.reg %clk, %rst, %q1, %init : i8
+    func.return %q0, %q2 : i8, i8
   }
 
   func.func @keep_stateful_fanout(

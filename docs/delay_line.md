@@ -26,7 +26,8 @@ frontend 为平衡周期插入的 `_v5_bal_*` 串行寄存器链，在 C++ model
 `pyc-eliminate-dead-state` → `pyc-combine-delay-chains`（成链 + 等价 history 共享）。
 
 - **成链**：`consumer.next` 只经透明 alias 到达前驱 `q`，且 clk/rst/init 等价；
-  中间级允许只读 fanout，改写成 `delay_tap`。
+  中间级允许只读 fanout，改写成 `delay_tap`。所有中间级都被读取的链不折叠：
+  环形历史只省掉无人读取的级，抽头级仍要每拍读出，而保留成寄存器可以按值变化唤醒读者。
 - **共享**：完全相同（输入、深度、init、控制）的 delay_line 合并为一个。
 - **retiming**：单源 computed pipeline 与“共同 delay 下沉”。收益来自**跨拍组合融合**
   （消费者 cone 下沉到 `source.next`，与生产者在同一个调度 comb 区域内共享子表达式），
@@ -68,8 +69,8 @@ C++ 缓存 key 包含 trace 字段与 probe alias 路径，避免旧头文件被
 ## 7. C++ 后端表示
 
 - `pyc_delay_line<W,N>`：环形历史；`tick_commit()` 返回“尾部是否变化”，
-  `has_pending()` 表示本拍是否推进。tail 与 tap 消费者**分别唤醒**：tail 只在值变化时，
-  tap 在每次有效推进时（所有级整体移位）。
+  `has_pending()` 表示本拍是否推进。tap 是变化调度图的节点，值存在 struct 成员里：
+  `tick_sample()` 读出下一值，`tick_commit()` 只在值变化时写回并唤醒消费者，与 tail 一致。
 - probe/VCD 把 delay tail、tap 与 slice 通过 `StateStorageSource` 解析到同一个存储。
 - 每个时钟域只做一次沿检测（`fastEdge`），所有 reg/delay_line 共享。
 
