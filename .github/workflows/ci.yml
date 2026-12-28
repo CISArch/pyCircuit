@@ -53,10 +53,51 @@ jobs:
             echo "should_run=true" >> "$GITHUB_OUTPUT"
           fi
 
-  lint:
-    name: "G0: Python Checks"
+  # Pick the runner for the remaining jobs: prefer the local self-hosted
+  # runners when at least one is online and idle, otherwise fall back to the
+  # GitHub-hosted runner. Requires the repo secret RUNNERS_READ_TOKEN
+  # (fine-grained PAT with Administration: read, or classic PAT with repo scope);
+  # when it is missing we fall back to ubuntu-latest so CI keeps working.
+  # Fork PRs always run on GitHub-hosted runners (untrusted code).
+  pick_runner:
+    name: "Route: Choose Runner"
     runs-on: ubuntu-latest
     needs: gate
+    if: needs.gate.outputs.should_run == 'true'
+    outputs:
+      runner: ${{ steps.pick.outputs.runner }}
+    steps:
+      - id: pick
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.RUNNERS_READ_TOKEN }}
+        run: |
+          set -uo pipefail
+          if [[ "${{ github.event_name }}" == "pull_request" && \
+                "${{ github.event.pull_request.head.repo.full_name }}" != "${{ github.repository }}" ]]; then
+            echo "fork PR: use GitHub-hosted runner"
+            echo "runner=ubuntu-latest" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ -z "${GH_TOKEN:-}" ]]; then
+            echo "::warning title=RUNNERS_READ_TOKEN missing::falling back to ubuntu-latest"
+            echo "runner=ubuntu-latest" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          idle=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runners?per_page=100" \
+            --jq '[.runners[] | select(.status == "online" and (.busy | not))] | length' 2>/dev/null || true)
+          idle=${idle:-0}
+          echo "online idle self-hosted runners: ${idle}"
+          if [[ "${idle}" -gt 0 ]]; then
+            echo "runner=self-hosted" >> "$GITHUB_OUTPUT"
+          else
+            echo "runner=ubuntu-latest" >> "$GITHUB_OUTPUT"
+          fi
+
+  lint:
+    name: "G0: Python Checks"
+    runs-on: ${{ needs.pick_runner.outputs.runner }}
+    needs: [gate, pick_runner]
     if: needs.gate.outputs.should_run == 'true'
     steps:
       - name: Checkout
@@ -99,8 +140,8 @@ jobs:
 
   build-linux:
     name: "G0: Build Toolchain (Linux)"
-    runs-on: ubuntu-24.04
-    needs: [gate, lint]
+    runs-on: ${{ needs.pick_runner.outputs.runner }}
+    needs: [gate, lint, pick_runner]
     if: needs.gate.outputs.should_run == 'true'
     steps:
       - name: Checkout
@@ -161,8 +202,8 @@ jobs:
 
   gate-g1-linux:
     name: "G1: Examples + Semantic Gates (Linux)"
-    runs-on: ubuntu-24.04
-    needs: [gate, build-linux]
+    runs-on: ${{ needs.pick_runner.outputs.runner }}
+    needs: [gate, build-linux, pick_runner]
     if: needs.gate.outputs.should_run == 'true'
     timeout-minutes: 90
     steps:
@@ -328,8 +369,8 @@ jobs:
 
   gate-g2-linux:
     name: "G2: Cross-backend Sims (Linux)"
-    runs-on: ubuntu-24.04
-    needs: [gate, build-linux]
+    runs-on: ${{ needs.pick_runner.outputs.runner }}
+    needs: [gate, build-linux, pick_runner]
     if: needs.gate.outputs.should_run == 'true'
     timeout-minutes: 120
     steps:
@@ -406,8 +447,8 @@ jobs:
 
   wheel-linux:
     name: "G0: Wheel Smoke (Linux)"
-    runs-on: ubuntu-24.04
-    needs: [gate, build-linux]
+    runs-on: ${{ needs.pick_runner.outputs.runner }}
+    needs: [gate, build-linux, pick_runner]
     if: needs.gate.outputs.should_run == 'true'
     steps:
       - name: Checkout
