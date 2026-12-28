@@ -2811,6 +2811,10 @@ def _cmd_build(args: argparse.Namespace) -> int:
                 "-Wno-UNUSEDSIGNAL",
                 "-Wno-WIDTHEXPAND",
                 "--quiet",
+                # Verilator's --build make otherwise defaults to -j1; let the
+                # C++ phase share the same parallelism as --jobs.
+                "-j",
+                str(jobs),
             ]
             cmd.extend(
                 [

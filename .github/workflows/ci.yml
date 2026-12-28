@@ -20,6 +20,10 @@ env:
   VERILATOR_VERSION: "5.048"
   CMAKE_BUILD_TYPE: Release
   PYC_GATE_RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+  # Local self-hosted runners have ~40 cores; the gate scripts default to 4
+  # (sized for GitHub-hosted 4-core machines).
+  PYC_SIM_JOBS: "16"
+  PYC_EXAMPLE_JOBS: "16"
 
 jobs:
   # Skip the duplicate push run when the pushed branch has an open PR —
@@ -249,6 +253,9 @@ jobs:
       - name: Run G1 gates (examples + semantic regressions)
         id: g1
         shell: bash
+        env:
+          # Independent cases run concurrently (script needs pyCircuit's PYC_CASE_JOBS support).
+          PYC_CASE_JOBS: ${{ needs.pick_runner.outputs.runner == 'self-hosted' && '4' || '1' }}
         run: |
           set -euxo pipefail
           export PYC_TOOLCHAIN_ROOT="$PWD/.pycircuit_out/toolchain/install"
@@ -415,6 +422,8 @@ jobs:
       - name: Run G2 gates (run_sims)
         id: g2
         shell: bash
+        env:
+          PYC_CASE_JOBS: ${{ needs.pick_runner.outputs.runner == 'self-hosted' && '4' || '1' }}
         run: |
           set -euxo pipefail
           export PYC_TOOLCHAIN_ROOT="$PWD/.pycircuit_out/toolchain/install"
