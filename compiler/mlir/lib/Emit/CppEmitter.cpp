@@ -15,6 +15,7 @@
 #include "mlir/IR/Visitors.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/SCCIterator.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/STLExtras.h"
@@ -39,8 +40,61 @@
 
 using namespace mlir;
 
+namespace {
+struct DepNode {
+  llvm::SmallVector<DepNode *, 4> reads;
+};
+}
+
+namespace llvm {
+template <> struct GraphTraits<DepNode *> {
+  using NodeRef = DepNode *;
+  using ChildIteratorType = SmallVectorImpl<DepNode *>::iterator;
+  static NodeRef getEntryNode(NodeRef node) { return node; }
+  static ChildIteratorType child_begin(NodeRef node) {
+    return node->reads.begin();
+  }
+  static ChildIteratorType child_end(NodeRef node) { return node->reads.end(); }
+};
+}
+
 namespace pyc {
 namespace {
+
+static std::vector<llvm::SmallVector<unsigned>>
+readersFirstSccs(std::vector<DepNode> &nodes) {
+  DepNode root;
+  for (DepNode &node : nodes)
+    root.reads.push_back(&node);
+  std::vector<llvm::SmallVector<unsigned>> sccs;
+  for (auto it = llvm::scc_begin(&root); !it.isAtEnd(); ++it) {
+    llvm::SmallVector<unsigned> scc;
+    for (DepNode *node : *it)
+      if (node != &root)
+        scc.push_back(static_cast<unsigned>(node - nodes.data()));
+    if (!scc.empty())
+      sccs.push_back(std::move(scc));
+  }
+  std::reverse(sccs.begin(), sccs.end());
+  return sccs;
+}
+
+struct UpdateUnit {
+  enum Kind {
+    DelayLoop,
+    RegLoop,
+    Reg,
+    DelayLine,
+    Fifo,
+    AsyncMem,
+    SyncMem,
+    AsyncFifo,
+    CdcSync
+  };
+  Kind kind;
+  Operation *op = nullptr;
+  int64_t loop = 0;
+};
 
 // A function argument feeds only sequential clock ports when every use is a
 // clock operand, an alias/wire, or an instance port that is itself clock-only.
@@ -1700,13 +1754,16 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
   for (auto inst : instances)
     for (Value out : inst.getResults())
       stateOutputs.insert(out);
-  auto dependsOnState = [&](Value root) -> bool {
+  auto stateReads = [&](Value root) {
+    llvm::SmallVector<Value> found;
     llvm::SmallSet<Operation *, 32> visited;
     llvm::SmallVector<Value> work{root};
     while (!work.empty()) {
       Value v = work.pop_back_val();
-      if (stateOutputs.count(v))
-        return true;
+      if (stateOutputs.count(v)) {
+        found.push_back(v);
+        continue;
+      }
       Operation *def = v.getDefiningOp();
       if (!def || isa<pyc::CombOp>(def))
         continue; // top port, or comb boundary evaluated before the edge
@@ -1724,8 +1781,9 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
         }
       }
     }
-    return false;
+    return found;
   };
+  auto dependsOnState = [&](Value root) { return !stateReads(root).empty(); };
   bool tickFuseSingleClock = true;
   std::string tickFuseClk;
   auto noteTickFuseClk = [&](Value clk) {
@@ -1858,6 +1916,105 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
     unsigned idx = delayReset[dbk];
     if (llvm::find(delayResetSignals, idx) == delayResetSignals.end())
       delayResetSignals.push_back(idx);
+  }
+
+  llvm::DenseSet<int64_t> cyclicRegLoops;
+  for (int64_t loopId : phasedRegLoopIds) {
+    auto &lanes = regLoopRegs[loopId];
+    llvm::DenseMap<Value, unsigned> laneOf;
+    for (auto [i, r] : llvm::enumerate(lanes))
+      laneOf[r.getQ()] = i;
+    std::vector<DepNode> nodes(lanes.size());
+    bool readsSibling = false;
+    for (auto [i, r] : llvm::enumerate(lanes))
+      for (Value root : {r.getNext(), r.getInit()})
+        for (Value state : stateReads(root)) {
+          auto it = laneOf.find(state);
+          if (it == laneOf.end() || it->second == i)
+            continue;
+          nodes[i].reads.push_back(&nodes[it->second]);
+          readsSibling = true;
+        }
+    if (!readsSibling)
+      continue;
+    const auto sccs = readersFirstSccs(nodes);
+    if (sccs.size() != lanes.size()) {
+      cyclicRegLoops.insert(loopId);
+      continue;
+    }
+    llvm::SmallVector<pyc::RegOp> ordered;
+    for (const auto &scc : sccs)
+      ordered.push_back(lanes[scc.front()]);
+    lanes = std::move(ordered);
+  }
+
+  std::vector<UpdateUnit> units;
+  for (int64_t dbk : delayLoopIds)
+    units.push_back({UpdateUnit::DelayLoop, nullptr, dbk});
+  for (int64_t loopId : phasedRegLoopIds)
+    units.push_back({UpdateUnit::RegLoop, nullptr, loopId});
+  for (auto r : regs)
+    units.push_back({UpdateUnit::Reg, r});
+  for (auto delay : delayLines)
+    units.push_back({UpdateUnit::DelayLine, delay});
+  for (auto fifo : fifos)
+    units.push_back({UpdateUnit::Fifo, fifo});
+  for (auto mem : asyncMemNMs)
+    units.push_back({UpdateUnit::AsyncMem, mem});
+  for (auto mem : syncMemNMs)
+    units.push_back({UpdateUnit::SyncMem, mem});
+  for (auto fifo : asyncFifos)
+    units.push_back({UpdateUnit::AsyncFifo, fifo});
+  for (auto sync : cdcSyncs)
+    units.push_back({UpdateUnit::CdcSync, sync});
+  auto unitOps = [&](const UpdateUnit &unit) {
+    llvm::SmallVector<Operation *> ops;
+    if (unit.kind == UpdateUnit::DelayLoop)
+      for (pyc::DelayLineOp dl : delayLoopLines[unit.loop])
+        ops.push_back(dl);
+    else if (unit.kind == UpdateUnit::RegLoop)
+      for (pyc::RegOp r : regLoopRegs[unit.loop])
+        ops.push_back(r);
+    else
+      ops.push_back(unit.op);
+    return ops;
+  };
+  llvm::DenseMap<Value, unsigned> stateUnit;
+  for (auto [u, unit] : llvm::enumerate(units))
+    for (Operation *op : unitOps(unit))
+      for (Value out : op->getResults())
+        stateUnit[out] = u;
+  llvm::DenseMap<Operation *, llvm::SmallVector<pyc::DelayTapOp>> tapsOfLine;
+  for (auto tap : delayTaps) {
+    auto delay = tap.getLine().getDefiningOp<pyc::DelayLineOp>();
+    if (!delay || !tap.getDepth())
+      return tap.emitError("invalid delay tap source or depth");
+    tapsOfLine[delay.getOperation()].push_back(tap);
+    if (auto it = stateUnit.find(tap.getLine()); it != stateUnit.end()) {
+      const unsigned owner = it->second;
+      stateUnit[tap.getTap()] = owner;
+    }
+  }
+  std::vector<DepNode> unitNodes(units.size());
+  for (auto [u, unit] : llvm::enumerate(units))
+    for (Operation *op : unitOps(unit))
+      for (Value operand : op->getOperands())
+        for (Value state : stateReads(operand)) {
+          auto it = stateUnit.find(state);
+          if (it != stateUnit.end() && it->second != u)
+            unitNodes[u].reads.push_back(&unitNodes[it->second]);
+        }
+  llvm::SmallVector<unsigned> singlePhaseUnits;
+  std::vector<char> twoPhase(units.size(), 0);
+  for (const auto &scc : readersFirstSccs(unitNodes)) {
+    const UpdateUnit &head = units[scc.front()];
+    if (scc.size() == 1 && !(head.kind == UpdateUnit::RegLoop &&
+                             cyclicRegLoops.count(head.loop))) {
+      singlePhaseUnits.push_back(scc.front());
+      continue;
+    }
+    for (unsigned u : scc)
+      twoPhase[u] = 1;
   }
 
   auto regKey = [&](pyc::RegOp r) { return nt.get(r.getQ()); };
@@ -2800,29 +2957,6 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
   }
   for (int64_t dbk : delayLoopIds) {
     os << "  pyc::cpp::DelayLoop delay_loop_" << dbk << ";\n";
-  }
-  std::string fastClkName;
-  bool fastClkUnique = true;
-  auto noteFastClk = [&](Value clk) {
-    std::string name = nt.get(clk);
-    if (fastClkName.empty())
-      fastClkName = std::move(name);
-    else if (fastClkName != name)
-      fastClkUnique = false;
-  };
-  for (auto r : regs)
-    noteFastClk(r.getClk());
-  for (auto delay : delayLines)
-    noteFastClk(delay.getClk());
-  for (int64_t loopId : regLoopIds)
-    for (pyc::RegOp r : regLoopRegs[loopId])
-      noteFastClk(r.getClk());
-  const bool fastEdge = fastClkUnique && !fastClkName.empty();
-  if (!fastEdge && !fusedRegLoopIds.empty())
-    return f.emitError("tick-fuse loops require a single-clock fast edge");
-  if (fastEdge) {
-    os << "  bool _pyc_seq_armed = false;\n";
-    os << "  bool _pyc_commit_needed = false;\n";
   }
   for (auto delay : delayLines) {
     unsigned w = bitWidth(delay.getQ().getType());
@@ -4862,7 +4996,7 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
 
   os << "  }\n\n";
 
-  // tick_sample/tick_commit: two-phase sequential update (hierarchy-aware).
+  // tick_sample/tick_commit: sequential update (hierarchy-aware).
   //
   // Large designs can produce enormous tick bodies (notably JanusBccBackendCompat), which
   // makes a single translation unit fragile and slow to compile. Split tick into helper
@@ -4937,6 +5071,308 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
     }
   }
 
+  auto emitCommitWake = [&](llvm::StringRef condition, Value output,
+                            llvm::StringRef indent = "    ") {
+    emitGuardedMetadataCombFanout(condition, output, os, *schedule, combIndex,
+                                  nt, indent);
+  };
+  auto unitName = [&](const UpdateUnit &unit) -> std::string {
+    switch (unit.kind) {
+    case UpdateUnit::DelayLoop:
+      return "delay_loop_" + std::to_string(unit.loop);
+    case UpdateUnit::RegLoop:
+      return regLoopName(unit.loop);
+    case UpdateUnit::Reg:
+      return nt.get(cast<pyc::RegOp>(unit.op).getQ()) + "_inst";
+    case UpdateUnit::DelayLine:
+      return nt.get(cast<pyc::DelayLineOp>(unit.op).getQ()) + "_inst";
+    case UpdateUnit::Fifo:
+      return nt.get(cast<pyc::FifoOp>(unit.op).getInReady()) + "_inst";
+    case UpdateUnit::AsyncMem:
+      return asyncMemNMInstName.lookup(unit.op);
+    case UpdateUnit::SyncMem:
+      return syncMemNMInstName.lookup(unit.op);
+    case UpdateUnit::AsyncFifo:
+      return nt.get(cast<pyc::AsyncFifoOp>(unit.op).getInReady()) + "_inst";
+    case UpdateUnit::CdcSync:
+      return nt.get(cast<pyc::CdcSyncOp>(unit.op).getOut()) + "_inst";
+    }
+    llvm_unreachable("unknown update unit");
+  };
+  auto emitUnitSample = [&](const UpdateUnit &unit) {
+    const std::string key = unitName(unit);
+    if (unit.kind == UpdateUnit::DelayLoop ||
+        unit.kind == UpdateUnit::RegLoop) {
+      const unsigned rk = unit.kind == UpdateUnit::DelayLoop
+                              ? delayReset.lookup(unit.loop)
+                              : phasedReset.lookup(unit.loop);
+      os << "    if (_pyc_rst_" << rk << ") " << key
+         << ".compute_reset(true); else " << key << ".compute_fast(true);\n";
+    }
+    else if (unit.kind == UpdateUnit::Reg ||
+             unit.kind == UpdateUnit::DelayLine ||
+             unit.kind == UpdateUnit::AsyncMem ||
+             unit.kind == UpdateUnit::SyncMem)
+      os << "    " << key << "->tick_sample();\n";
+    else
+      os << "    " << key << ".tick_sample();\n";
+    if (unit.kind != UpdateUnit::DelayLoop &&
+        unit.kind != UpdateUnit::DelayLine)
+      return;
+    for (Operation *op : unitOps(unit)) {
+      auto delay = cast<pyc::DelayLineOp>(op);
+      for (pyc::DelayTapOp tap : tapsOfLine.lookup(op)) {
+        auto depth = tap.getDepth();
+        std::string tapExpr;
+        if (unit.kind == UpdateUnit::DelayLoop) {
+          // The tap's own depth indexes the stage, not the loop.
+          const unsigned w = bitWidth(delay.getQ().getType());
+          long lane = 0;
+          for (pyc::DelayLineOp c : delayLoopLines[unit.loop]) {
+            if (c == delay)
+              break;
+            ++lane;
+          }
+          tapExpr = key + ".lane_tap_next<" + std::to_string(w) + ">(" +
+                    std::to_string(lane) + "u, " + std::to_string(*depth) +
+                    "u)";
+        } else {
+          tapExpr = key + "->tap_next(" + std::to_string(*depth) + "u)";
+        }
+        os << "    " << nt.get(tap.getTap()) << "_qNext = " << tapExpr
+           << ";\n";
+      }
+    }
+  };
+  auto emitUnitCommit = [&](const UpdateUnit &unit, bool singlePhase) {
+    switch (unit.kind) {
+    case UpdateUnit::DelayLoop: {
+      // DelayLoop commit: tail-dirty wakes q consumers, advanced wakes tap
+      // consumers (every enabled edge shifts every tap).
+      const int64_t dbk = unit.loop;
+      std::string loop = "delay_loop_" + std::to_string(dbk);
+      os << "    const auto &_pyc_dloop_res_" << dbk << " = " << loop
+         << ".commit();\n";
+      os << "    const auto &_pyc_dloop_tail_" << dbk
+         << " = _pyc_dloop_res_" << dbk << ".tailDirty;\n";
+      os << "    const auto &_pyc_dloop_adv_" << dbk
+         << " = _pyc_dloop_res_" << dbk << ".advanced;\n";
+      unsigned lane = 0;
+      unsigned openWord = ~0u;
+      for (pyc::DelayLineOp dl : delayLoopLines[dbk]) {
+        const std::string condT = "((_pyc_dloop_tail_" + std::to_string(dbk) +
+            "[" + std::to_string(lane >> 6) + "u] >> " +
+            std::to_string(lane & 63) + "u) & 1u)";
+        const std::string condA = "((_pyc_dloop_adv_" + std::to_string(dbk) +
+            "[" + std::to_string(lane >> 6) + "u] >> " +
+            std::to_string(lane & 63) + "u) & 1u)";
+        const bool qWake = hasMetadataCombFanout(dl.getQ(), *schedule, combIndex);
+        llvm::SmallVector<pyc::DelayTapOp> tapWakes;
+        for (pyc::DelayTapOp tap : tapsOfLine.lookup(dl))
+          if (hasMetadataCombFanout(tap.getTap(), *schedule, combIndex))
+            tapWakes.push_back(tap);
+        if (qWake || !tapWakes.empty()) {
+          const unsigned wordIdx = lane >> 6;
+          if (openWord != wordIdx) {
+            if (openWord != ~0u)
+              os << "    }\n";
+            const std::string word =
+                std::to_string(dbk) + "[" + std::to_string(wordIdx) + "u]";
+            os << "    if (_pyc_dloop_tail_" << word << " | _pyc_dloop_adv_" << word
+               << ") {\n";
+            openWord = wordIdx;
+          }
+          if (qWake)
+            emitGuardedMetadataCombFanout(condT, dl.getQ(), os, *schedule,
+                                          combIndex, nt, "      ");
+          for (pyc::DelayTapOp tap : tapWakes)
+            emitGuardedMetadataCombFanout(condA, tap.getTap(), os, *schedule,
+                                          combIndex, nt, "      ");
+        }
+        ++lane;
+      }
+      if (openWord != ~0u)
+        os << "    }\n";
+      return;
+    }
+    case UpdateUnit::RegLoop: {
+      // RegLoop commit: per-lane dirty bitmap keeps the change-driven wake as
+      // precise as the per-reg path.
+      const int64_t loopId = unit.loop;
+      std::string loop = regLoopName(loopId);
+      auto commitCall = [&]() -> std::string {
+        if (!singlePhase)
+          return loop + ".commit()";
+        return "(_pyc_rst_" + std::to_string(phasedReset.lookup(loopId)) +
+               ") ? " + loop + ".direct_commit_reset() : " + loop +
+               ".direct_commit_fast()";
+      };
+      llvm::SmallVector<unsigned> wakeOffsets;
+      llvm::SmallVector<std::pair<unsigned, uint64_t>> wakeEntries;
+      for (pyc::RegOp r : regLoopRegs[loopId]) {
+        wakeOffsets.push_back(wakeEntries.size());
+        collectFanoutWordMasks(r.getQ(), *schedule, combIndex, wakeEntries);
+      }
+      wakeOffsets.push_back(wakeEntries.size());
+      if (wakeEntries.empty()) {
+        os << "    " << commitCall() << ";\n";
+        return;
+      }
+      std::string wake = "_pyc_commit_wake_" + loop;
+      const unsigned laneCount = wakeOffsets.size() - 1;
+      if (wakeEntries.size() == laneCount) {
+        os << "    static constexpr pyc::cpp::FlatLaneWake<" << laneCount
+           << "> " << wake << "{{{";
+        llvm::interleaveComma(wakeEntries, os, [&](const auto &e) {
+          os << "{" << e.first << "u, 0x" << llvm::utohexstr(e.second)
+             << "ull}";
+        });
+        os << "}}};\n";
+      } else {
+        os << "    static constexpr pyc::cpp::FusedLaneWake<" << laneCount
+           << ", " << wakeEntries.size() << "> " << wake << "{{{";
+        llvm::interleaveComma(wakeOffsets, os,
+                              [&](unsigned o) { os << o << "u"; });
+        os << "}},{{";
+        llvm::interleaveComma(wakeEntries, os, [&](const auto &e) {
+          os << "{" << e.first << "u, 0x" << llvm::utohexstr(e.second)
+             << "ull}";
+        });
+        os << "}}};\n";
+      }
+      os << "    " << wake << ".apply(" << commitCall()
+         << ", _pyc_comb_dirty);\n";
+      return;
+    }
+    case UpdateUnit::Reg: {
+      auto r = cast<pyc::RegOp>(unit.op);
+      std::string key = nt.get(r.getQ()) + "_inst";
+      if (!hasMetadataCombFanout(r.getQ(), *schedule, combIndex)) {
+        os << "    " << key << "->tick_commit();\n";
+        return;
+      }
+      std::string changed = "_pyc_commit_changed_" + key;
+      os << "    const bool " << changed << " = " << key
+         << "->tick_commit();\n";
+      emitCommitWake(changed, r.getQ());
+      return;
+    }
+    case UpdateUnit::DelayLine: {
+      auto delay = cast<pyc::DelayLineOp>(unit.op);
+      std::string key = nt.get(delay.getQ()) + "_inst";
+      std::string changed = "_pyc_commit_changed_" + key;
+      // Two wake domains: tail-`q` consumers re-evaluate only when the tail
+      // changes, while tap consumers must wake on every advanced edge (each
+      // enabled edge shifts every tap) even when the tail repeats.
+      std::string advanced = "_pyc_commit_advanced_" + key;
+      const bool qWake = hasMetadataCombFanout(delay.getQ(), *schedule, combIndex);
+      llvm::SmallVector<pyc::DelayTapOp> tapWakes;
+      for (pyc::DelayTapOp tap : tapsOfLine.lookup(unit.op))
+        if (hasMetadataCombFanout(tap.getTap(), *schedule, combIndex))
+          tapWakes.push_back(tap);
+      if (!qWake && tapWakes.empty()) {
+        os << "    " << key << "->tick_commit();\n";
+        return;
+      }
+      if (!tapWakes.empty()) {
+        os << "    const bool " << advanced << " = " << key << "->has_pending();\n";
+      }
+      if (qWake) {
+        os << "    const bool " << changed << " = " << key << "->tick_commit();\n";
+        emitCommitWake(changed, delay.getQ());
+      } else {
+        os << "    " << key << "->tick_commit();\n";
+      }
+      for (pyc::DelayTapOp tap : tapWakes)
+        emitCommitWake(advanced, tap.getTap());
+      return;
+    }
+    case UpdateUnit::Fifo: {
+      auto fifo = cast<pyc::FifoOp>(unit.op);
+      std::string key = nt.get(fifo.getInReady()) + "_inst";
+      std::string changed = "_pyc_commit_changed_" + key;
+      os << "    const auto " << changed << " = " << key
+         << ".tick_commit();\n";
+      os << "    if (" << changed << " != 0) " << key << ".eval();\n";
+      emitCommitWake(changed + " & decltype(" + key +
+                         ")::kInReadyChanged",
+                     fifo.getInReady());
+      emitCommitWake(changed + " & decltype(" + key +
+                         ")::kOutValidChanged",
+                     fifo.getOutValid());
+      emitCommitWake(changed + " & decltype(" + key +
+                         ")::kOutDataChanged",
+                     fifo.getOutData());
+      return;
+    }
+    case UpdateUnit::AsyncMem:
+    case UpdateUnit::SyncMem: {
+      const std::string key = unitName(unit);
+      const std::string changed = "_pyc_commit_changed_" + key;
+      const bool anyWake = llvm::any_of(unit.op->getResults(), [&](Value rd) {
+        return hasMetadataCombFanout(rd, *schedule, combIndex);
+      });
+      // A memory with nothing staged by the edge publishes nothing at commit.
+      const std::string guard =
+          singlePhase ? "" : "if (" + key + "->has_pending()) ";
+      const char *verb = singlePhase ? "step" : "tick_commit";
+      if (!anyWake) {
+        os << "    " << guard << key << "->" << verb << "();\n";
+        return;
+      }
+      const char *indent = singlePhase ? "    " : "      ";
+      if (!singlePhase)
+        os << "    " << guard << "{\n";
+      os << indent << "const auto " << changed << " = " << key << "->" << verb
+         << "();\n";
+      for (auto [i, rd] : llvm::enumerate(unit.op->getResults()))
+        emitCommitWake(changed + " & (std::remove_reference_t<decltype(*" + key +
+                           ")>::change_mask_t{1} << " + std::to_string(i) + ")",
+                       rd, indent);
+      if (!singlePhase)
+        os << "    }\n";
+      return;
+    }
+    case UpdateUnit::AsyncFifo: {
+      auto fifo = cast<pyc::AsyncFifoOp>(unit.op);
+      std::string key = nt.get(fifo.getInReady()) + "_inst";
+      std::string changed = "_pyc_commit_changed_" + key;
+      const bool anyWake =
+          hasMetadataCombFanout(fifo.getInReady(), *schedule, combIndex) ||
+          hasMetadataCombFanout(fifo.getOutValid(), *schedule, combIndex) ||
+          hasMetadataCombFanout(fifo.getOutData(), *schedule, combIndex);
+      if (!anyWake) {
+        os << "    " << key << ".tick_commit();\n";
+        return;
+      }
+      os << "    const auto " << changed << " = " << key
+         << ".tick_commit();\n";
+      emitCommitWake(changed + " & decltype(" + key +
+                         ")::kInReadyChanged",
+                     fifo.getInReady());
+      emitCommitWake(changed + " & decltype(" + key +
+                         ")::kOutValidChanged",
+                     fifo.getOutValid());
+      emitCommitWake(changed + " & decltype(" + key +
+                         ")::kOutDataChanged",
+                     fifo.getOutData());
+      return;
+    }
+    case UpdateUnit::CdcSync: {
+      auto sync = cast<pyc::CdcSyncOp>(unit.op);
+      std::string key = nt.get(sync.getOut()) + "_inst";
+      std::string changed = "_pyc_commit_changed_" + key;
+      if (!hasMetadataCombFanout(sync.getOut(), *schedule, combIndex)) {
+        os << "    " << key << ".tick_commit();\n";
+        return;
+      }
+      os << "    const bool " << changed << " = " << key
+         << ".tick_commit();\n";
+      emitCommitWake(changed, sync.getOut());
+      return;
+    }
+    }
+  };
   os << "  void tick_sample() {\n";
   if (!instInfos.empty()) {
     if (parallelInstances) {
@@ -4955,117 +5391,24 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
     }
   }
   os << "    // Local sequential primitives.\n";
-  // Call every edge-driven leaf. arg is the already-classified clock level,
-  // so leaves never re-read the clock wire on the fast path.
-  auto emitEdgeCall = [&](const char *method, llvm::StringRef indent,
-                          const char *arg = nullptr) {
-    for (auto r : regs)
-      os << indent << nt.get(r.getQ()) << "_inst->" << method << "("
-         << (arg ? arg : "") << ");\n";
-    for (auto delay : delayLines)
-      os << indent << nt.get(delay.getQ()) << "_inst->" << method << "("
-         << (arg ? arg : "") << ");\n";
-  };
-  auto emitTapUpdates = [&](llvm::StringRef indent) -> LogicalResult {
-    for (auto tap : delayTaps) {
-      auto delay = tap.getLine().getDefiningOp<pyc::DelayLineOp>();
-      auto depth = tap.getDepth();
-      if (!delay || !depth)
-        return tap.emitError("invalid delay tap source or depth");
-      std::string tapExpr;
-      if (auto idAttr = delay->getAttrOfType<IntegerAttr>("pyc.loop_id")) {
-        // The tap's own depth indexes the stage, not the loop; the loop
-        // key is (clock id, lane depth).
-        if (auto da = delay.getDepth()) {
-          const unsigned w = bitWidth(delay.getQ().getType());
-          const int64_t key =
-              idAttr.getValue().getSExtValue() * 256 +
-              *da;
-          auto it = delayLoopLines.find(key);
-          if (it != delayLoopLines.end()) {
-            long lane = 0;
-            bool hit = false;
-            for (pyc::DelayLineOp c : it->second) {
-              if (c == delay) { hit = true; break; }
-              ++lane;
-            }
-            if (hit)
-              tapExpr = "delay_loop_" + std::to_string(key) +
-                        ".lane_tap_next<" + std::to_string(w) + ">(" +
-                        std::to_string(lane) + "u, " +
-                        std::to_string(*depth) + "u)";
-          }
-        }
-      }
-      if (tapExpr.empty())
-        tapExpr = nt.get(delay.getQ()) + "_inst->tap_next(" +
-                  std::to_string(*depth) + "u)";
-      os << indent << nt.get(tap.getTap()) << "_qNext = " << tapExpr << ";\n";
-    }
-    return success();
-  };
-  auto emitRiseLoopCompute = [&](llvm::StringRef indent) {
-    for (unsigned rk = 0; rk < loopResetSignals.size(); ++rk) {
-      bool hasPhased = llvm::any_of(phasedRegLoopIds, [&](int64_t loopId) {
-        return phasedReset.lookup(loopId) == rk;
-      });
-      bool hasDelay = llvm::any_of(delayLoopIds, [&](int64_t dbk) {
-        return delayReset.lookup(dbk) == rk;
-      });
-      if (!hasPhased && !hasDelay)
-        continue;
-      os << indent << "if (_pyc_rst_" << rk << ") {\n";
-      for (int64_t loopId : phasedRegLoopIds)
-        if (phasedReset.lookup(loopId) == rk)
-          os << indent << "  " << regLoopName(loopId)
-             << ".compute_reset(true);\n";
-      for (int64_t dbk : delayLoopIds)
-        if (delayReset.lookup(dbk) == rk)
-          os << indent << "  delay_loop_" << dbk
-             << ".compute_reset(true);\n";
-      os << indent << "} else {\n";
-      for (int64_t loopId : phasedRegLoopIds)
-        if (phasedReset.lookup(loopId) == rk)
-          os << indent << "  " << regLoopName(loopId)
-             << ".compute_fast(true);\n";
-      for (int64_t dbk : delayLoopIds)
-        if (delayReset.lookup(dbk) == rk)
-          os << indent << "  delay_loop_" << dbk
-             << ".compute_fast(true);\n";
-      os << indent << "}\n";
-    }
-  };
-  if (!fusedRegLoopIds.empty())
-    os << "    bool _pyc_fused_rise = true;\n";
   for (unsigned rk = 0; rk < loopResetSignals.size(); ++rk)
     os << "    bool _pyc_rst_" << rk << " = "
        << nt.get(loopResetSignals[rk]) << ".toBool();\n";
-  emitRiseLoopCompute("    ");
-  emitEdgeCall("tick_sample", "    ");
-  if (failed(emitTapUpdates("    ")))
-    return failure();
-  if (fastEdge) {
-    os << "    _pyc_seq_armed = true;\n";
-    os << "    _pyc_commit_needed = true;\n";
+  for (auto [u, unit] : llvm::enumerate(units))
+    if (twoPhase[u])
+      emitUnitSample(unit);
+  for (unsigned u : singlePhaseUnits) {
+    const UpdateUnit &unit = units[u];
+    if (unit.kind != UpdateUnit::RegLoop && unit.kind != UpdateUnit::AsyncMem &&
+        unit.kind != UpdateUnit::SyncMem)
+      emitUnitSample(unit);
+    emitUnitCommit(unit, true);
   }
-  for (auto fifo : fifos)
-    os << "    " << nt.get(fifo.getInReady()) << "_inst.tick_sample();\n";
-  for (auto mem : asyncMemNMs)
-    os << "    " << asyncMemNMInstName.lookup(mem.getOperation())
-       << "->tick_sample();\n";
-  for (auto mem : syncMemNMs)
-    os << "    " << syncMemNMInstName.lookup(mem.getOperation())
-       << "->tick_sample();\n";
-  for (auto fifo : asyncFifos)
-    os << "    " << nt.get(fifo.getInReady()) << "_inst.tick_sample();\n";
-  for (auto sync : cdcSyncs)
-    os << "    " << nt.get(sync.getOut()) << "_inst.tick_sample();\n";
   if (!fusedRegLoopIds.empty()) {
     // Single-phase update for fused lanes: runs after every other element
     // sampled its inputs, so no compute stage can observe a fused q early.
     // Commit walks one registered loop table; per-loop marks, gate state and
     // wake fanout live in the loop objects instead of in tick_sample.
-    os << "    if (_pyc_fused_rise) {\n";
     if (combs.empty()) {
       // No comb fanout: the wake table would be empty, and _pyc_comb_dirty is
       // not declared when the function has no combs. Commit directly.
@@ -5150,13 +5493,10 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
       os << "        }\n";
       os << "      }\n";
     }
-    os << "    }\n";
   }
   os << "  }\n\n";
 
   os << "  void tick_commit() {\n";
-  if (fastEdge)
-    os << "    _pyc_seq_armed = false;\n";
   if (!instInfos.empty()) {
     if (parallelInstances) {
       os << "    // Sub-modules: independent commits, forked.\n";
@@ -5175,237 +5515,9 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
     }
   }
   os << "    // Local sequential primitives.\n";
-  auto emitCommitWake = [&](llvm::StringRef condition, Value output,
-                            llvm::StringRef indent = "    ") {
-    emitGuardedMetadataCombFanout(condition, output, os, *schedule, combIndex,
-                                  nt, indent);
-  };
-  const bool gateLocalCommit = fastEdge;
-  if (gateLocalCommit) {
-    os << "    if (_pyc_commit_needed) {\n";
-    os << "      _pyc_commit_needed = false;\n";
-  }
-  // DelayLoop commit: tail-dirty wakes q consumers, advanced wakes tap
-  // consumers (every enabled edge shifts every tap).
-  for (int64_t dbk : delayLoopIds) {
-    std::string loop = "delay_loop_" + std::to_string(dbk);
-    os << "    const auto &_pyc_dloop_res_" << dbk << " = " << loop
-       << ".commit();\n";
-    os << "    const auto &_pyc_dloop_tail_" << dbk
-       << " = _pyc_dloop_res_" << dbk << ".tailDirty;\n";
-    os << "    const auto &_pyc_dloop_adv_" << dbk
-       << " = _pyc_dloop_res_" << dbk << ".advanced;\n";
-    unsigned lane = 0;
-    unsigned openWord = ~0u;
-    for (pyc::DelayLineOp dl : delayLoopLines[dbk]) {
-      const std::string condT = "((_pyc_dloop_tail_" + std::to_string(dbk) +
-          "[" + std::to_string(lane >> 6) + "u] >> " +
-          std::to_string(lane & 63) + "u) & 1u)";
-      const std::string condA = "((_pyc_dloop_adv_" + std::to_string(dbk) +
-          "[" + std::to_string(lane >> 6) + "u] >> " +
-          std::to_string(lane & 63) + "u) & 1u)";
-      const bool qWake = hasMetadataCombFanout(dl.getQ(), *schedule, combIndex);
-      llvm::SmallVector<pyc::DelayTapOp> tapWakes;
-      for (auto tap : delayTaps) {
-        if (tap.getLine().getDefiningOp<pyc::DelayLineOp>() == dl &&
-            hasMetadataCombFanout(tap.getTap(), *schedule, combIndex))
-          tapWakes.push_back(tap);
-      }
-      if (qWake || !tapWakes.empty()) {
-        const unsigned wordIdx = lane >> 6;
-        if (openWord != wordIdx) {
-          if (openWord != ~0u)
-            os << "    }\n";
-          const std::string word =
-              std::to_string(dbk) + "[" + std::to_string(wordIdx) + "u]";
-          os << "    if (_pyc_dloop_tail_" << word << " | _pyc_dloop_adv_" << word
-             << ") {\n";
-          openWord = wordIdx;
-        }
-        if (qWake)
-          emitGuardedMetadataCombFanout(condT, dl.getQ(), os, *schedule,
-                                        combIndex, nt, "      ");
-        for (pyc::DelayTapOp tap : tapWakes)
-          emitGuardedMetadataCombFanout(condA, tap.getTap(), os, *schedule,
-                                        combIndex, nt, "      ");
-      }
-      ++lane;
-    }
-    if (openWord != ~0u)
-      os << "    }\n";
-  }
-  // RegLoop commit: per-lane dirty bitmap keeps the change-driven wake as
-  // precise as the per-reg path.
-  for (int64_t loopId : phasedRegLoopIds) {
-    std::string loop = regLoopName(loopId);
-    llvm::SmallVector<unsigned> wakeOffsets;
-    llvm::SmallVector<std::pair<unsigned, uint64_t>> wakeEntries;
-    for (pyc::RegOp r : regLoopRegs[loopId]) {
-      wakeOffsets.push_back(wakeEntries.size());
-      collectFanoutWordMasks(r.getQ(), *schedule, combIndex, wakeEntries);
-    }
-    wakeOffsets.push_back(wakeEntries.size());
-    if (wakeEntries.empty()) {
-      os << "    " << loop << ".commit();\n";
-      continue;
-    }
-    std::string wake = "_pyc_commit_wake_" + loop;
-    const unsigned laneCount = wakeOffsets.size() - 1;
-    if (wakeEntries.size() == laneCount) {
-      os << "    static constexpr pyc::cpp::FlatLaneWake<" << laneCount
-         << "> " << wake << "{{{";
-      llvm::interleaveComma(wakeEntries, os, [&](const auto &e) {
-        os << "{" << e.first << "u, 0x" << llvm::utohexstr(e.second)
-           << "ull}";
-      });
-      os << "}}};\n";
-    } else {
-      os << "    static constexpr pyc::cpp::FusedLaneWake<" << laneCount
-         << ", " << wakeEntries.size() << "> " << wake << "{{{";
-      llvm::interleaveComma(wakeOffsets, os,
-                            [&](unsigned o) { os << o << "u"; });
-      os << "}},{{";
-      llvm::interleaveComma(wakeEntries, os, [&](const auto &e) {
-        os << "{" << e.first << "u, 0x" << llvm::utohexstr(e.second)
-           << "ull}";
-      });
-      os << "}}};\n";
-    }
-    os << "    " << wake << ".apply(" << loop
-       << ".commit(), _pyc_comb_dirty);\n";
-  }
-  for (auto r : regs) {
-    std::string key = nt.get(r.getQ()) + "_inst";
-    if (!hasMetadataCombFanout(r.getQ(), *schedule, combIndex)) {
-      os << "    " << key << "->tick_commit();\n";
-      continue;
-    }
-    std::string changed = "_pyc_commit_changed_" + key;
-    os << "    const bool " << changed << " = " << key
-       << "->tick_commit();\n";
-    emitCommitWake(changed, r.getQ());
-  }
-  for (auto delay : delayLines) {
-    std::string key = nt.get(delay.getQ()) + "_inst";
-    std::string changed = "_pyc_commit_changed_" + key;
-    // Two wake domains: tail-`q` consumers re-evaluate only when the tail
-    // changes, while tap consumers must wake on every advanced edge (each
-    // enabled edge shifts every tap) even when the tail repeats.
-    std::string advanced = "_pyc_commit_advanced_" + key;
-    const bool qWake = hasMetadataCombFanout(delay.getQ(), *schedule, combIndex);
-    llvm::SmallVector<pyc::DelayTapOp> tapWakes;
-    for (auto tap : delayTaps) {
-      if (tap.getLine() == delay.getQ() &&
-          hasMetadataCombFanout(tap.getTap(), *schedule, combIndex))
-        tapWakes.push_back(tap);
-    }
-    if (!qWake && tapWakes.empty()) {
-      os << "    " << key << "->tick_commit();\n";
-      continue;
-    }
-    if (!tapWakes.empty()) {
-      os << "    const bool " << advanced << " = " << key << "->has_pending();\n";
-    }
-    if (qWake) {
-      os << "    const bool " << changed << " = " << key << "->tick_commit();\n";
-      emitCommitWake(changed, delay.getQ());
-    } else {
-      os << "    " << key << "->tick_commit();\n";
-    }
-    for (pyc::DelayTapOp tap : tapWakes)
-      emitCommitWake(advanced, tap.getTap());
-  }
-  if (gateLocalCommit)
-    os << "    }\n";
-  for (auto fifo : fifos) {
-    std::string key = nt.get(fifo.getInReady()) + "_inst";
-    std::string changed = "_pyc_commit_changed_" + key;
-    os << "    const auto " << changed << " = " << key
-       << ".tick_commit();\n";
-    os << "    if (" << changed << " != 0) " << key << ".eval();\n";
-    emitCommitWake(changed + " & decltype(" + key +
-                       ")::kInReadyChanged",
-                   fifo.getInReady());
-    emitCommitWake(changed + " & decltype(" + key +
-                       ")::kOutValidChanged",
-                   fifo.getOutValid());
-    emitCommitWake(changed + " & decltype(" + key +
-                       ")::kOutDataChanged",
-                   fifo.getOutData());
-  }
-  // A memory with nothing staged by the edge publishes nothing at commit.
-  for (auto mem : asyncMemNMs) {
-    std::string key = asyncMemNMInstName.lookup(mem.getOperation());
-    std::string changed = "_pyc_commit_changed_" + key;
-    bool anyWake = false;
-    for (Value rd : mem.getRdatas())
-      anyWake |= hasMetadataCombFanout(rd, *schedule, combIndex);
-    if (!anyWake) {
-      os << "    if (" << key << "->has_pending()) " << key << "->tick_commit();\n";
-      continue;
-    }
-    os << "    if (" << key << "->has_pending()) {\n";
-    os << "      const auto " << changed << " = " << key
-       << "->tick_commit();\n";
-    for (auto [i, rd] : llvm::enumerate(mem.getRdatas()))
-      emitCommitWake(changed + " & (std::remove_reference_t<decltype(*" + key +
-                         ")>::change_mask_t{1} << " + std::to_string(i) + ")",
-                     rd, "      ");
-    os << "    }\n";
-  }
-  for (auto mem : syncMemNMs) {
-    std::string key = syncMemNMInstName.lookup(mem.getOperation());
-    std::string changed = "_pyc_commit_changed_" + key;
-    bool anyWake = false;
-    for (Value rd : mem.getRdatas())
-      anyWake |= hasMetadataCombFanout(rd, *schedule, combIndex);
-    if (!anyWake) {
-      os << "    if (" << key << "->has_pending()) " << key << "->tick_commit();\n";
-      continue;
-    }
-    os << "    if (" << key << "->has_pending()) {\n";
-    os << "      const auto " << changed << " = " << key
-       << "->tick_commit();\n";
-    for (auto [i, rd] : llvm::enumerate(mem.getRdatas()))
-      emitCommitWake(changed + " & (std::remove_reference_t<decltype(*" + key +
-                         ")>::change_mask_t{1} << " + std::to_string(i) + ")",
-                     rd, "      ");
-    os << "    }\n";
-  }
-  for (auto fifo : asyncFifos) {
-    std::string key = nt.get(fifo.getInReady()) + "_inst";
-    std::string changed = "_pyc_commit_changed_" + key;
-    const bool anyWake =
-        hasMetadataCombFanout(fifo.getInReady(), *schedule, combIndex) ||
-        hasMetadataCombFanout(fifo.getOutValid(), *schedule, combIndex) ||
-        hasMetadataCombFanout(fifo.getOutData(), *schedule, combIndex);
-    if (!anyWake) {
-      os << "    " << key << ".tick_commit();\n";
-      continue;
-    }
-    os << "    const auto " << changed << " = " << key
-       << ".tick_commit();\n";
-    emitCommitWake(changed + " & decltype(" + key +
-                       ")::kInReadyChanged",
-                   fifo.getInReady());
-    emitCommitWake(changed + " & decltype(" + key +
-                       ")::kOutValidChanged",
-                   fifo.getOutValid());
-    emitCommitWake(changed + " & decltype(" + key +
-                       ")::kOutDataChanged",
-                   fifo.getOutData());
-  }
-  for (auto sync : cdcSyncs) {
-    std::string key = nt.get(sync.getOut()) + "_inst";
-    std::string changed = "_pyc_commit_changed_" + key;
-    if (!hasMetadataCombFanout(sync.getOut(), *schedule, combIndex)) {
-      os << "    " << key << ".tick_commit();\n";
-      continue;
-    }
-    os << "    const bool " << changed << " = " << key
-       << ".tick_commit();\n";
-    emitCommitWake(changed, sync.getOut());
-  }
+  for (auto [u, unit] : llvm::enumerate(units))
+    if (twoPhase[u])
+      emitUnitCommit(unit, false);
   if (!instInfos.empty()) {
     os << "    // Force re-eval on next eval() only for stateful sub-modules.\n";
     for (unsigned i = 0; i < instInfos.size(); ++i) {

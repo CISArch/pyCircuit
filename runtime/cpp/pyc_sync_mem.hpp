@@ -139,6 +139,31 @@ public:
     return changed;
   }
 
+  change_mask_t step() {
+    if constexpr (!OldData)
+      write_now();
+    Wire<DataWidth> next[RPorts];
+    std::uint64_t enabled = 0;
+    for (unsigned i = 0; i < RPorts; ++i) {
+      if (!ren[i]->toBool())
+        continue;
+      enabled |= std::uint64_t{1} << i;
+      const std::size_t ra = toIndex(*raddr[i]);
+      next[i] = (ra < DepthEntries) ? mem_[ra] : Wire<DataWidth>(0);
+    }
+    if constexpr (OldData)
+      write_now();
+    change_mask_t changed = 0;
+    for (unsigned i = 0; i < RPorts; ++i) {
+      if (((enabled >> i) & 1u) == 0)
+        continue;
+      if (*rdata[i] != next[i])
+        changed |= BaseElement::change_bit(i);
+      *rdata[i] = next[i];
+    }
+    return changed;
+  }
+
   void pokeEntry(std::size_t addr, std::uint64_t value) {
     if (addr < DepthEntries)
       mem_[addr] = Wire<DataWidth>(value);
@@ -171,6 +196,16 @@ public:
   Wire<DataWidth> rdataNext[RPorts] = {};
 
 private:
+  void write_now() {
+    for (unsigned k = 0; k < WPorts; ++k) {
+      if (!wvalid[k]->toBool())
+        continue;
+      const std::size_t wa = toIndex(*waddr[k]);
+      if (wa < DepthEntries)
+        mem_[wa] = applyStrbNM(mem_[wa], *wdata[k], *wstrb[k]);
+    }
+  }
+
   static constexpr std::size_t toIndex(Wire<AddrWidth> addr) {
     if constexpr (AddrWidth <= (sizeof(std::size_t) * 8u))
       return static_cast<std::size_t>(addr.value());

@@ -213,58 +213,27 @@ public:
 
   // Bit i reports a visible rdata change on read port i.
   change_mask_t tick_commit() {
-    std::array<Wire<DataWidth>, RPorts> old{};
-    for (unsigned i = 0; i < RPorts; ++i)
-      old[i] = *rdata[i];
-
+    const std::array<Wire<DataWidth>, RPorts> old = read_outputs();
     for (unsigned k = 0; k < WPorts; ++k) {
       if (!pendingWrite[k])
         continue;
-      const std::size_t base = latchedWaddr[k];
-      bool wordWritten = false;
-      if constexpr (kAlignedWordFastPath && DepthBytes >= kWordBytes) {
-        if (base <= DepthBytes - kWordBytes &&
-            latchedWstrb[k].value() == fullStrbMask()) {
-          storeWord(mem_.data() + base, latchedWdata[k].value());
-          wordWritten = true;
-        }
-      }
-      if (!wordWritten) {
-        for (unsigned j = 0; j < StrbWidth; ++j) {
-          if (!latchedWstrb[k].bit(j))
-            continue;
-          std::size_t ai = base + static_cast<std::size_t>(j);
-          if (ai >= DepthBytes)
-            continue;
-          Wire<8> byte = extract<8, DataWidth>(latchedWdata[k], 8u * j);
-          mem_[ai] = static_cast<std::uint8_t>(byte.value() & 0xFFu);
-        }
-      }
-      dataDirty = true;
-
-      if (watch_enabled_) {
-        const std::size_t lo = base;
-        const std::size_t hi =
-            base + static_cast<std::size_t>(StrbWidth ? (StrbWidth - 1) : 0);
-        if (!(hi < watch_lo_ || lo > watch_hi_)) {
-          MemWatchEvent ev;
-          ev.kind = MemWatchEvent::Kind::Write;
-          ev.port = static_cast<std::uint8_t>(k);
-          ev.addr = base;
-          ev.data = readWord(base);
-          ev.strb = latchedWstrb[k];
-          watch_events_.push_back(ev);
-        }
-      }
+      write_port(k, latchedWaddr[k], latchedWdata[k], latchedWstrb[k]);
       pendingWrite[k] = false;
     }
+    return settle_outputs(old);
+  }
 
-    eval();
-    change_mask_t changed = 0;
-    for (unsigned i = 0; i < RPorts; ++i)
-      if (*rdata[i] != old[i])
-        changed |= BaseElement::change_bit(i);
-    return changed;
+  change_mask_t step() {
+    bool writes = false;
+    for (unsigned k = 0; k < WPorts; ++k)
+      writes |= wvalid[k]->toBool();
+    if (!writes)
+      return 0;
+    const std::array<Wire<DataWidth>, RPorts> old = read_outputs();
+    for (unsigned k = 0; k < WPorts; ++k)
+      if (wvalid[k]->toBool())
+        write_port(k, toIndex(*waddr[k]), *wdata[k], *wstrb[k]);
+    return settle_outputs(old);
   }
 
   // Convenience for testbenches.
@@ -311,6 +280,60 @@ public:
 
 private:
   static constexpr std::size_t kWordBytes = StrbWidth;
+
+  std::array<Wire<DataWidth>, RPorts> read_outputs() const {
+    std::array<Wire<DataWidth>, RPorts> out{};
+    for (unsigned i = 0; i < RPorts; ++i)
+      out[i] = *rdata[i];
+    return out;
+  }
+
+  change_mask_t settle_outputs(const std::array<Wire<DataWidth>, RPorts> &old) {
+    eval();
+    change_mask_t changed = 0;
+    for (unsigned i = 0; i < RPorts; ++i)
+      if (*rdata[i] != old[i])
+        changed |= BaseElement::change_bit(i);
+    return changed;
+  }
+
+  void write_port(unsigned k, std::size_t base, const Wire<DataWidth> &data,
+                  const Wire<StrbWidth> &strb) {
+    bool wordWritten = false;
+    if constexpr (kAlignedWordFastPath && DepthBytes >= kWordBytes) {
+      if (base <= DepthBytes - kWordBytes && strb.value() == fullStrbMask()) {
+        storeWord(mem_.data() + base, data.value());
+        wordWritten = true;
+      }
+    }
+    if (!wordWritten) {
+      for (unsigned j = 0; j < StrbWidth; ++j) {
+        if (!strb.bit(j))
+          continue;
+        std::size_t ai = base + static_cast<std::size_t>(j);
+        if (ai >= DepthBytes)
+          continue;
+        Wire<8> byte = extract<8, DataWidth>(data, 8u * j);
+        mem_[ai] = static_cast<std::uint8_t>(byte.value() & 0xFFu);
+      }
+    }
+    dataDirty = true;
+
+    if (watch_enabled_) {
+      const std::size_t lo = base;
+      const std::size_t hi =
+          base + static_cast<std::size_t>(StrbWidth ? (StrbWidth - 1) : 0);
+      if (!(hi < watch_lo_ || lo > watch_hi_)) {
+        MemWatchEvent ev;
+        ev.kind = MemWatchEvent::Kind::Write;
+        ev.port = static_cast<std::uint8_t>(k);
+        ev.addr = base;
+        ev.data = readWord(base);
+        ev.strb = strb;
+        watch_events_.push_back(ev);
+      }
+    }
+  }
 
   static constexpr std::uint64_t fullStrbMask() {
     return (std::uint64_t{1} << StrbWidth) - 1;
