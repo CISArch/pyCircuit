@@ -141,7 +141,8 @@ jobs:
   build-linux:
     name: "G0: Build Toolchain (Linux)"
     runs-on: ${{ needs.pick_runner.outputs.runner }}
-    needs: [gate, lint, pick_runner]
+    # lint 与 build 无依赖，不再串行：runner 池 >= 2 时两者同时开跑。
+    needs: [gate, pick_runner]
     if: needs.gate.outputs.should_run == 'true'
     steps:
       - name: Checkout
