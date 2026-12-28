@@ -230,6 +230,8 @@ def PYC_ShlOp : PYC_Op<"shl", [Pure, AllTypesMatch<["in", "result"]>]> {
   let arguments = (ins AnyInteger:$in, AnyInteger:$amount);
   let results = (outs AnyInteger:$result);
   let hasVerifier = 1;
+  let hasFolder = 1;
+  let hasCanonicalizer = 1;
   let assemblyFormat = "$in `,` $amount attr-dict `:` type($result) `,` type($amount)";
 }
 
@@ -238,6 +240,8 @@ def PYC_LshrOp : PYC_Op<"lshr", [Pure, AllTypesMatch<["in", "result"]>]> {
   let arguments = (ins AnyInteger:$in, AnyInteger:$amount);
   let results = (outs AnyInteger:$result);
   let hasVerifier = 1;
+  let hasFolder = 1;
+  let hasCanonicalizer = 1;
   let assemblyFormat = "$in `,` $amount attr-dict `:` type($result) `,` type($amount)";
 }
 
@@ -246,6 +250,8 @@ def PYC_AshrOp : PYC_Op<"ashr", [Pure, AllTypesMatch<["in", "result"]>]> {
   let arguments = (ins AnyInteger:$in, AnyInteger:$amount);
   let results = (outs AnyInteger:$result);
   let hasVerifier = 1;
+  let hasFolder = 1;
+  let hasCanonicalizer = 1;
   let assemblyFormat = "$in `,` $amount attr-dict `:` type($result) `,` type($amount)";
 }
 
@@ -273,6 +279,7 @@ def PYC_PrioSelectOp : PYC_Op<"prio_select",
   );
   let results = (outs AnyInteger:$result);
   let hasVerifier = 1;
+  let hasFolder = 1;
   let hasCustomAssemblyFormat = 1;
 }
 
@@ -290,6 +297,7 @@ def PYC_IndexedSelectOp : PYC_Op<"indexed_select", [Pure]> {
   );
   let results = (outs AnyInteger:$result);
   let hasVerifier = 1;
+  let hasFolder = 1;
   let hasCustomAssemblyFormat = 1;
 }
 
