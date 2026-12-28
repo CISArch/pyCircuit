@@ -5527,6 +5527,8 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
 	  }
 	  os << "    tick_sample();\n";
 	  os << "    tick_commit();\n";
+	  if (pulseExt)
+	    os << "    eval();\n";
 	  if (pulseExt) {
 	    for (InstInfo &ii : instInfos) {
 	      if (!ii.ext)
