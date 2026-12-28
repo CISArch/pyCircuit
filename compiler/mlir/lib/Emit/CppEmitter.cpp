@@ -2151,6 +2151,20 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
     }
   }
 
+  auto isClockedExt = [](const InstInfo &ii) {
+    pyc::InstanceOp inst = ii.op;
+    return ii.ext && llvm::any_of(inst.getOperandTypes(), [](Type t) {
+             return isa<pyc::ClockType>(t);
+           });
+  };
+  os << "  static constexpr bool _pyc_has_fall = false";
+  for (const InstInfo &ii : instInfos) {
+    if (isClockedExt(ii))
+      os << " || true";
+    else if (!ii.ext)
+      os << " || " << ii.childType << "::_pyc_has_fall";
+  }
+  os << ";\n";
 	  if (!instInfos.empty()) {
 	    os << "  // Sub-modules.\n";
 	    for (const auto &ii : instInfos) {
@@ -5293,21 +5307,6 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
        << ".tick_commit();\n";
     emitCommitWake(changed, sync.getOut());
   }
-  for (InstInfo &ii : instInfos) {
-    auto inst = ii.op;
-    if (!ii.ext || llvm::none_of(inst.getOperandTypes(), [](Type t) {
-          return isa<pyc::ClockType>(t);
-        }))
-      continue;
-    for (unsigned j = 0; j < inst.getNumOperands(); ++j)
-      os << "    " << ii.member << "->" << ii.inPorts[j] << " = "
-         << (isa<pyc::ClockType>(inst.getOperand(j).getType())
-                 ? std::string("pyc::cpp::Wire<1>(0u)")
-                 : nt.get(inst.getOperand(j)))
-         << ";\n";
-    os << "    " << ii.member << "->tick_sample();\n";
-    os << "    " << ii.member << "->tick_commit();\n";
-  }
   if (!instInfos.empty()) {
     os << "    // Force re-eval on next eval() only for stateful sub-modules.\n";
     for (unsigned i = 0; i < instInfos.size(); ++i) {
@@ -5318,11 +5317,37 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
   }
 	  os << "  }\n\n";
 
+  os << "  void tick_fall() {\n";
+  for (const InstInfo &ii : instInfos) {
+    pyc::InstanceOp inst = ii.op;
+    if (isClockedExt(ii)) {
+      for (unsigned j = 0; j < inst.getNumOperands(); ++j)
+        os << "    " << ii.member << "->" << ii.inPorts[j] << " = "
+           << (isa<pyc::ClockType>(inst.getOperand(j).getType())
+                   ? std::string("pyc::cpp::Wire<1>(0u)")
+                   : nt.get(inst.getOperand(j)))
+           << ";\n";
+      os << "    " << ii.member << "->tick_sample();\n";
+      os << "    " << ii.member << "->tick_commit();\n";
+      os << "    " << ii.member << "_eval_cache_valid = false;\n";
+    } else if (!ii.ext) {
+      os << "    if constexpr (" << ii.childType << "::_pyc_has_fall) {\n";
+      os << "      " << ii.member << "->tick_fall();\n";
+      os << "      " << ii.member << "_eval_cache_valid = false;\n";
+      os << "    }\n";
+    }
+  }
+  os << "  }\n\n";
+
 	  os << "  void step() {\n";
 	  os << "    eval();\n";
 	  os << "    tick_sample();\n";
 	  os << "    tick_commit();\n";
 	  os << "    eval();\n";
+  os << "    if constexpr (_pyc_has_fall) {\n";
+  os << "      tick_fall();\n";
+  os << "      eval();\n";
+  os << "    }\n";
 	  os << "  }\n\n";
 
 	  os << "};\n\n";
