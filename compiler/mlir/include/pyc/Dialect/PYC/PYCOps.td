@@ -195,6 +195,7 @@ def PYC_ExtractOp : PYC_Op<"extract", [Pure]> {
   let hasVerifier = 1;
   let assemblyFormat = "$in attr-dict `:` type($in) `->` type($result)";
   let hasFolder = 1;
+  let hasCanonicalizer = 1;
 }
 
 def PYC_ShliOp : PYC_Op<"shli", [Pure, SameOperandsAndResultType]> {
@@ -229,6 +230,8 @@ def PYC_ShlOp : PYC_Op<"shl", [Pure, AllTypesMatch<["in", "result"]>]> {
   let arguments = (ins AnyInteger:$in, AnyInteger:$amount);
   let results = (outs AnyInteger:$result);
   let hasVerifier = 1;
+  let hasFolder = 1;
+  let hasCanonicalizer = 1;
   let assemblyFormat = "$in `,` $amount attr-dict `:` type($result) `,` type($amount)";
 }
 
@@ -237,6 +240,8 @@ def PYC_LshrOp : PYC_Op<"lshr", [Pure, AllTypesMatch<["in", "result"]>]> {
   let arguments = (ins AnyInteger:$in, AnyInteger:$amount);
   let results = (outs AnyInteger:$result);
   let hasVerifier = 1;
+  let hasFolder = 1;
+  let hasCanonicalizer = 1;
   let assemblyFormat = "$in `,` $amount attr-dict `:` type($result) `,` type($amount)";
 }
 
@@ -245,6 +250,8 @@ def PYC_AshrOp : PYC_Op<"ashr", [Pure, AllTypesMatch<["in", "result"]>]> {
   let arguments = (ins AnyInteger:$in, AnyInteger:$amount);
   let results = (outs AnyInteger:$result);
   let hasVerifier = 1;
+  let hasFolder = 1;
+  let hasCanonicalizer = 1;
   let assemblyFormat = "$in `,` $amount attr-dict `:` type($result) `,` type($amount)";
 }
 
@@ -272,6 +279,7 @@ def PYC_PrioSelectOp : PYC_Op<"prio_select",
   );
   let results = (outs AnyInteger:$result);
   let hasVerifier = 1;
+  let hasFolder = 1;
   let hasCustomAssemblyFormat = 1;
 }
 
@@ -289,6 +297,7 @@ def PYC_IndexedSelectOp : PYC_Op<"indexed_select", [Pure]> {
   );
   let results = (outs AnyInteger:$result);
   let hasVerifier = 1;
+  let hasFolder = 1;
   let hasCustomAssemblyFormat = 1;
 }
 
@@ -338,26 +347,26 @@ def PYC_DelayDepthAttr
     : OptionalAttr<ConfinedAttr<I64Attr, [IntMinValue<1>, IntMaxValue<255>]>>;
 
 def PYC_RegOp : PYC_Op<"reg", [MemoryEffects<[MemRead, MemWrite]>, AllTypesMatch<["next", "init", "q"]>]> {
-  let summary = "Clocked register with reset + enable";
-  let arguments = (ins PYC_ClockType:$clk, PYC_ResetType:$rst, I1:$en, AnyInteger:$next, AnyInteger:$init);
+  let summary = "Clocked register with reset";
+  let arguments = (ins PYC_ClockType:$clk, PYC_ResetType:$rst, AnyInteger:$next, AnyInteger:$init);
   let results = (outs AnyInteger:$q);
   let hasVerifier = 1;
-  let assemblyFormat = "$clk `,` $rst `,` $en `,` $next `,` $init attr-dict `:` type($q)";
+  let assemblyFormat = "$clk `,` $rst `,` $next `,` $init attr-dict `:` type($q)";
 }
 
 // Compact IR form of DEPTH cascaded registers with common controls. Backends
 // may choose an efficient simulator representation, but retain DEPTH states.
 def PYC_DelayLineOp : PYC_Op<"delay_line", [MemoryEffects<[MemRead, MemWrite]>, AllTypesMatch<["next", "init", "q"]>]> {
-  let summary = "Fixed-latency delay line with reset + enable";
-  let arguments = (ins PYC_ClockType:$clk, PYC_ResetType:$rst, I1:$en, AnyInteger:$next, AnyInteger:$init, PYC_DelayDepthAttr:$depth);
+  let summary = "Fixed-latency delay line with reset";
+  let arguments = (ins PYC_ClockType:$clk, PYC_ResetType:$rst, AnyInteger:$next, AnyInteger:$init, PYC_DelayDepthAttr:$depth);
   let results = (outs AnyInteger:$q);
   let hasVerifier = 1;
-  let assemblyFormat = "$clk `,` $rst `,` $en `,` $next `,` $init attr-dict `:` type($q)";
+  let assemblyFormat = "$clk `,` $rst `,` $next `,` $init attr-dict `:` type($q)";
 }
 
 // Read-only view of an internal stage of a fixed-depth delay line.  The
 // producer remains the owner of the storage; this op only exposes the value
-// that would be present after `depth` enabled edges.
+// that would be present after `depth` edges.
 def PYC_DelayTapOp : PYC_Op<"delay_tap",
     [AllTypesMatch<["line", "tap"]>,
      DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {

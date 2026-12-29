@@ -121,7 +121,7 @@ fi
 # fanout at all legitimately emits a bare direct_commit() instead.
 grep -q 'FusedLaneWake<' "${state_cpp}"
 grep -q '\.set_fused_commit(' "${state_cpp}"
-grep -q 'fused_commit(_pyc_comb_dirty)' "${state_cpp}"
+grep -q 'fused_commit_fast(_pyc_comb_dirty)' "${state_cpp}"
 # No markWordUnchecked assertion here: with one comb per module the state
 # fixture has no comb→comb fanout; that contract is covered by the main
 # fixture's direct markWordUnchecked assertions above.
@@ -172,10 +172,7 @@ cat >"${primitive_dir}/driver.cpp" <<'CPP'
 int main() {
   pyc::gen::comb_dirty_primitives dut;
   auto step = [&]() {
-    dut.eval();
-    dut.tick_sample();
-    dut.tick_commit();
-    dut.eval();
+    dut.step();
   };
   dut.rst = pyc::cpp::Wire<1>(0);
   dut.data = pyc::cpp::Wire<8>(7);

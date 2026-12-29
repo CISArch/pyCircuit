@@ -80,8 +80,7 @@ class RegLoop : public BaseLoop {
   std::uint64_t *q0_ = nullptr;           // lane 0 q
   const std::uint64_t *d0_ = nullptr;     // lane 0 next
   const std::uint64_t *init0_ = nullptr;  // lane 0 reset value
-  Wire<1> *rst_ = nullptr;  // one per loop: lanes are grouped by (clk, rst, en)
-  Wire<1> *en_ = nullptr;
+  Wire<1> *rst_ = nullptr;  // one per loop: lanes are grouped by (clk, rst)
   std::uint64_t *marks0_ = nullptr;  // lane mark word; nullptr: no comb fanout
   const std::pair<unsigned, std::uint64_t> *wake0_ = nullptr;  // lane 0 fanout
   const std::pair<unsigned, std::uint64_t> *wake0End_ = nullptr;
@@ -92,7 +91,6 @@ class RegLoop : public BaseLoop {
   bool single_ = false;      // exactly one lane
   bool always0_ = false;     // lane 0 next value has no comb producer
   bool fusedStale_ = true;
-  bool go_ = false;          // the last rising edge enabled the loop
   bool probeBound_ = false;  // a consumer bound a lane via lane_pending()
 
 public:
@@ -100,20 +98,19 @@ public:
     std::uint64_t *q;
     std::uint64_t *d;
     Wire<1> *rst;
-    Wire<1> *en;
     const std::uint64_t *init;
     unsigned words;  // ceil(width / 64), from the emitting reg
     bool narrow;     // one-byte storage (width <= 8): pointers address bytes
 
-    Lane() : q(nullptr), d(nullptr), rst(nullptr), en(nullptr), init(nullptr), words(0), narrow(false) {}
-    Lane(std::uint64_t *q_, std::uint64_t *d_, Wire<1> *rst_, Wire<1> *en_,
+    Lane() : q(nullptr), d(nullptr), rst(nullptr), init(nullptr), words(0), narrow(false) {}
+    Lane(std::uint64_t *q_, std::uint64_t *d_, Wire<1> *rst_,
          const std::uint64_t *init_, unsigned words_)
-        : q(q_), d(d_), rst(rst_), en(en_), init(init_), words(words_),
+        : q(q_), d(d_), rst(rst_), init(init_), words(words_),
           narrow(false) {}
-    Lane(std::uint8_t *q_, std::uint8_t *d_, Wire<1> *rst_, Wire<1> *en_,
+    Lane(std::uint8_t *q_, std::uint8_t *d_, Wire<1> *rst_,
          const std::uint8_t *init_, unsigned words_)
         : q(reinterpret_cast<std::uint64_t *>(q_)),
-          d(reinterpret_cast<std::uint64_t *>(d_)), rst(rst_), en(en_),
+          d(reinterpret_cast<std::uint64_t *>(d_)), rst(rst_),
           init(reinterpret_cast<const std::uint64_t *>(init_)), words(words_),
           narrow(true) {
       assert(words_ == 1 && "narrow lanes are one word wide");
@@ -122,17 +119,16 @@ public:
 
   // Lane data pointers are stored structure-of-arrays: the hot sampling
   // loops stream q/d/init/words as contiguous arrays instead of chasing the
-  // interleaved lane struct. rst/en are a single value per loop: the emitter
-  // groups lanes by (clk, rst, en), so every lane of one loop shares the
-  // same control wires by construction.
+  // interleaved lane struct. rst is a single value per loop: the emitter
+  // groups lanes by (clk, rst), so every lane of one loop shares the same
+  // reset wire by construction.
   void add_lanes(std::initializer_list<Lane> lanes) {
     for (const Lane &lane : lanes) {
       if (q_.empty()) {
         rst_ = lane.rst;
-        en_ = lane.en;
       } else {
-        assert(rst_ == lane.rst && en_ == lane.en &&
-               "RegLoop lanes share one rst/en (emitter grouping invariant)");
+        assert(rst_ == lane.rst &&
+               "RegLoop lanes share one rst (emitter grouping invariant)");
       }
       q_.push_back(lane.q);
       d_.push_back(lane.d);
@@ -167,28 +163,33 @@ public:
   // falling tick has no uncommitted sample to drop.
   void compute(bool clkNow) {
     if (__builtin_expect(!rise(clkNow), 1)) {
-      pendingValid_ = false;
-      // commit() is gated by pendingValid_ alone: only a probe bound to a
-      // lane reads the dropped flags, so an unbound loop skips the clear.
-      if (!pendingLanes_.empty())
-        clear_pending();
+      drop_pending();
       return;
     }
+    compute_rise(rst_->toBool());
+  }
+
+  // Reset-hoisted entry points: the emitter checks each reset signal once per
+  // edge and calls compute_reset for asserted groups, compute_fast otherwise.
+  void compute_fast(bool clkNow) {
+    if (__builtin_expect(!rise(clkNow), 1)) {
+      drop_pending();
+      return;
+    }
+    compute_rise(false);
+  }
+
+  void compute_reset(bool clkNow) {
+    if (__builtin_expect(!rise(clkNow), 1)) {
+      drop_pending();
+      return;
+    }
+    compute_rise(true);
+  }
+
+  void compute_rise(bool r) {
     pendingValid_ = true;
     const std::size_t n = q_.size();
-    // One control read per loop (not per lane).
-    const bool r = rst_->toBool();
-    const bool e = en_->toBool();
-    const bool go = r | e;
-    go_ = go;
-    // A disabled edge samples nothing: qNext keeps its value and commit()
-    // skips the walk. Only a lane a consumer bound carries a write-intent
-    // flag; nobody reads the flag of an unbound lane.
-    if (!pendingLanes_.empty())
-      for (const std::size_t k : pendingLanes_)
-        pending_[k] = static_cast<char>(go);
-    if (!go)
-      return;
     // Base pointers hoisted out of the walk (same shape as commit()).
     const std::uint64_t *const *const srcs = r ? init_.data() : d_.data();
     const unsigned *const words = words_.data();
@@ -205,6 +206,7 @@ public:
           next[w] = src[w];
       }
     }
+    mark_pending();
   }
 
   // Applies pending updates, writes back through the lane's q pointer, and
@@ -222,10 +224,6 @@ public:
       return dirty_;
     pendingValid_ = false;
     const std::size_t n = q_.size();
-    // One rst/en per loop: lane 0's flag stands for every lane, so an edge
-    // that found the loop disabled sampled nothing and skips the walk.
-    if (n == 0 || !go_)
-      return dirty_;
     for (std::size_t i = 0; i < n; ++i) {
       std::uint64_t *q = q_[i];
       const std::uint64_t *next = qStore_.data() + laneOff_[i];
@@ -247,21 +245,28 @@ public:
   // Tick-fuse single-phase update: consumed (and cleared) by the wake walk
   // (FusedLaneWake/FlatLaneWake::apply) — see commit().
   std::vector<std::uint64_t> &direct_commit() {
-    // One control read per loop; a disabled edge skips the whole lane walk
-    // (qNext keeps its last value, exactly as a per-lane `continue` would).
-    const bool r = rst_->toBool();
-    if (__builtin_expect(r | en_->toBool(), 1)) {
-      if (__builtin_expect(oneWord_, 1))
-        commit_one_word(r ? init_.data() : d_.data());
-      else
-        commit_general(r);
-      // Only lanes a consumer bound via lane_pending() carry write-intent
-      // bookkeeping: an untouched probe costs nothing. No qNext mirror: the
-      // write data a probe reads is q itself, after this edge.
-      mark_pending(1);
-    } else {
-      mark_pending(0);
-    }
+    return rst_->toBool() ? direct_commit_impl<true>()
+                          : direct_commit_impl<false>();
+  }
+
+  std::vector<std::uint64_t> &direct_commit_fast() {
+    return direct_commit_impl<false>();
+  }
+
+  std::vector<std::uint64_t> &direct_commit_reset() {
+    return direct_commit_impl<true>();
+  }
+
+  template <bool Reset>
+  std::vector<std::uint64_t> &direct_commit_impl() {
+    mark_pending();
+    if (__builtin_expect(oneWord_, 1))
+      commit_one_word(Reset ? init_.data() : d_.data());
+    else
+      commit_general(Reset);
+    // Only lanes a consumer bound via lane_pending() carry write-intent
+    // bookkeeping: an untouched probe costs nothing. No qNext mirror: the
+    // write data a probe reads is q itself, after this edge.
     return dirty_;
   }
 
@@ -275,16 +280,12 @@ public:
   std::vector<std::uint64_t> &direct_commit_marked(const std::uint64_t *marks,
                                                    std::size_t words) {
     const bool r = rst_->toBool();
-    if (__builtin_expect(r | en_->toBool(), 1)) {
-      if (__builtin_expect(oneWord_, 1)) {
-        if (words != 0 && marks[0] != 0)
-          commit_one_word_marked(marks[0], r ? init_.data() : d_.data());
-      } else {
-        commit_marked_general(marks, words, r);
-      }
-      mark_pending(1);
+    mark_pending();
+    if (__builtin_expect(oneWord_, 1)) {
+      if (words != 0 && marks[0] != 0)
+        commit_one_word_marked(marks[0], r ? init_.data() : d_.data());
     } else {
-      mark_pending(0);
+      commit_marked_general(marks, words, r);
     }
     return dirty_;
   }
@@ -374,61 +375,76 @@ public:
   // comb fanout has no marks to honor and commits all lanes directly.
   template <typename Comb>
   __attribute__((always_inline)) inline void fused_commit(Comb &comb) {
-    if (__builtin_expect(single_, 1)) {
-      fused_commit_one(comb);
-      return;
+    if (rst_->toBool()) {
+      if (__builtin_expect(single_, 1))
+        fused_commit_one<true>(comb);
+      else
+        fused_commit_many<true>(comb);
+    } else {
+      if (__builtin_expect(single_, 1))
+        fused_commit_one<false>(comb);
+      else
+        fused_commit_many<false>(comb);
     }
-    fused_commit_many(comb);
+  }
+
+  template <typename Comb>
+  __attribute__((always_inline)) inline void fused_commit_fast(Comb &comb) {
+    if (__builtin_expect(single_, 1))
+      fused_commit_one<false>(comb);
+    else
+      fused_commit_many<false>(comb);
+  }
+
+  template <typename Comb>
+  __attribute__((always_inline)) inline void fused_commit_reset(Comb &comb) {
+    if (__builtin_expect(single_, 1))
+      fused_commit_one<true>(comb);
+    else
+      fused_commit_many<true>(comb);
   }
 
   // The multi-lane walk, kept out of the inlined body above.
-  template <typename Comb>
+  template <bool Reset, typename Comb>
   __attribute__((noinline)) void fused_commit_many(Comb &comb) {
     if (fusedWake_.entries == nullptr) {
-      direct_commit();
+      direct_commit_impl<Reset>();
       return;
     }
-    const bool r = rst_->toBool();
-    const bool go = r | en_->toBool();
-    if (go) {
-      // A stale loop or a reset selects every lane; otherwise the
-      // always-marked lanes join the marks set since the last visit.
-      if (fusedStale_ || r) {
-        for (unsigned w = 0; w + 1 < fusedWake_.words; ++w)
-          fusedMarks_[w] = ~std::uint64_t{0};
-        fusedMarks_[fusedWake_.words - 1] = fusedWake_.valid;
-      } else {
-        for (unsigned i = 0; i < fusedAlwaysCount_; ++i)
-          fusedMarks_[fusedAlways_[i].first] |= fusedAlways_[i].second;
-      }
-      // One pass over the mark words: every marked lane is written back from
-      // its next value and wakes its fanout at once, in place of the dirty
-      // bitmap round trip. The marks carry real lane bits only (the emitter
-      // fills the last mark word with the lane tail mask), so no set bit can
-      // index past q_.size().
-      const std::uint64_t *const *const srcs = r ? init_.data() : d_.data();
-      std::uint64_t *const *const qp = q_.data();
-      const unsigned *const laneWords = words_.data();
-      const char *const laneNarrow = narrow_.data();
-      unsigned base = 0;
-      for (unsigned w = 0; w < fusedWake_.words; ++w, base += 64) {
-        std::uint64_t bits = fusedMarks_[w];
-        fusedMarks_[w] = 0;
-        while (bits != 0) {
-          const unsigned bit = static_cast<unsigned>(__builtin_ctzll(bits));
-          bits &= bits - 1;
-          const std::size_t i = base + bit;
-          if (commit_lane(srcs, qp, laneWords, laneNarrow, i))
-            fusedWake_.wake(wakeHeads_[i], comb);
-        }
-      }
-      mark_pending(1);
+    constexpr bool r = Reset;
+    mark_pending();
+    // A stale loop or a reset selects every lane; otherwise the
+    // always-marked lanes join the marks set since the last visit.
+    if (fusedStale_ || r) {
+      for (unsigned w = 0; w + 1 < fusedWake_.words; ++w)
+        fusedMarks_[w] = ~std::uint64_t{0};
+      fusedMarks_[fusedWake_.words - 1] = fusedWake_.valid;
     } else {
-      for (unsigned w = 0; w < fusedWake_.words; ++w)
-        fusedMarks_[w] = 0;
-      mark_pending(0);
+      for (unsigned i = 0; i < fusedAlwaysCount_; ++i)
+        fusedMarks_[fusedAlways_[i].first] |= fusedAlways_[i].second;
     }
-    fusedStale_ = !go || r;
+    // One pass over the mark words: every marked lane is written back from
+    // its next value and wakes its fanout at once, in place of the dirty
+    // bitmap round trip. The marks carry real lane bits only (the emitter
+    // fills the last mark word with the lane tail mask), so no set bit can
+    // index past q_.size().
+    const std::uint64_t *const *const srcs = r ? init_.data() : d_.data();
+    std::uint64_t *const *const qp = q_.data();
+    const unsigned *const laneWords = words_.data();
+    const char *const laneNarrow = narrow_.data();
+    unsigned base = 0;
+    for (unsigned w = 0; w < fusedWake_.words; ++w, base += 64) {
+      std::uint64_t bits = fusedMarks_[w];
+      fusedMarks_[w] = 0;
+      while (bits != 0) {
+        const unsigned bit = static_cast<unsigned>(__builtin_ctzll(bits));
+        bits &= bits - 1;
+        const std::size_t i = base + bit;
+        if (commit_lane(srcs, qp, laneWords, laneNarrow, i))
+          fusedWake_.wake(wakeHeads_[i], comb);
+      }
+    }
+    fusedStale_ = r;
     // Lanes a consumer bound via lane_pending() need the write-intent flags
     // at every edge: re-arm the visit bit so the next edge visits again.
     if (!pendingLanes_.empty())
@@ -438,48 +454,42 @@ public:
   // One-lane shape of fused_commit(): the same update as the walk above with
   // the lane set fixed to lane 0, so a visit touches neither the lane tables
   // nor the dirty bitmap.
-  template <typename Comb>
+  template <bool Reset, typename Comb>
   __attribute__((always_inline)) inline void fused_commit_one(Comb &comb) {
-    const bool r = rst_->toBool();
-    const bool go = r | en_->toBool();
+    constexpr bool r = Reset;
+    if (probeBound_)
+      mark_pending();
     const bool fanout = marks0_ != nullptr;
     const std::uint64_t marked = fanout ? *marks0_ : 0;
-    if (go) {
-      // No comb fanout commits on every enabled edge; otherwise the lane is
-      // selected by a stale loop (its last visit found it disabled), by an
-      // always-marked next value or by a lane mark set since the last visit.
-      if (!fanout || fusedStale_ || r || always0_ || (marked & 1)) {
-        const std::uint64_t *const src = r ? init0_ : d0_;
-        std::uint64_t *const q = q0_;
-        bool changed;
-        if (__builtin_expect(words0_ == 1, 1)) {
-          changed = detail::lane_st(q, detail::lane_ld(src, narrow0_), narrow0_);
-        } else {
-          changed = false;
-          for (unsigned w = 0; w < words0_; ++w) {
-            changed |= q[w] != src[w];
-            q[w] = src[w];
-          }
+    // No comb fanout commits on every edge; otherwise the lane is selected
+    // by a stale loop, an always-marked next value or a lane mark set since
+    // the last visit.
+    if (!fanout || fusedStale_ || r || always0_ || (marked & 1)) {
+      const std::uint64_t *const src = r ? init0_ : d0_;
+      std::uint64_t *const q = q0_;
+      bool changed;
+      if (__builtin_expect(words0_ == 1, 1)) {
+        changed = detail::lane_st(q, detail::lane_ld(src, narrow0_), narrow0_);
+      } else {
+        changed = false;
+        for (unsigned w = 0; w < words0_; ++w) {
+          changed |= q[w] != src[w];
+          q[w] = src[w];
         }
-        if (changed && fanout)
-          for (const auto *k = wake0_; k != wake0End_; ++k)
-            comb.markWordUnchecked(k->first, k->second);
       }
+      if (changed && fanout)
+        for (const auto *k = wake0_; k != wake0End_; ++k)
+          comb.markWordUnchecked(k->first, k->second);
     }
     if (fanout) {
       *marks0_ = 0;
-      fusedStale_ = !go || r;
+      fusedStale_ = r;
     }
-    if (probeBound_) {
-      for (const std::size_t k : pendingLanes_)
-        pending_[k] = static_cast<char>(go);
-      // Lanes a consumer bound need the flags at every edge: re-arm the
-      // visit bit so the next edge visits again.
-      if (fanout)
-        *fusedPending_ |= fusedPendingMask_;
-    }
+    // Lanes a consumer bound need the flags at every edge: re-arm the visit
+    // bit so the next edge visits again.
+    if (probeBound_ && fanout)
+      *fusedPending_ |= fusedPendingMask_;
   }
-
 
   // Diagnostic/helper reset of the consumed-in-place dirty bitmap; generated
   // code never calls this (the wake walks clear as they consume).
@@ -608,16 +618,26 @@ private:
     }
   }
 
-  void mark_pending(char v) {
+  // Only lanes a consumer bound via lane_pending() carry write-intent
+  // bookkeeping: an untouched probe costs nothing.
+  void mark_pending() {
     const std::size_t *const lanes = pendingBase_;
     for (std::size_t k = 0; k < pendingCount_; ++k)
-      pending_[lanes[k]] = v;
+      pending_[lanes[k]] = 1;
   }
 
   void clear_pending() {
     char *const p = pending_.data();
     for (std::size_t i = 0; i < pending_.size(); ++i)
       p[i] = 0;
+  }
+
+  void drop_pending() {
+    pendingValid_ = false;
+    // commit() is gated by pendingValid_ alone: only a probe bound to a lane
+    // reads the dropped flags, so an unbound loop skips the clear.
+    if (!pendingLanes_.empty())
+      clear_pending();
   }
 
   std::vector<std::uint64_t *> q_;
@@ -654,21 +674,20 @@ public:
     std::uint64_t *q;
     std::uint64_t *d;
     Wire<1> *rst;
-    Wire<1> *en;
     const std::uint64_t *init;
     unsigned depth;  // verifier-guaranteed > 1
     unsigned words;  // ceil(width / 64)
     bool narrow;     // one-byte storage (width <= 8): pointers address bytes
 
-    Lane() : q(nullptr), d(nullptr), rst(nullptr), en(nullptr), init(nullptr), depth(0), words(0), narrow(false) {}
-    Lane(std::uint64_t *q_, std::uint64_t *d_, Wire<1> *rst_, Wire<1> *en_,
+    Lane() : q(nullptr), d(nullptr), rst(nullptr), init(nullptr), depth(0), words(0), narrow(false) {}
+    Lane(std::uint64_t *q_, std::uint64_t *d_, Wire<1> *rst_,
          const std::uint64_t *init_, unsigned depth_, unsigned words_)
-        : q(q_), d(d_), rst(rst_), en(en_), init(init_), depth(depth_),
+        : q(q_), d(d_), rst(rst_), init(init_), depth(depth_),
           words(words_), narrow(false) {}
-    Lane(std::uint8_t *q_, std::uint8_t *d_, Wire<1> *rst_, Wire<1> *en_,
+    Lane(std::uint8_t *q_, std::uint8_t *d_, Wire<1> *rst_,
          const std::uint8_t *init_, unsigned depth_, unsigned words_)
         : q(reinterpret_cast<std::uint64_t *>(q_)),
-          d(reinterpret_cast<std::uint64_t *>(d_)), rst(rst_), en(en_),
+          d(reinterpret_cast<std::uint64_t *>(d_)), rst(rst_),
           init(reinterpret_cast<const std::uint64_t *>(init_)), depth(depth_),
           words(words_), narrow(true) {
       assert(words_ == 1 && "narrow lanes are one word wide");
@@ -686,8 +705,7 @@ public:
 
   void add_lanes(std::initializer_list<Lane> lanes) {
     for (const Lane &lane : lanes) {
-      if (!lanes_.empty() && (lane.rst != lanes_.front().rst ||
-                              lane.en != lanes_.front().en))
+      if (!lanes_.empty() && lane.rst != lanes_.front().rst)
         sharedCtrl_ = false;
       lanes_.push_back(lane);
       stages_.emplace_back(std::size_t(lane.depth) * lane.words, 0);
@@ -710,40 +728,20 @@ public:
       clear_pending();
       return;
     }
-    const std::size_t n = lanes_.size();
     if (sharedCtrl_) {
-      // Uniform rst/en: one read replaces two dependent loads per lane.
-      const bool r = lanes_[0].rst->toBool();
-      const bool e = lanes_[0].en->toBool();
-      const bool go = r | e;
-      for (std::size_t i = 0; i < n; ++i) {
-        const Lane &lane = lanes_[i];
-        pendingReset_[i] = r;
-        pending_[i] = static_cast<char>(go);
-        if (r) {
-          for (unsigned w = 0; w < lane.words; ++w)
-            qNext_[i][w] = lane.init_word(w);
-        } else if (e) {
-          for (unsigned w = 0; w < lane.words; ++w)
-            sampled_[i][w] = lane.d_word(w);
-          const std::uint64_t *stage =
-              stages_[i].data() + std::size_t(next_head(i, lane.depth)) * lane.words;
-          for (unsigned w = 0; w < lane.words; ++w)
-            qNext_[i][w] = stage[w];
-        }
-      }
+      compute_rise(lanes_[0].rst->toBool());
       return;
     }
+    const std::size_t n = lanes_.size();
     for (std::size_t i = 0; i < n; ++i) {
       const Lane &lane = lanes_[i];
       const bool r = lane.rst->toBool();
-      const bool e = lane.en->toBool();
       pendingReset_[i] = r;
-      pending_[i] = static_cast<char>(r | e);
+      pending_[i] = 1;
       if (r) {
         for (unsigned w = 0; w < lane.words; ++w)
           qNext_[i][w] = lane.init_word(w);
-      } else if (e) {
+      } else {
         for (unsigned w = 0; w < lane.words; ++w)
           sampled_[i][w] = lane.d_word(w);
         const std::uint64_t *stage =
@@ -751,6 +749,49 @@ public:
         for (unsigned w = 0; w < lane.words; ++w)
           qNext_[i][w] = stage[w];
       }
+    }
+  }
+
+  // Reset-hoisted entry points shared with the RegLoop dispatch.
+  void compute_fast(bool clkNow) {
+    if (__builtin_expect(!rise(clkNow), 1)) {
+      clear_pending();
+      return;
+    }
+    compute_rise(false);
+  }
+
+  void compute_reset(bool clkNow) {
+    if (__builtin_expect(!rise(clkNow), 1)) {
+      clear_pending();
+      return;
+    }
+    compute_rise(true);
+  }
+
+  void compute_rise(bool r) {
+    const std::size_t n = lanes_.size();
+    if (r) {
+      for (std::size_t i = 0; i < n; ++i) {
+        const Lane &lane = lanes_[i];
+        pendingReset_[i] = 1;
+        pending_[i] = 1;
+        for (unsigned w = 0; w < lane.words; ++w)
+          qNext_[i][w] = lane.init_word(w);
+      }
+      return;
+    }
+    for (std::size_t i = 0; i < n; ++i) {
+      const Lane &lane = lanes_[i];
+      pendingReset_[i] = 0;
+      pending_[i] = 1;
+      for (unsigned w = 0; w < lane.words; ++w)
+        sampled_[i][w] = lane.d_word(w);
+      const std::uint64_t *stage =
+          stages_[i].data() +
+          std::size_t(next_head(i, lane.depth)) * lane.words;
+      for (unsigned w = 0; w < lane.words; ++w)
+        qNext_[i][w] = stage[w];
     }
   }
 
@@ -875,8 +916,7 @@ private:
   std::vector<char> pendingReset_;  // 0/1
   std::vector<std::uint64_t> dirty_;
   std::vector<std::uint64_t> advanced_;
-  bool sharedCtrl_ = true;  // all lanes share one rst and one en pointer
+  bool sharedCtrl_ = true;  // all lanes share one rst pointer
 };
 
 }  // namespace pyc::cpp
-
