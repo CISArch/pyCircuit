@@ -30,6 +30,11 @@ frontend 为平衡周期插入的 `_v5_bal_*` 串行寄存器链，在 C++ model
 - **retiming**：单源 computed pipeline 与“共同 delay 下沉”。收益来自**跨拍组合融合**
   （消费者 cone 下沉到 `source.next`，与生产者在同一个调度 comb 区域内共享子表达式），
   不是位宽差。只改写白名单纯组合算子、无反馈、init 可由 APInt 求值的区域；无预算开关。
+- **前向 retiming**（`--retime-forward`，默认关；`pyc-retime-pipelines{forward=true}`）：
+  寄存器逐个跨过下游纯组合算子，推到不能再推。算子 v 可推需每个数据输入都来自
+  clk/rst/en 相同的 reg 或 delay_line，且 init 可折叠。下推时 v 改读各源的 next，v 之后
+  新建寄存器承接 v 原有的读者（其 q 逐拍等于 v 原来的输出），无读者的源删除：分叉即复制，
+  汇合即合并。别名与单驱动 wire 视为透明，闭环不动；留下的级联交给成链折叠。
 - Verilog 保持优化前网表：pass 只在 C++ emit 路径加入；Verilog 遇到 delay_line/tap
   报 “not supported by the Verilog backend”。
 
@@ -79,12 +84,12 @@ C++ 缓存 key 包含 trace 字段与 probe alias 路径，避免旧头文件被
 | ops/verifier | `compiler/mlir/test/delay_line_verify_smoke.sh` |
 | 运行时提交语义 | `tests/runtime/run_delay_line_commit.sh` |
 | 链折叠 | `compiler/mlir/test/state_delay_chain_smoke.sh` |
-| retime（IR） | `compiler/mlir/test/state_retime_smoke.sh` |
+| retime（IR，含前向 retiming） | `compiler/mlir/test/state_retime_smoke.sh` |
 | demand / Verilog 诊断 / 软件模型对拍 | `compiler/mlir/test/state_codegen_smoke.sh` |
 | trace plan / cache key | `tests/test_trace_codegen_plan.py` |
 | VCD alias（需 Verilator） | `tests/test_trace_config_vcd_alias.py` |
 
 ## 9. 不做的事
 
-任意图上的全局 retiming、非纯算子/带反馈区域的下沉、delay_line 的 Verilog 降级、
-等价寄存器合并与 lane 打包（见后续分层）。
+backward retiming、带状态位预算的前向 retiming、非纯算子的下沉、delay_line 的 Verilog
+降级、等价寄存器合并与 lane 打包（见后续分层）。

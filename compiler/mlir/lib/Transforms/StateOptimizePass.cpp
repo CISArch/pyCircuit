@@ -44,6 +44,15 @@ struct StateOptimizePass
     : public PassWrapper<StateOptimizePass, OperationPass<func::FuncOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(StateOptimizePass)
 
+  StateOptimizePass() = default;
+  StateOptimizePass(const StateOptimizePass &other) : PassWrapper(other) {}
+  StateOptimizePass(bool forwardRetiming) { forward = forwardRetiming; }
+
+  Option<bool> forward{
+      *this, "forward",
+      llvm::cl::desc("Push registers as far downstream as possible"),
+      llvm::cl::init(false)};
+
   StringRef getArgument() const override { return "pyc-state-optimize"; }
   StringRef getDescription() const override {
     return "Unified structural state optimization: dead-state cleanup, "
@@ -54,7 +63,7 @@ struct StateOptimizePass
   void runOnOperation() override {
     func::FuncOp function = getOperation();
     runEliminateDeadState(function);
-    runRetimePipelines(function);
+    runRetimePipelines(function, forward);
     // Sinking moves consumer cones onto source.next, into the same
     // combinational cone as the producers of next. The fusion win (shared
     // subexpressions, one scheduled comb region) only materializes once CSE
@@ -72,8 +81,8 @@ struct StateOptimizePass
 
 } // namespace
 
-std::unique_ptr<::mlir::Pass> createStateOptimizePass() {
-  return std::make_unique<StateOptimizePass>();
+std::unique_ptr<::mlir::Pass> createStateOptimizePass(bool forwardRetiming) {
+  return std::make_unique<StateOptimizePass>(forwardRetiming);
 }
 
 static PassRegistration<StateOptimizePass> pass;

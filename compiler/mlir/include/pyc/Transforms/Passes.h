@@ -46,7 +46,8 @@ createCppPlacementPass(unsigned combChunkNodes = 0,
 
 /// Phase runners shared with the unified StateOptimizePass. Defined next to
 /// the passes whose cores they drive.
-void runRetimePipelines(::mlir::func::FuncOp function);
+void runRetimePipelines(::mlir::func::FuncOp function,
+                        bool forward = false);
 /// Merge parallel register copies (same data, clock/reset/enable/init) into
 /// a single register.
 std::unique_ptr<::mlir::Pass> createMergeRegCopiesPass();
@@ -55,7 +56,7 @@ void runEliminateDeadState(::mlir::func::FuncOp function);
 
 /// Unified C++-only structural state optimization pipeline: one func-level
 /// pass that runs the state rewrites in a fixed order.
-std::unique_ptr<::mlir::Pass> createStateOptimizePass();
+std::unique_ptr<::mlir::Pass> createStateOptimizePass(bool forwardRetiming = false);
 
 /// Analysis-only: tag each pyc.reg / scalar pyc.delay_line with
 /// `pyc.loop_id` (one loop per equivalent clock domain) plus function-level

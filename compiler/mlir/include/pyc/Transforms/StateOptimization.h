@@ -69,6 +69,8 @@ void remapStateOpIdentity(mlir::OpBuilder &builder, mlir::Operation *oldState,
                           mlir::Value newSource);
 
 mlir::Value stripStateAliases(mlir::Value value);
+/// Resolve aliases and single-driver wires to the value carrying the data.
+mlir::Value resolveStateValue(mlir::Value value);
 bool equivalentStateValue(mlir::Value lhs, mlir::Value rhs);
 
 struct StateChainLink {

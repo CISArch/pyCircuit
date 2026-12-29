@@ -3361,3 +3361,45 @@ contract.
   `pyc.async_mem_nm` with one read port.
 - Large inline init grows generated sources; the async primitive keeps
   `INIT_MEMH` for external images.
+
+## Decision 0150: Forward retiming pushes a register across a downstream combinational op only when every data input is a same-control register
+
+**Status:** Accepted
+
+**Context / Goal**
+`pyc-retime-pipelines` only collapses single-source pipelines and sinks cones whose
+sources it can delete. A register whose consumers fan out, or one that meets other
+registers at a join, never moves, so state cannot be gathered at the downstream end
+of a pipeline and folded into delay lines. On netlists whose register updates are
+expressed with `pyc.wire`, the local matcher rejects nearly every register.
+
+**Decision (strong constraint / required changes)**
+- `pyc-retime-pipelines{forward=true}` (`pycc --retime-forward`, default off, C++
+  emit path only) replaces the local rewrites. A register stage moves one stage at
+  a time across a downstream combinational op `v` when every data input of `v` is
+  the `q` of a `pyc.reg` / `pyc.delay_line` with equivalent clock, reset and
+  enable, and every source `init` is a constant that `v` folds on.
+- The rewrite is fixed: `v` reads each source's `next`; a new register after `v`
+  with the sources' control takes over every reader of `v` (its `q` equals the
+  former output of `v` cycle for cycle); a source left without readers and without
+  an external observation identity is erased. No register is merged into a
+  downstream state and no combinational op is cloned.
+- Aliases and single-driver wires are transparent. A loop no source reaches is
+  left alone. A `delay_line` source is truncated when its tail has no other
+  reader and read through a `delay_tap` otherwise.
+- Cascades left behind are folded by `pyc-combine-delay-chains`, which requires
+  equal init values.
+- The pass records `pyc.stats.retime_forward_*`. `retime_forward_unsettled` counts
+  ops that still satisfy the push conditions at the fixpoint and must be 0.
+
+**Implications**
+- State bits may grow (fanout copies) or shrink (fan-in merge); there is no budget.
+- Module ports stay cycle-exact. Internal registers without an observation
+  identity may disappear. The Verilog backend keeps the pre-retiming netlist, so
+  cross-backend simulation doubles as an equivalence check.
+- Division ops and `prio_select` / `indexed_select` block pushes (no constant
+  evaluator for them); a delay tap is a source.
+
+**Source**
+- `docs/delay_line.md` section 3, `compiler/mlir/test/state_retime_pipeline.mlir`
+  (FWD cases) and `check_state_retime_models.py`.

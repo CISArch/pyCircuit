@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Gate for pipeline retiming: runs pyc-retime-pipelines over
-# state_retime_pipeline.mlir and checks the result with FileCheck.
+# Gate for pipeline retiming: runs pyc-retime-pipelines (default and
+# {forward=true}) over state_retime_pipeline.mlir and FileChecks both.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
@@ -32,5 +32,11 @@ trap 'rm -rf "${TMP_DIR}"' EXIT
   -o "${TMP_DIR}/retimed.mlir"
 "${FILECHECK_BIN}" "${INPUT}" --check-prefix=RETIME \
   --input-file="${TMP_DIR}/retimed.mlir"
+
+"${PYC_OPT}" "${INPUT}" \
+  --pass-pipeline='builtin.module(func.func(pyc-retime-pipelines{forward=true}, pyc-combine-delay-chains), pyc-check-comb-cycles)' \
+  -o "${TMP_DIR}/forward.mlir"
+"${FILECHECK_BIN}" "${INPUT}" --check-prefix=FWD \
+  --input-file="${TMP_DIR}/forward.mlir"
 
 echo "state_retime_smoke: PASS"
