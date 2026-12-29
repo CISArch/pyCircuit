@@ -2442,8 +2442,7 @@ int main(int argc, char **argv) {
     // State rewrites add wire readers; restore dependency order before fusion.
     pm.addNestedPass<func::FuncOp>(pyc::createEliminateWiresPass());
     pm.addNestedPass<func::FuncOp>(pyc::createSelectFoldPass());
-    pm.addNestedPass<func::FuncOp>(
-        pyc::createEliminateDeadStatePass(emitKind == "cpp"));
+    pm.addNestedPass<func::FuncOp>(pyc::createEliminateDeadStatePass());
     pm.addNestedPass<func::FuncOp>(pyc::createFuseCombPass());
   }
   pm.addPass(std::make_unique<CanonicalizeWorklistPass>());

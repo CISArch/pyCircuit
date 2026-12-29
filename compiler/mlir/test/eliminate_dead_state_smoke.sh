@@ -24,11 +24,8 @@ if ! diff -u "$out" "$out2" >/dev/null; then
   diff -u "$out" "$out2" | head -40 >&2
   exit 1
 fi
-folded="$ROOT/.pycircuit_out/gates/eliminate_dead_state/folded.mlir"
-"$PYC_OPT" --pass-pipeline='builtin.module(func.func(pyc-eliminate-dead-state{fold-constants=true}))' \
-  "$ROOT/compiler/mlir/test/eliminate_dead_state.mlir" -o "$folded"
 
-python3 - "$out" "$folded" <<'PY'
+python3 - "$out" <<'PY'
 import re, sys
 ir = open(sys.argv[1]).read()
 
@@ -109,11 +106,6 @@ check('pyc.comb' in b and 'pyc.and' in b and 'pyc.not' in b,
       f'observed_comb_keeps_results lost comb or results\n{b}')
 check('pyc.name = "keep_comb"' in b and '(i1) -> (i1, i1)' in b,
       f'observed_comb_keeps_results did not keep identity/results\n{b}')
-
-check(body('constant_state').count('pyc.reg ') == 4, 'constant_state folded by default')
-ir = open(sys.argv[2]).read()
-b = body('constant_state')
-check(b.count('pyc.reg ') == 3 and 'pyc.mux' not in b, f'constant_state not folded\n{b}')
 PY
 
 echo "ok: eliminate_dead_state gate passed"
