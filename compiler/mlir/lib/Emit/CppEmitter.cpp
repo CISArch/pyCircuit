@@ -4926,7 +4926,8 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
     }
   };
 
-  os << "  void eval() {\n";
+  os << "private:\n";
+  os << "  bool eval_pre() {\n";
   if (!trackedArgs.empty()) {
     os << "    const std::uint64_t _pyc_args_changed = 0ull";
     for (unsigned argIndex : trackedArgs)
@@ -4938,8 +4939,7 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
     os << "    const bool _pyc_comb_idle = _pyc_comb_dirty.empty();\n";
     os << "    if (_pyc_comb_idle"
        << (trackedArgs.empty() ? "" : " & (_pyc_args_changed == 0)") << ") {\n";
-    emitOutputPublish("      ");
-    os << "      return;\n    }\n";
+    os << "      return false;\n    }\n";
   }
   if (!trackedArgs.empty()) {
     os << "    if (_pyc_args_changed != 0) {\n";
@@ -4963,77 +4963,98 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
     os << "    if (_pyc_comb_idle) {\n";
     for (const std::string &methodName : inputConeMethods)
       os << "      " << methodName << "();\n";
+    os << "      return false;\n    }\n";
+  }
+  os << "    eval_settle();\n";
+  os << "    return true;\n";
+  os << "  }\n\n";
+
+  os << "  void eval_post() {\n";
+  if (!combs.empty()) {
+    os << "    if (_pyc_comb_dirty.empty()) {\n";
     emitOutputPublish("      ");
     os << "      return;\n    }\n";
   }
-  if (parallelInstances) {
-    for (unsigned stage = 0; stage < parallelStageCount; ++stage) {
-      for (const std::string &methodName : stageEvalMethods[stage])
-        os << "    " << methodName << "();\n";
-      const std::vector<unsigned> &insts = stageInstIndices[stage];
-      if (insts.empty())
-        continue;
-      // One fork per stage. Each instance publishes its result wires and its
-      // comb dirty words into its own buffer; the forking thread merges the
-      // buffers in instance order, so the shared dirty set never sees two
-      // concurrent writers.
-      os << "    {\n";
-      os << "      std::uint64_t _pyc_wake[" << insts.size() << "]["
-         << wakeWords << "] = {};\n";
-      if (insts.size() == 1) {
-        os << "      eval_instance_cached_" << insts[0] << "(_pyc_wake[0]);\n";
+  os << "    eval_settle();\n";
+  os << "  }\n\n";
+
+  os << "public:\n";
+  os << "  void eval() {\n    if (!eval_pre())\n      eval_post();\n";
+  os << "  }\n\n";
+
+  os << "private:\n";
+  os << "  void eval_settle() {\n";
+  auto emitSettlePass = [&]() -> LogicalResult {
+    if (parallelInstances) {
+      for (unsigned stage = 0; stage < parallelStageCount; ++stage) {
+        for (const std::string &methodName : stageEvalMethods[stage])
+          os << "    " << methodName << "();\n";
+        const std::vector<unsigned> &insts = stageInstIndices[stage];
+        if (insts.empty())
+          continue;
+        // One fork per stage. Each instance publishes its result wires and its
+        // comb dirty words into its own buffer; the forking thread merges the
+        // buffers in instance order, so the shared dirty set never sees two
+        // concurrent writers.
+        os << "    {\n";
+        os << "      std::uint64_t _pyc_wake[" << insts.size() << "]["
+           << wakeWords << "] = {};\n";
+        if (insts.size() == 1) {
+          os << "      eval_instance_cached_" << insts[0] << "(_pyc_wake[0]);\n";
+        } else {
+          os << "      pyc::cpp::ForkJoinPool<" << parallelThreads
+             << ">::instance().run(" << insts.size()
+             << ", [&](unsigned _pyc_worker) {\n";
+          os << "        switch (_pyc_worker) {\n";
+          for (unsigned slot = 0; slot < insts.size(); ++slot)
+            os << "          case " << slot << "u: eval_instance_cached_"
+               << insts[slot] << "(_pyc_wake[" << slot << "]); return;\n";
+          os << "        }\n";
+          os << "      });\n";
+        }
+        if (!combs.empty()) {
+          os << "      for (unsigned _pyc_i = 0; _pyc_i < " << insts.size()
+             << "u; ++_pyc_i)\n";
+          os << "        for (unsigned _pyc_w = 0; _pyc_w < " << wakeWords
+             << "u; ++_pyc_w)\n";
+          os << "          if (_pyc_wake[_pyc_i][_pyc_w])\n";
+          os << "            _pyc_comb_dirty.markWordUnchecked(_pyc_w, _pyc_wake[_pyc_i][_pyc_w]);\n";
+        }
+        os << "    }\n";
+      }
+    } else if (hasFullTopo) {
+      if (!topoEvalMethods.empty()) {
+        for (const std::string &methodName : topoEvalMethods)
+          os << "    " << methodName << "();\n";
       } else {
-        os << "      pyc::cpp::ForkJoinPool<" << parallelThreads
-           << ">::instance().run(" << insts.size()
-           << ", [&](unsigned _pyc_worker) {\n";
-        os << "        switch (_pyc_worker) {\n";
-        for (unsigned slot = 0; slot < insts.size(); ++slot)
-          os << "          case " << slot << "u: eval_instance_cached_"
-             << insts[slot] << "(_pyc_wake[" << slot << "]); return;\n";
-        os << "        }\n";
-        os << "      });\n";
+        auto evalRuns = buildCombRuns(evalOrdered, 0, evalOrdered.size());
+        for (Operation *op : evalOrdered)
+          if (failed(emitEvalNode(op, "    ", llvm::StringRef(), &evalRuns)))
+            return failure();
       }
-      if (!combs.empty()) {
-        os << "      for (unsigned _pyc_i = 0; _pyc_i < " << insts.size()
-           << "u; ++_pyc_i)\n";
-        os << "        for (unsigned _pyc_w = 0; _pyc_w < " << wakeWords
-           << "u; ++_pyc_w)\n";
-        os << "          if (_pyc_wake[_pyc_i][_pyc_w])\n";
-        os << "            _pyc_comb_dirty.markWordUnchecked(_pyc_w, _pyc_wake[_pyc_i][_pyc_w]);\n";
+    } else {
+      os << "    eval_comb_pass();\n";
+      unsigned numPrims = static_cast<unsigned>(instInfos.size() + fifos.size() + asyncFifos.size() + asyncMemNMs.size());
+      if (hasSccWorklistPlan && numPrims > 0) {
+        os << "    if (_pyc_sim_fast_enable) {\n";
+        os << "      #ifndef PYC_DISABLE_SCC_WORKLIST_EVAL\n";
+        os << "      eval_fast_scc_path();\n";
+        os << "      #else\n";
+        os << "      eval_fixpoint_fallback_path();\n";
+        os << "      #endif\n";
+        os << "    } else {\n";
+        os << "      eval_fixpoint_fallback_path();\n";
+        os << "    }\n";
+      } else {
+        os << "    eval_fixpoint_fallback_path();\n";
       }
-      os << "    }\n";
     }
-  } else if (hasFullTopo) {
-    if (!topoEvalMethods.empty()) {
-      for (const std::string &methodName : topoEvalMethods)
-        os << "    " << methodName << "();\n";
-    } else {
-      auto evalRuns = buildCombRuns(evalOrdered, 0, evalOrdered.size());
-      for (Operation *op : evalOrdered)
-        if (failed(emitEvalNode(op, "    ", llvm::StringRef(), &evalRuns)))
-          return failure();
-    }
-  } else {
-    os << "    eval_comb_pass();\n";
-    unsigned numPrims = static_cast<unsigned>(instInfos.size() + fifos.size() + asyncFifos.size() + asyncMemNMs.size());
-    if (hasSccWorklistPlan && numPrims > 0) {
-      os << "    if (_pyc_sim_fast_enable) {\n";
-      os << "      #ifndef PYC_DISABLE_SCC_WORKLIST_EVAL\n";
-      os << "      eval_fast_scc_path();\n";
-      os << "      #else\n";
-      os << "      eval_fixpoint_fallback_path();\n";
-      os << "      #endif\n";
-      os << "    } else {\n";
-      os << "      eval_fixpoint_fallback_path();\n";
-      os << "    }\n";
-    } else {
-      os << "    eval_fixpoint_fallback_path();\n";
-    }
-  }
-
-  // Connect return values to output ports.
+    return success();
+  };
+  if (failed(emitSettlePass()))
+    return failure();
+  os << "    // Connect return values to output ports.\n";
   emitOutputPublish("    ");
-
   os << "  }\n\n";
 
   // tick_sample/tick_commit: sequential update (hierarchy-aware).
@@ -5571,10 +5592,10 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
 
 	  os << "public:\n";
   os << "  void step() {\n";
-  os << "    eval();\n";
+  os << "    eval_pre();\n";
 	  os << "    tick_sample();\n";
 	  os << "    tick_commit();\n";
-	  os << "    eval();\n";
+	  os << "    eval_post();\n";
   os << "    if constexpr (_pyc_has_fall) {\n";
   os << "      tick_fall();\n";
   os << "      eval();\n";
