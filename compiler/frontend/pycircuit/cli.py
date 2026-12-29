@@ -2816,6 +2816,11 @@ def _cmd_build(args: argparse.Namespace) -> int:
                 "-j",
                 str(jobs),
             ]
+            verilator_cflags = os.environ.get("PYC_VERILATOR_CFLAGS", "").strip()
+            if verilator_cflags:
+                # Extra C++ flags for the generated model (e.g. -O0 to cut the
+                # compile time of huge generated files in CI).
+                cmd.extend(["-CFLAGS", verilator_cflags])
             cmd.extend(
                 [
                     "--timing",
