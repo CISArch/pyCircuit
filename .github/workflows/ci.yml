@@ -24,6 +24,11 @@ env:
   # (sized for GitHub-hosted 4-core machines).
   PYC_SIM_JOBS: "16"
   PYC_EXAMPLE_JOBS: "16"
+  # Shared directory mounted into every local self-hosted runner container:
+  # build-linux publishes the toolchain/wheel here and the downstream jobs read
+  # them without the (slow) GitHub artifact round-trip. Hosted fallback still
+  # uses actions/upload-artifact + download-artifact.
+  PYC_SHARE_DIR: /pyc-ci-share
 
 jobs:
   # Skip the duplicate push run when the pushed branch has an open PR —
@@ -191,7 +196,22 @@ jobs:
           wheel="$(basename dist/*.whl)"
           [[ "${wheel}" == pycircuit_hisi-*-py3-none-*.whl ]]
 
+      - name: Publish outputs to shared runner cache
+        if: needs.pick_runner.outputs.runner == 'self-hosted'
+        shell: bash
+        run: |
+          set -euxo pipefail
+          # Drop stale run directories (keep the cache bounded).
+          find "${PYC_SHARE_DIR}" -mindepth 1 -maxdepth 1 -mtime +7 -exec rm -rf {} + || true
+          dst="${PYC_SHARE_DIR}/${PYC_GATE_RUN_ID}"
+          rm -rf "${dst}"
+          mkdir -p "${dst}"
+          cp -a .pycircuit_out/toolchain/install "${dst}/toolchain"
+          cp -a dist/*.whl "${dst}/"
+          touch "${dst}/READY"
+
       - name: Upload toolchain
+        if: needs.pick_runner.outputs.runner != 'self-hosted'
         uses: actions/upload-artifact@v7
         with:
           name: pyc-toolchain-linux
@@ -199,6 +219,7 @@ jobs:
           retention-days: 1
 
       - name: Upload wheel
+        if: needs.pick_runner.outputs.runner != 'self-hosted'
         uses: actions/upload-artifact@v7
         with:
           name: pyc-wheel-linux
@@ -231,7 +252,19 @@ jobs:
         with:
           version: ${{ env.VERILATOR_VERSION }}
 
+      - name: Restore toolchain from shared runner cache
+        if: needs.pick_runner.outputs.runner == 'self-hosted'
+        shell: bash
+        run: |
+          set -euxo pipefail
+          src="${PYC_SHARE_DIR}/${PYC_GATE_RUN_ID}"
+          test -f "${src}/READY"
+          rm -rf .pycircuit_out/toolchain/install
+          mkdir -p .pycircuit_out/toolchain
+          cp -a "${src}/toolchain" .pycircuit_out/toolchain/install
+
       - name: Download toolchain
+        if: needs.pick_runner.outputs.runner != 'self-hosted'
         uses: actions/download-artifact@v8
         with:
           name: pyc-toolchain-linux
@@ -400,7 +433,19 @@ jobs:
         with:
           version: ${{ env.VERILATOR_VERSION }}
 
+      - name: Restore toolchain from shared runner cache
+        if: needs.pick_runner.outputs.runner == 'self-hosted'
+        shell: bash
+        run: |
+          set -euxo pipefail
+          src="${PYC_SHARE_DIR}/${PYC_GATE_RUN_ID}"
+          test -f "${src}/READY"
+          rm -rf .pycircuit_out/toolchain/install
+          mkdir -p .pycircuit_out/toolchain
+          cp -a "${src}/toolchain" .pycircuit_out/toolchain/install
+
       - name: Download toolchain
+        if: needs.pick_runner.outputs.runner != 'self-hosted'
         uses: actions/download-artifact@v8
         with:
           name: pyc-toolchain-linux
@@ -479,7 +524,18 @@ jobs:
         with:
           version: ${{ env.VERILATOR_VERSION }}
 
+      - name: Restore wheel from shared runner cache
+        if: needs.pick_runner.outputs.runner == 'self-hosted'
+        shell: bash
+        run: |
+          set -euxo pipefail
+          src="${PYC_SHARE_DIR}/${PYC_GATE_RUN_ID}"
+          test -f "${src}/READY"
+          mkdir -p dist
+          cp -a "${src}"/*.whl dist/
+
       - name: Download wheel
+        if: needs.pick_runner.outputs.runner != 'self-hosted'
         uses: actions/download-artifact@v8
         with:
           name: pyc-wheel-linux
