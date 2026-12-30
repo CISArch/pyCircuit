@@ -1189,52 +1189,9 @@ static void emitCombRunDispatch(llvm::ArrayRef<unsigned> combIndices,
   os << indent << "}\n";
 }
 
-// The single pyc.assign driver of a pyc.wire, or nullptr when the wire has no
-// driver or more than one (the scheduler cannot order a multiply-driven wire
-// either, so such an input stays polled).
-static Operation *getWireDriver(Value wire) {
-  Operation *driver = nullptr;
-  for (OpOperand &use : wire.getUses()) {
-    auto assign = dyn_cast<pyc::AssignOp>(use.getOwner());
-    if (!assign || use.getOperandNumber() != 0)
-      continue;
-    if (driver)
-      return nullptr;
-    driver = assign.getSrc().getDefiningOp();
-  }
-  return driver;
-}
-
-// A comb input whose changes always reach the reader as a dirty mark, so the
-// reader never has to compare the input itself.
-//
-// Results of change-schedule nodes qualify directly.  A pyc.wire qualifies
-// through its single driver: the dependency graph carries the WireDriver
-// edge, so the driver's result publish marks every comb that reads the wire,
-// and the pyc.assign that copies the new value into the wire is a plain
-// top-level statement of the same pass.  Without this a partition that reads
-// a wire left over from fusion (its driver sits after the reader, so SSA
-// dominance keeps it from being eliminated) is polled on every scheduler
-// iteration, which turns the whole merged cone into unconditionally executed
-// code however rarely the wire changes.
-//
-// Only one level is followed on purpose.  A wire driven by another wire, by
-// a port, or by anything that is not a change-schedule node stays polled:
-// this predicate may only ever drop a poll when a dirty mark is guaranteed
-// to replace it.
-static bool isDirtyDrivenCombInput(Value input) {
-  if (isDirtyDrivenInput(input))
-    return true;
-  Operation *def = input.getDefiningOp();
-  if (!def || !isa<pyc::WireOp>(def))
-    return false;
-  Operation *driver = getWireDriver(input);
-  return driver && isChangeScheduleNode(driver);
-}
-
 static bool hasDirtyPolledBoundaryInput(pyc::CombOp comb) {
   return llvm::any_of(comb.getInputs(), [](Value input) {
-    return !isDirtyDrivenCombInput(input);
+    return !isDirtyDrivenInput(input);
   });
 }
 
@@ -1256,7 +1213,7 @@ static void emitGuardedCombCall(pyc::CombOp comb, unsigned idx,
   llvm::SmallVector<std::pair<unsigned, Value>> boundary;
   bool allPlain = true;
   for (auto [inputIndex, input] : llvm::enumerate(comb.getInputs())) {
-    if (isDirtyDrivenCombInput(input))
+    if (isDirtyDrivenInput(input))
       continue;
     boundary.emplace_back(inputIndex, input);
     allPlain &= isPlainEmittedName(nt.get(input));
@@ -1302,8 +1259,7 @@ static void emitGuardedCombCall(pyc::CombOp comb, unsigned idx,
   }
   os << indent << "  if (_pyc_comb_inputs_changed) {\n";
   os << indent << "    eval_comb_" << idx << "();\n";
-  os << indent << "  }";
-  os << "\n";
+  os << indent << "  }\n";
   os << indent << "}\n";
 }
 
@@ -2077,7 +2033,7 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
     os << "  // Per-comb input snapshots for change-driven evaluation.\n";
     for (auto [index, comb] : llvm::enumerate(combs)) {
       for (auto [inputIndex, input] : llvm::enumerate(comb.getInputs())) {
-        if (isDirtyDrivenCombInput(input))
+        if (isDirtyDrivenInput(input))
           continue;
         os << "  " << cppType(input.getType()) << " _pyc_comb_" << index
            << "_input_" << inputIndex << "{};\n";
@@ -3524,9 +3480,8 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
     // Multiple drivers to the same wire are not supported by the topo scheduler
     // (imperative evaluation becomes ambiguous); fall back to bounded fixpoint.
     for (auto &it : wireAssignCount) {
-      if (it.second > 1) {
+      if (it.second > 1)
         return false;
-      }
     }
     for (auto &it : wireAssign)
       valueProducer[it.first] = it.second;
@@ -3584,9 +3539,8 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
       }
     }
 
-    if (out.size() != nodes.size()) {
+    if (out.size() != nodes.size())
       return false;
-    }
 
     for (unsigned idx : out)
       ordered.push_back(nodes[idx]);
@@ -3611,9 +3565,6 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
   os << "  inline void eval_comb_pass() {\n";
   llvm::SmallVector<Operation *> ordered;
   const bool blockOrder = !topoOrder(/*includePrims=*/false, ordered);
-  // Polled combs that are emitted once before the fixpoint loop (see
-  // below); empty unless the loop is emitted.
-  llvm::DenseSet<Operation *> onceBeforeLoop;
   if (blockOrder) {
     for (Operation &op : top) {
       if (isa<func::ReturnOp>(op) || isa<pyc::WireOp>(op))
@@ -3628,36 +3579,6 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
           return failure();
     // Block order may wake a comb that already ran, so one pass can leave the
     // design stale; repeat until every wake has been consumed.
-    //
-    // A polled comb whose inputs are all module ports is loop invariant and
-    // runs once before the loop instead of on every iteration: ports are set
-    // by the caller before eval and nothing inside the loop can mark it, so
-    // later iterations would only re-compare identical values.  Its result
-    // publishes still mark their fanout, which the first iteration consumes.
-    for (Operation *op : ordered) {
-      if (auto comb = dyn_cast<pyc::CombOp>(*op)) {
-        // Loop-invariant only if *every* input is a module port or a constant:
-        // those cannot change between passes of one eval_comb_pass().  A wire
-        // input is not invariant even when its driver is dirty-driven -- the
-        // driver may be a comb that runs later inside the loop, and hoisting
-        // the reader would then leave it stale (comb_false_cycle.mlir).
-        if (hasDirtyPolledBoundaryInput(comb) &&
-            llvm::all_of(comb.getInputs(), [](Value input) {
-              if (isa<BlockArgument>(input))
-                return true;
-              Operation *def = input.getDefiningOp();
-              return def && isa<pyc::ConstantOp, arith::ConstantOp>(def);
-            }))
-          onceBeforeLoop.insert(comb.getOperation());
-        continue;
-      }
-    }
-    if (!onceBeforeLoop.empty())
-      os << "    // Loop-invariant work: port-only partitions.\n";
-    for (Operation *op : ordered)
-      if (onceBeforeLoop.contains(op))
-        emitGuardedCombCall(cast<pyc::CombOp>(op), combIndex.lookup(op),
-                            "    ", os, nt);
     os << "    for (unsigned _pyc_iter = 0; ; ++_pyc_iter) {\n";
   }
 
@@ -3694,11 +3615,6 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
     }
     if (auto comb = dyn_cast<pyc::CombOp>(*op)) {
       unsigned index = combIndex.lookup(comb.getOperation());
-      if (onceBeforeLoop.contains(comb.getOperation())) {
-        // Already polled before the loop; its inputs cannot change here.
-        ++opIdx;
-        continue;
-      }
       if (!hasDirtyPolledBoundaryInput(comb)) {
         if (opIdx >= dispatchedUntil) {
           if (runContinues[opIdx]) {
@@ -5549,7 +5465,6 @@ static LogicalResult emitFunc(func::FuncOp f, llvm::raw_ostream &os,
   os << "      eval();\n";
   os << "    }\n";
 	  os << "  }\n\n";
-
 
 	  os << "};\n\n";
 	  return success();
