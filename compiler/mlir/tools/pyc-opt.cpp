@@ -55,6 +55,7 @@ static void forceLinkPycPasses() {
   (void)pyc::createStateOptimizePass();
   (void)pyc::createMergeRegCopiesPass();
   (void)pyc::createLiftRegEnablePass();
+  (void)pyc::createMarkStateFreeRegsPass();
   (void)pyc::createStateLoopPartitionPass();
   (void)pyc::createPackI1RegsPass();
   (void)pyc::createApplyObservationDemandPass();

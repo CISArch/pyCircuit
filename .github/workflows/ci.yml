@@ -355,6 +355,7 @@ jobs:
             bash compiler/mlir/test/delay_line_verify_smoke.sh
             bash compiler/mlir/test/reg_enable_verify_smoke.sh
             bash compiler/mlir/test/lift_reg_enable_smoke.sh
+            bash compiler/mlir/test/state_free_regs_smoke.sh
           PYC_OPT="$PYC_TOOLCHAIN_ROOT/bin/pyc-opt" \
             bash compiler/mlir/test/clock_domain_deep_chain_smoke.sh
           PYC_OPT="$PYC_TOOLCHAIN_ROOT/bin/pyc-opt" \

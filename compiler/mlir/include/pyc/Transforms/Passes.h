@@ -54,6 +54,7 @@ std::unique_ptr<::mlir::Pass> createMergeRegCopiesPass();
 /// Rewrite a register whose next value is a hold multiplexer into the optional
 /// enable operand.
 std::unique_ptr<::mlir::Pass> createLiftRegEnablePass();
+std::unique_ptr<::mlir::Pass> createMarkStateFreeRegsPass();
 void runDelayChainFormAndShare(::mlir::func::FuncOp function);
 void runEliminateDeadState(::mlir::func::FuncOp function);
 

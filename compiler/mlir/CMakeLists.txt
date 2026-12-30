@@ -95,6 +95,7 @@ add_library(pyc_transforms
   lib/Transforms/PrunePortsPass.cpp
   lib/Transforms/RetimePipelinesPass.cpp
   lib/Transforms/LiftRegEnablePass.cpp
+  lib/Transforms/MarkStateFreeRegsPass.cpp
   lib/Transforms/MergeRegCopiesPass.cpp
   lib/Transforms/StateLoopPartitionPass.cpp
   lib/Transforms/StateOptimization.cpp
