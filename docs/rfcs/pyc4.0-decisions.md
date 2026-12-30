@@ -3460,3 +3460,48 @@ forced every pass, both emitters and the runtime to handle a second data input.
 **Source**
 - PR #153 review: move the enable fold into frontend IR generation so `pyc.reg`
   carries no `en`.
+
+## Decision 0152: `pyc.reg` takes an optional enable; loops select lanes by bitmap
+
+Decision 0151 moved every hold into a data-path mux so the enable never
+reached the runtime. That keeps the IR small, but it also hides the hold from
+the state loops: a loop cannot skip a disabled lane, and every hold mux costs a
+combinational run of its own. The enable comes back as an optional operand, and
+the loops keep it as a per-lane bit.
+
+**Decision (strong constraint / required changes)**
+- `pyc.reg` is `(clk, rst, next, init)` or `(clk, rst, en, next, init)`. Both
+  spellings parse; the printer emits the enable only when it is present. A
+  missing enable means "take `next` on every edge".
+- `pyc-lift-reg-enable` runs on the C++ path before `pyc-fuse-comb`. It rewrites
+  a register whose next value is a hold mux `mux sel, data, q` into the enable
+  form: the data reaches the register through the wire the mux used to drive,
+  and `sel` (negated when the mux holds on true) becomes `en`. The Verilog path
+  is unchanged; producers may still emit the hold mux of Decision 0151.
+- `RegLoop` and `DelayLoop` group lanes by clock only. A lane carries its own
+  reset signal, enable signal and word count (a delay lane also its depth).
+- Each edge the emitter reads every reset signal once and reports it to the
+  loops with `set_reset`; the loop folds the reports into a reset bitmap.
+  Lanes whose enable is published by a comb, a module input or an assignment
+  update an enable bitmap at the publish, and only when the value changes.
+  Other lanes read their enable signal per edge.
+- Sampling, commit and the single-phase update walk the lanes selected by
+  `reset | enable`; a lane under reset is always written. The write-intent
+  flag of a probe is set on a lane when its reset or its enable is asserted.
+- `pyc.delay_tap` is a node of the change-driven schedule: a comb that reads
+  only a tap wakes when the delay line advances. Tap outputs are refreshed at
+  the start of `eval()`, before its early return.
+
+**Implications**
+- Amends Decision 0151: the runtime reads an enable again. It reads one bit per
+  lane from a bitmap instead of chasing a signal per lane.
+- Restores Decision 0049 for `pyc.reg` and Decisions 0053/0148 for register
+  write probes: `enable == 0` inhibits the write and no `Write` event is
+  recorded.
+- Removing the hold mux separates the producers of `en` and `next` that the
+  mux used to fuse into one comb run; the generated model runs more, smaller
+  combs than the hold-mux form.
+
+**Source**
+- pyCircuit-reg-enable exploration (2026-12-30): restore the enable operand and
+  keep reset and enable as per-lane bitmaps in the state loops.

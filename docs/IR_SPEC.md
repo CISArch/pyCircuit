@@ -135,23 +135,26 @@ feedback loops (state machines) in SSA-based MLIR.
 
 ```mlir
 %q = pyc.reg %clk, %rst, %next, %init : i8
+%q = pyc.reg %clk, %rst, %en, %next, %init : i8
 ```
 
 Semantics (single register):
 
 - On `posedge %clk`:
   - if `%rst` then `q := init`
-  - else `q := next`
+  - else if the enable operand is absent or `%en` then `q := next`
+  - else `q` keeps its value
 
-A register has no enable operand. A held register selects its own `q` on the
-disabled arm of the next value (`%next = pyc.mux %en, %new, %q`).
+The enable operand is optional. A register may instead hold through its next
+value (`%next = pyc.mux %en, %new, %q`); `pyc-lift-reg-enable` rewrites that
+form into the enable operand on the C++ path.
 
 Common pattern (backedge):
 
 ```mlir
 %d = pyc.wire : i8
-%q = pyc.reg %clk, %rst, %d, %init : i8
-%next = pyc.mux %en, %new, %q : i1, i8, i8 -> i8
+%q = pyc.reg %clk, %rst, %en, %d, %init : i8
+%next = pyc.add %q, %one : i8, i8 -> i8
 pyc.assign %d, %next : i8
 ```
 
