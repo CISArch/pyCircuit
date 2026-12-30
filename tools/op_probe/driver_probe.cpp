@@ -1,9 +1,10 @@
-// Direct-load bench driver for the generated TestHarness model with op-probe hooks.
+// Direct-load bench driver for the current single-eval generated TestHarness.
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <cstdint>
 #include <chrono>
+#include <type_traits>
 #include <vector>
 
 #include "TestHarness.hpp"
@@ -12,7 +13,8 @@
 namespace {
 
 using pyc::gen::TestHarness;
-using Lane = pyc::cpp::pycSyncMemNM<25, 8, 33554432, 1, 1, true>;
+using Lane = std::remove_pointer_t<decltype(((TestHarness *)nullptr)->AXI4RAM_rst_i1_mem_1)>;
+using MmioLane = std::remove_pointer_t<decltype(((TestHarness *)nullptr)->AXI4RAM_1_rst_i1_mem_1)>;
 
 constexpr unsigned long long kBase = 0x80000000ull;
 constexpr unsigned long long kHaltOk = 0x80007F00ull;
@@ -21,7 +23,7 @@ constexpr unsigned long long kMmioBase = 0x60000000ull;
 constexpr unsigned long long kVerdictOff = 0x100ull;
 
 Lane *g_lanes[8] = {};
-pyc::cpp::pycSyncMemNM<9, 8, 512, 1, 1, true> *g_mmio[8] = {};
+MmioLane *g_mmio[8] = {};
 
 Lane *lane_of(unsigned long long off) { return g_lanes[7 - (off & 7u)]; }
 unsigned char peek8(unsigned long long off) {
@@ -32,11 +34,6 @@ void poke8(unsigned long long off, unsigned char v) {
 }
 void poke32(unsigned long long off, unsigned v) {
   for (int i = 0; i < 4; ++i) poke8(off + i, (v >> (8 * i)) & 0xffu);
-}
-unsigned peek32(unsigned long long off) {
-  unsigned v = 0;
-  for (int i = 3; i >= 0; --i) v = (v << 8) | peek8(off + i);
-  return v;
 }
 
 bool load_image(const char *path, std::vector<unsigned char> &bytes) {
@@ -81,7 +78,7 @@ int main(int argc, char **argv) {
       dut.AXI4RAM_rst_i1_mem_5, dut.AXI4RAM_rst_i1_mem_6,
       dut.AXI4RAM_rst_i1_mem_7, dut.AXI4RAM_rst_i1_mem_8,
   };
-  pyc::cpp::pycSyncMemNM<9, 8, 512, 1, 1, true> *ms[8] = {
+  MmioLane *ms[8] = {
       dut.AXI4RAM_1_rst_i1_mem_1, dut.AXI4RAM_1_rst_i1_mem_2,
       dut.AXI4RAM_1_rst_i1_mem_3, dut.AXI4RAM_1_rst_i1_mem_4,
       dut.AXI4RAM_1_rst_i1_mem_5, dut.AXI4RAM_1_rst_i1_mem_6,
@@ -98,27 +95,9 @@ int main(int argc, char **argv) {
   pyc_op_probe::init(std::getenv("PYC_OP_CYCLES"), std::getenv("PYC_OP_OUT"));
   pyc_op_probe::set_cycle(-1);
 
-  auto posedge = [&] {
-    dut.eval();
-    dut.clock = pyc::cpp::Wire<1>(1);
-    dut.pyc_clk = pyc::cpp::Wire<1>(1);
-    dut.tick_sample();
-    dut.tick_commit();
-    dut.eval();
-  };
-  auto negedge = [&] {
-    dut.clock = pyc::cpp::Wire<1>(0);
-    dut.pyc_clk = pyc::cpp::Wire<1>(0);
-    dut.tick_sample();
-    dut.tick_commit();
-    dut.eval();
-  };
-
-  dut.clock = pyc::cpp::Wire<1>(0);
-  dut.pyc_clk = pyc::cpp::Wire<1>(0);
   dut.reset = pyc::cpp::Wire<1>(1);
   dut.pyc_rst = pyc::cpp::Wire<1>(1);
-  for (int i = 0; i < 16; ++i) { posedge(); negedge(); }
+  for (int i = 0; i < 16; ++i) dut.step();
   dut.reset = pyc::cpp::Wire<1>(0);
   dut.pyc_rst = pyc::cpp::Wire<1>(0);
 
@@ -126,15 +105,14 @@ int main(int argc, char **argv) {
   int verdict_word = 0;
   for (; cycles < max_cycles; ++cycles) {
     pyc_op_probe::set_cycle(cycles);
-    posedge();
+    dut.step();
     unsigned long long voff = kVerdictOff;
     unsigned w = 0;
     for (int i = 3; i >= 0; --i)
       w = (w << 8) | static_cast<unsigned char>(g_mmio[7 - ((voff + i) & 7u)]->peekEntry((voff + i) >> 3));
     verdict_word = static_cast<int>(w);
-    if (verdict_word == 1 || verdict_word == 2) { pyc_op_probe::cycle_end(cycles); break; }
-    negedge();
     pyc_op_probe::cycle_end(cycles);
+    if (verdict_word == 1 || verdict_word == 2) break;
   }
   pyc_op_probe::finish();
   double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();

@@ -400,8 +400,11 @@ def generate_sources(work, model, injections):
             (src / p.name).write_text(txt)
         else:
             shutil.copy2(p, src / p.name)
-    for name in ("op_probe.hpp", "op_probe.cpp", "driver_probe.cpp"):
+    header_text = (cpp / f"{class_name}.hpp").read_text(errors="replace")
+    driver_name = "driver_probe.cpp" if re.search(r"void\s+step\s*\(\s*\)\s*;", header_text) else "driver_probe_legacy.cpp"
+    for name in ("op_probe.hpp", "op_probe.cpp"):
         shutil.copy2(TOOL_DIR / name, src / name)
+    shutil.copy2(TOOL_DIR / driver_name, src / "driver_probe.cpp")
     nblocks = model["meta"]["num_blocks"]
     block_ops = []
     block_comp = []

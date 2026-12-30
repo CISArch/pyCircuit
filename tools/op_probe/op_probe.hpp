@@ -48,15 +48,14 @@ inline void leaf(std::uint32_t block, std::uint32_t idx, const pyc::cpp::Wire<W>
   (void)block;
   std::uint32_t slot = kBlockLeafBase[block] + idx;
   std::uint64_t *snap = g_snap + kLeafOff[slot];
-  const std::uint64_t *cur = v.data();
   bool diff = g_cur_first;
   if (!diff) {
     for (std::uint32_t i = 0; i < pyc::cpp::Wire<W>::kWords; ++i) {
-      if (snap[i] != cur[i]) { diff = true; break; }
+      if (snap[i] != v.word(i)) { diff = true; break; }
     }
   }
   if (diff) {
-    for (std::uint32_t i = 0; i < pyc::cpp::Wire<W>::kWords; ++i) snap[i] = cur[i];
+    for (std::uint32_t i = 0; i < pyc::cpp::Wire<W>::kWords; ++i) snap[i] = v.word(i);
     if (g_selected) g_cur_mask[idx >> 6] |= (std::uint64_t{1} << (idx & 63u));
   }
 }

@@ -81,8 +81,9 @@ python3 tools/op_probe/op_probe.py analyze --work-dir <dir>
 
 ## 口径
 
-- **实际执行 ops**：选中 driver cycle（posedge+negedge，含其中所有 eval）里，穿过入口 guard、
-  真正执行函数体的 `eval_comb_N` 块体所包含的 IR body op 逐次累加；同一块一拍多跑重复计。
+- **实际执行 ops**：选中 driver cycle（当前 dev 一次 `TestHarness::step()` 调用内的 eval/tick 序列；
+  旧模型对应 posedge+negedge 序列）里，穿过入口 guard、真正执行函数体的 `eval_comb_N` 块体所包含的
+  IR body op 逐次累加；同一块一拍多跑重复计。
 - **理论有效 ops（must-compute）**：对每次块体执行，比较该块所有非恒定叶输入与**该块上次执行时**
   的快照；若某 op 的传递叶输入锥与变化的叶集合相交，则该 op 必须重算。稳态下常量 op 的锥为空，
   不计有效；首次执行（该块第一次进入）整块计有效；报告会列出选中 cycle 的 first 次数。
@@ -92,18 +93,27 @@ python3 tools/op_probe/op_probe.py analyze --work-dir <dir>
 ## 支持的生成码形状
 
 - 生成 C++ 的类名为 `TestHarness`，comb 块为 `void TestHarness::eval_comb_<N>()`（N 从 0 连续），
-  每个块在独立的 `TestHarness__comb_*.cpp` 中，入口可选
-  `if (!_pyc_comb_inputs_changed) { ... }` 守卫（guard 之后才计执行）。
+  每个块在独立的 `TestHarness__comb_*.cpp` 中；入口可选旧式
+  `if (!_pyc_comb_inputs_changed) { ... }` 守卫（guard 之后才计执行），当前 dev 已去掉该守卫、
+  块体直接执行（publish 分支为 `PYC_UNLIKELY`）。两种形状都可解析。
 - 叶输入为 `TestHarness.hpp` 里的 `pyc::cpp::Wire<W>` 成员；op 为函数体内的
   `pyc::cpp::Wire<W> pyc_... = ...;` 局部声明。解析器还会把 `const std::uint64_t _pyc_rf_idx = ...`
   这类辅助局部和 `static const Wire ... _pyc_rf[] = {&TestHarness::...}` 成员函数指针表展开到
-  对应 op 的叶依赖里（用于 `pyc.indexed_select`）。
-- driver 目前针对 Rocket bench 的 `TestHarness`（直接写 `AXI4RAM*` 镜像、替换 halt 地址为
-  verdict stub、按 baseline 逐拍驱动）。换设计/换 benchmark 布局时改 `driver_probe.cpp`。
+  对应 op 的叶依赖里（用于 `pyc.indexed_select`）。叶快照通过 `Bits::word(i)` 读取，兼容当前
+  `PYC_BITS_NARROW` 窄存储布局。
+- driver 自动选择：`TestHarness.hpp` 声明 `void step();` 时用 `driver_probe.cpp`（当前 single-eval
+  契约，按 `dut.step()` 推进一个完整周期）；否则用 `driver_probe_legacy.cpp`（旧
+  eval/tick_sample/tick_commit 契约）。两者都针对 Rocket bench 的 `AXI4RAM*` 布局（直接写镜像、
+  替换 halt 地址为 verdict stub）。换设计/换 benchmark 布局时需同步改 driver。
 
 ## 验证 / 已知基线
 
-在 dev@`3cdd75a9` Rocket TestHarness 快照上：
-- 静态：5,985 个 comb 块、57,528 个块体 op（50,366 计算 + 7,162 常量），34,246 个叶槽位；
-- 48 个选中 cycle 的既有报告结果与本工具复跑一致（6 镜像 cycles 逐一匹配：291,955 / 414,167 /
-  1,710,082 / 820,237 / 183,859 / 72,334，全部 halt_ok）。
+当前 dev@`1e3acaf7` Rocket TestHarness 快照（2026-12-30）：
+- 静态：3,628 个 comb 块、40,890 个块体 op（35,470 计算 + 5,420 常量），23,149 个叶槽位；
+  该任务快照未带最终 MLIR，故本次未统计设计总 op。
+- 6 镜像 cycles 逐一匹配 result.json（291,955 / 414,167 / 1,710,082 / 820,237 / 183,859 / 72,334，
+  全部 halt_ok）；48 个选中 cycle 合计/均值：实际执行 410,660 / 8,555 op/拍，理论有效
+  281,018 / 5,855 op/拍，有效/实际 68.4%。
+- 相对 dev@`3cdd75a9`：comb 块 5,985→3,628，块体 op 57,528→40,890（−28.9%），每拍实际执行
+  12,385→8,555（−30.9%），理论有效 7,725→5,855（−24.2%），有效/执行 62.4%→68.4%。
+  旧版基线详见 `logs/rocket-op-probe-rerun-20261222.md`。
