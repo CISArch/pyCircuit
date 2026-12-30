@@ -96,7 +96,12 @@ grep -q 'DirtyBitset<' "${dirty_cpp}"
 # fixture's comb_1 fans out to combs {1, 2} = word 0, mask 0x6.
 grep -q 'markWordUnchecked(0u, (pyc_comb_1 != pyc_and_6) ? 0x6ull : 0ull);' "${dirty_cpp}"
 test "$(grep -c '_pyc_comb_dirty.markWordUnchecked' "${dirty_cpp}")" -eq 3
-grep -q '_pyc_comb_inputs_changed |= (' "${dirty_cpp}"
+grep -q 'const std::uint64_t _pyc_comb_guard = (_pyc_comb_dirty.word(' "${dirty_cpp}"
+grep -q '_pyc_comb_guard != 0' "${dirty_cpp}"
+if grep -q '_pyc_comb_inputs_changed' "${dirty_cpp}"; then
+  echo "fail: boundary poll kept the per-input guard form" >&2
+  exit 1
+fi
 
 python3 -m pycircuit.cli emit "${STATE_PY}" -o "${OUT}/comb_dirty_state.pyc"
 state_dir="${OUT}/state"
@@ -116,7 +121,7 @@ fi
 # fanout at all legitimately emits a bare direct_commit() instead.
 grep -q 'FusedLaneWake<' "${state_cpp}"
 grep -q '\.set_fused_commit(' "${state_cpp}"
-grep -q 'fused_commit(_pyc_comb_dirty)' "${state_cpp}"
+grep -q 'fused_commit_fast(_pyc_comb_dirty)' "${state_cpp}"
 # No markWordUnchecked assertion here: with one comb per module the state
 # fixture has no comb→comb fanout; that contract is covered by the main
 # fixture's direct markWordUnchecked assertions above.
@@ -166,117 +171,70 @@ cat >"${primitive_dir}/driver.cpp" <<'CPP'
 
 int main() {
   pyc::gen::comb_dirty_primitives dut;
-  dut.clk = pyc::cpp::Wire<1>(0);
+  auto step = [&]() {
+    dut.step();
+  };
   dut.rst = pyc::cpp::Wire<1>(0);
   dut.data = pyc::cpp::Wire<8>(7);
   dut.eval();
   if (dut.reg_data.word(0) != 1)
     return 1;
-  dut.clk = pyc::cpp::Wire<1>(1);
-  dut.eval();
-  dut.tick_sample();
-  dut.tick_commit();
-  dut.eval();
+  step();
   if (dut.reg_data.word(0) != 8)
     return 2;
-  // A tick_sample() repeated at the same clock level keeps the write the
-  // first one staged: the edge commits exactly once.
-  auto step = [&](int level) {
-    dut.clk = pyc::cpp::Wire<1>(level);
-    dut.eval();
-    dut.tick_sample();
-    dut.tick_commit();
-    dut.eval();
-  };
-  step(0);
   dut.valid = pyc::cpp::Wire<1>(1);
   dut.addr = pyc::cpp::Wire<2>(1);
   dut.strb = pyc::cpp::Wire<1>(1);
   dut.strb8 = pyc::cpp::Wire<8>(0xFF);
   dut.data = pyc::cpp::Wire<8>(0x5A);
   dut.data64 = pyc::cpp::Wire<64>(0x1234);
-  dut.clk = pyc::cpp::Wire<1>(1);
-  dut.eval();
-  dut.tick_sample();
-  dut.tick_sample();
-  dut.tick_commit();
-  dut.eval();
+  step();
   dut.addr = pyc::cpp::Wire<2>(0);
   dut.eval();
   dut.addr = pyc::cpp::Wire<2>(1);
   dut.eval();
   if (dut.byte_data.word(0) != 0x1235)  // memory data plus the output offset
     return 3;
-  // The next edge writes nothing (strobe 0), so the read returns what the
-  // repeated-sample edge committed.
   dut.strb = pyc::cpp::Wire<1>(0);
   dut.strb8 = pyc::cpp::Wire<8>(0);
-  step(0);
-  step(1);
+  step();
   if (dut.sync_data.word(0) != 0x5B)
     return 4;
-  // A sample the rising edge staged but nobody committed before the clock
-  // falls is dropped by the falling-edge call, never applied.
-  step(0);
   dut.strb = pyc::cpp::Wire<1>(1);
   dut.strb8 = pyc::cpp::Wire<8>(0xFF);
-  dut.data64 = pyc::cpp::Wire<64>(0x7777);
-  dut.clk = pyc::cpp::Wire<1>(1);
-  dut.eval();
-  dut.tick_sample();
-  dut.clk = pyc::cpp::Wire<1>(0);
-  dut.tick_sample();
-  dut.tick_commit();
-  dut.eval();
-  if (dut.byte_data.word(0) != 0x1235)
-    return 5;
-  // Inputs keep moving after the falling edge: a repeat at that level must
-  // still notice them, and the next rising edge samples them.
   dut.data64 = pyc::cpp::Wire<64>(0x5555);
-  dut.eval();
-  dut.tick_sample();
-  dut.tick_commit();
-  dut.eval();
-  if (dut.byte_data.word(0) != 0x1235)
-    return 6;
-  dut.clk = pyc::cpp::Wire<1>(1);
-  dut.eval();
-  dut.tick_sample();
-  dut.tick_commit();
-  dut.eval();
+  step();
   if (dut.byte_data.word(0) != 0x5556)
     return 7;
-  // The fifo steps once per call: after the falling edge, a repeat at that
-  // level with unchanged inputs must not step it again.
-  dut.rst = pyc::cpp::Wire<1>(1);
-  step(1);
-  step(0);
-  dut.rst = pyc::cpp::Wire<1>(0);
-  dut.ready = pyc::cpp::Wire<1>(0);
   dut.valid = pyc::cpp::Wire<1>(0);
-  step(1);
+  dut.ready = pyc::cpp::Wire<1>(0);
+  dut.rst = pyc::cpp::Wire<1>(1);
+  step();
+  dut.rst = pyc::cpp::Wire<1>(0);
+  step();
   dut.valid = pyc::cpp::Wire<1>(1);
-  step(0);
-  step(0);
-  return dut.pyc_fifo_8_inst.debug_count() == 1 ? 0 : 8;
+  step();
+  step();
+  if (dut.pyc_fifo_8_inst.debug_count() != 2)
+    return 8;
+  for (int i = 0; i < 4; ++i)
+    step();
+  if (dut.async_data.word(0) != 0x5B)
+    return 9;
+  dut.data = pyc::cpp::Wire<8>(0x33);
+  step();
+  return dut.cdc_data.word(0) == 0x34 ? 0 : 10;
 }
 CPP
 "${CXX}" -std=c++17 -O0 \
   -I"${primitive_dir}" -I"${ROOT}/.pycircuit_out/toolchain/install/include" \
   "${primitive_dir}/driver.cpp" -o "${OUT}/run_primitives"
 "${OUT}/run_primitives"
-# Only inputs that can change keep a tick snapshot: the fast clock is covered
-# by the module edge check. The primitives that sample at the edges share one
-# edge guard and keep no snapshot; the async fifo (a second clock domain) and
-# the fifo (steps per call) keep their polls.
-test "$(grep -c 'if (_pyc_rise_edge | _pyc_fall_edge) {' "${primitive_cpp}")" -eq 1
-test "$(grep -c 'if (_pyc_rise_edge | !' "${primitive_cpp}")" -eq 1
-test "$(grep -c '} else if (_pyc_fall_edge) {' "${primitive_cpp}")" -eq 1
-test "$(grep -c 'if (_pyc_rise_edge | _pyc_fall_edge | !' "${primitive_cpp}")" -eq 1
-if grep -q '_tick_input_[0-9]* != pyc_constant_' "${primitive_cpp}"; then
-  echo "fail: constant tick input still polled" >&2
+if grep -q '_tick_input_\|_pyc_tick_dirty_\|_pyc_rise_edge\|_pyc_fall_edge' "${primitive_cpp}"; then
+  echo "fail: a tick is still gated by input polls or edge detection" >&2
   exit 1
 fi
+echo "ok ungated primitive ticks"
 
 # Word-level comb dispatch: a run of consecutive guarded combs sharing a
 # dirty word is dispatched by its lowest set bit instead of one test per
@@ -423,7 +381,7 @@ test "$(grep -c 'if (_pyc_comb_dirty.test(3u))' "${word_cpp}")" -eq 2
 test "$(grep -c 'if (_pyc_comb_dirty.test(' "${word_cpp}")" -eq 83
 # eval_comb_pass() assigns the three constants once ahead of the passes, the
 # run members and the singleton take their dirty bit in the dispatcher, and
-# only the polled combs a1, x0, y0 take it at entry to poll their inputs (the
+# only the polled combs a1, x0, y0 poll their inputs in the guarded call (the
 # child's out comb polls its ports the same way).
 word_pass="$(sed -n '/^  inline void eval_comb_pass() {$/,/^  }$/p' "${word_cpp}")"
 test "$(printf '%s\n' "${word_pass}" | sed -n '2,4p' | grep -c 'pyc_constant_[0-9]* = pyc::cpp::Wire<')" -eq 3
@@ -431,8 +389,22 @@ printf '%s\n' "${word_pass}" | sed -n '5p' | grep -q '^    for (unsigned _pyc_it
 test "$(printf '%s\n' "${word_pass}" | grep -c 'pyc_constant_')" -eq 3
 test "$(printf '%s\n' "${word_pass}" | grep -c '_pyc_comb_dirty.take([0-9]*u); eval_comb_')" -eq 80
 test "$(printf '%s\n' "${word_pass}" | grep -c '^      _pyc_comb_dirty.take([0-9]*u);$')" -eq 1
-test "$(printf '%s\n' "${word_pass}" | grep -c '^    eval_comb_[0-9]*();$')" -eq 3
-test "$(grep -c 'bool _pyc_comb_inputs_changed = _pyc_comb_dirty.take(' "${word_cpp}")" -eq 4
+test "$(printf '%s\n' "${word_pass}" | grep -c 'const std::uint64_t _pyc_comb_guard = ')" -eq 3
+test "$(printf '%s\n' "${word_pass}" | grep -c '^        eval_comb_[0-9]*();$')" -eq 3
+# Each polled comb guards every call site (pass and SCC path), and the child's
+# out comb polls its ports in eval().
+test "$(grep -c 'const std::uint64_t _pyc_comb_guard = ' "${word_cpp}")" -eq 7
+if grep -q '_pyc_comb_inputs_changed' "${word_cpp}"; then
+  echo "fail: word dispatch fixture kept the old comb guard form" >&2
+  exit 1
+fi
+# a1 consumes a forwarding wire from b1: the driver fanout wakes a1, so the
+# wire is not polled and the guard compares only the port a.
+if grep -q '_pyc_comb_1_input_1' "${word_cpp}"; then
+  echo "fail: forwarding-wire comb input still polled" >&2
+  exit 1
+fi
+grep -q '(_pyc_comb_1_input_0 != a)' "${word_cpp}"
 if grep -q '_pyc_comb_should_eval' "${word_cpp}"; then
   echo "fail: a dispatched comb still takes its own dirty bit at entry" >&2
   exit 1

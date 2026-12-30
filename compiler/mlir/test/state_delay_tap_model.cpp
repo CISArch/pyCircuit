@@ -12,21 +12,16 @@ int main() {
   constexpr unsigned kCycles = 257;
   for (unsigned cycle = 0; cycle < kCycles; ++cycle) {
     const bool reset = cycle == 0 || cycle == 1 || cycle == 113;
+#ifdef MODEL_ALWAYS_ENABLED
+    const bool enable = true;
+#else
     const bool enable = cycle % 9 != 4 && cycle % 9 != 5;
+#endif
     const std::uint8_t input = static_cast<std::uint8_t>(cycle * 37 + 11);
     model.rst = pyc::cpp::Wire<1>(reset ? 1 : 0);
     model.en = pyc::cpp::Wire<1>(enable ? 1 : 0);
     model.in = pyc::cpp::Wire<8>(input);
-    model.clk = pyc::cpp::Wire<1>(0);
-    model.eval();
-    model.tick_sample();
-    model.tick_commit();
-    model.eval();
-    model.clk = pyc::cpp::Wire<1>(1);
-    model.eval();
-    model.tick_sample();
-    model.tick_commit();
-    model.eval();
+    model.step();
 
     if (reset) {
       for (auto &value : history)

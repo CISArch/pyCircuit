@@ -8,13 +8,18 @@
 //===----------------------------------------------------------------------===//
 
 #include "pyc/Transforms/Passes.h"
+#include "pyc/Transforms/StateOptimization.h"
 
 #include "pyc/Dialect/PYC/PYCOps.h"
 
+#include "mlir/Analysis/DataFlow/ConstantPropagationAnalysis.h"
+#include "mlir/Analysis/DataFlow/DeadCodeAnalysis.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Pass/Pass.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
+#include "llvm/ADT/STLExtras.h"
 
 using namespace mlir;
 
@@ -43,6 +48,102 @@ static std::optional<uint64_t> constKey(Value v) {
       if (i.getValue().getBitWidth() <= 64)
         return i.getValue().getZExtValue();
   return std::nullopt;
+}
+
+static bool isObserved(Operation *op) {
+  return hasExternalObservationIdentity(op) ||
+         op->hasAttr("pyc.lazy_probe_wires") ||
+         op->hasAttr(lazyProbeSlicesAttrName());
+}
+
+// Folds constant indices/fallback-equal arms and duplicate or constant
+// priority conditions so unselected arms become dead.
+static bool simplifyShortedSelect(Operation *op, IRRewriter &b) {
+  if (isObserved(op))
+    return false;
+  if (auto indexed = dyn_cast<pyc::IndexedSelectOp>(op)) {
+    if (auto idx = constKey(indexed.getIndex())) {
+      uint64_t lo = static_cast<uint64_t>(indexed.getLo());
+      uint64_t n = indexed.getArms().size();
+      uint64_t rel = *idx - lo;
+      Value picked =
+          rel < n ? indexed.getArms()[rel] : indexed.getDefaultValue();
+      indexed.getResult().replaceAllUsesWith(picked);
+      b.eraseOp(indexed);
+      return true;
+    }
+    if (!indexed.getArms().empty() &&
+        llvm::all_of(indexed.getArms(), [&](Value arm) {
+          return arm == indexed.getDefaultValue();
+        })) {
+      indexed.getResult().replaceAllUsesWith(indexed.getDefaultValue());
+      b.eraseOp(indexed);
+      return true;
+    }
+    return false;
+  }
+  auto prio = dyn_cast<pyc::PrioSelectOp>(op);
+  if (!prio)
+    return false;
+  Value fallback = prio.getDefaultValue();
+  SmallVector<Value> conds, vals;
+  DenseSet<Value> seenConds;
+  bool changed = false;
+  bool wholeValue = false;
+  Value picked;
+  for (auto [cond, val] : llvm::zip(prio.getConds(), prio.getVals())) {
+    if (!seenConds.insert(cond).second) {
+      changed = true;
+      continue;
+    }
+    if (auto c = constKey(cond)) {
+      if (*c == 0) {
+        changed = true;
+        continue;
+      }
+      fallback = val;
+      changed = true;
+      if (conds.empty()) {
+        wholeValue = true;
+        picked = val;
+      }
+      break;
+    }
+    conds.push_back(cond);
+    vals.push_back(val);
+  }
+  while (!wholeValue && !conds.empty() && vals.back() == fallback) {
+    conds.pop_back();
+    vals.pop_back();
+    changed = true;
+  }
+  if (wholeValue) {
+    prio.getResult().replaceAllUsesWith(picked);
+    b.eraseOp(prio);
+    return true;
+  }
+  if (!changed)
+    return false;
+  if (conds.empty()) {
+    prio.getResult().replaceAllUsesWith(fallback);
+    b.eraseOp(prio);
+    return true;
+  }
+  b.setInsertionPoint(prio);
+  if (conds.size() == 1) {
+    auto mux = b.create<pyc::MuxOp>(prio.getLoc(), prio.getType(),
+                                    conds.front(), vals.front(), fallback);
+    mux->setAttrs(prio->getAttrs());
+    prio.getResult().replaceAllUsesWith(mux.getResult());
+    b.eraseOp(prio);
+    return true;
+  }
+  auto next = b.create<pyc::PrioSelectOp>(
+      prio.getLoc(), prio.getType(), fallback, conds, vals);
+  next->setAttrs(prio->getAttrs());
+  prio.getResult().replaceAllUsesWith(next.getResult());
+  b.eraseOp(prio);
+  return true;
 }
 
 // One mux spine collected outermost-first. A step whose false edge does not
@@ -156,6 +257,71 @@ static Operation *buildSelect(OpBuilder &b, pyc::MuxOp at,
                                      vals);
 }
 
+using ConstantLattice = dataflow::Lattice<dataflow::ConstantValue>;
+
+struct StateConstants : dataflow::SparseConstantPropagation {
+  using SparseConstantPropagation::SparseConstantPropagation;
+
+  void visitOperation(Operation *op, ArrayRef<const ConstantLattice *> operands,
+                      ArrayRef<ConstantLattice *> results) override {
+    if (isa<pyc::RegOp, pyc::DelayLineOp>(op)) {
+      auto powerUp = IntegerAttr::get(op->getResult(0).getType(), 0);
+      propagateIfChanged(results[0], results[0]->join(dataflow::ConstantValue(
+                                         powerUp, op->getDialect())));
+      for (const ConstantLattice *data : operands.take_back(2))
+        join(results[0], *data);
+    } else if (isa<pyc::DelayTapOp>(op)) {
+      join(results[0], *operands[0]);
+    } else if (isa<pyc::WireOp>(op)) {
+      if (llvm::none_of(op->getUsers(), llvm::IsaPred<pyc::AssignOp>))
+        setAllToEntryStates(results);
+      for (Operation *user : op->getUsers())
+        if (auto assign = dyn_cast<pyc::AssignOp>(user))
+          join(results[0], *getLatticeElementFor(op, assign.getSrc()));
+    } else if (!isMemoryEffectFree(op)) {
+      setAllToEntryStates(results);
+    } else {
+      for (Value operand : op->getOperands())
+        if (Operation *source = operand.getDefiningOp())
+          for (Value input : source->getOperands())
+            getLatticeElementFor(op, input);
+      SparseConstantPropagation::visitOperation(op, operands, results);
+    }
+  }
+};
+
+static void foldConstantState(func::FuncOp function) {
+  DataFlowSolver solver;
+  solver.load<dataflow::DeadCodeAnalysis>();
+  solver.load<StateConstants>();
+  if (failed(solver.initializeAndRun(function)))
+    return;
+  SmallVector<std::pair<Value, IntegerAttr>> constants;
+  WalkResult solved = function.walk([&](Operation *op) {
+    for (Value result : op->getResults()) {
+      auto *state = solver.lookupState<ConstantLattice>(result);
+      if (!state || state->getValue().isUninitialized())
+        return WalkResult::interrupt();
+      Attribute value = state->getValue().getConstantValue();
+      if (value && !op->hasTrait<OpTrait::ConstantLike>())
+        constants.emplace_back(result, cast<IntegerAttr>(value));
+    }
+    return WalkResult::advance();
+  });
+  if (solved.wasInterrupted())
+    return;
+  for (auto [value, constant] : constants) {
+    OpBuilder builder(value.getDefiningOp());
+    value.replaceUsesWithIf(
+        builder.create<pyc::ConstantOp>(value.getLoc(), value.getType(),
+                                        constant),
+        [](OpOperand &use) {
+          return !isa<pyc::AliasOp, pyc::AssignOp, pyc::CombOp, pyc::DelayTapOp,
+                      pyc::ExtractOp, func::ReturnOp>(use.getOwner());
+        });
+  }
+}
+
 class SelectFoldPass
     : public PassWrapper<SelectFoldPass, OperationPass<func::FuncOp>> {
 public:
@@ -163,7 +329,8 @@ public:
 
   StringRef getArgument() const override { return "pyc-select-fold"; }
   StringRef getDescription() const override {
-    return "Fold mux spines into pyc.indexed_select / pyc.prio_select";
+    return "Fold mux spines into pyc.indexed_select / pyc.prio_select, then "
+           "fold state that powers up to zero and never changes";
   }
 
   void runOnOperation() override {
@@ -197,9 +364,8 @@ public:
       size_t n = spine.steps.size();
       SmallVector<size_t> cuts{0};
       for (size_t i = 1; i < n; ++i) {
-        Operation *parent = spine.steps[i - 1].mux;
-        if (llvm::any_of(spine.steps[i].mux.getResult().getUsers(),
-                         [&](Operation *u) { return u != parent; }))
+        Value step = spine.steps[i].mux.getResult();
+        if (!step.hasOneUse() || *step.user_begin() != spine.steps[i - 1].mux)
           cuts.push_back(i);
       }
       Value inner = spine.base;
@@ -237,6 +403,19 @@ public:
         b.eraseOp(d);
       }
     }
+
+    bool simplified = true;
+    while (simplified) {
+      simplified = false;
+      SmallVector<Operation *, 16> selects;
+      f.walk([&](Operation *op) {
+        if (isa<pyc::PrioSelectOp, pyc::IndexedSelectOp>(op))
+          selects.push_back(op);
+      });
+      for (Operation *op : selects)
+        simplified |= simplifyShortedSelect(op, b);
+    }
+    foldConstantState(f);
   }
 };
 

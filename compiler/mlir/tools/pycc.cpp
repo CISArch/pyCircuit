@@ -163,6 +163,11 @@ static llvm::cl::opt<unsigned> cppParallelInstances(
                    "enable it when the run has spare CPUs)"),
     llvm::cl::init(1));
 
+static llvm::cl::opt<unsigned> cppPublishBranchThreshold(
+    "cpp-publish-branch-threshold",
+    llvm::cl::desc("Emit a conditional-branch comb result publish when the result has at least this many marks (0 = always branchless; default 2)"),
+    llvm::cl::init(2));
+
 static llvm::cl::opt<std::string> cppManifestPath(
     "cpp-manifest",
     llvm::cl::desc("C++ compile manifest path (default: <out-dir>/cpp_compile_manifest.json)"),
@@ -1863,7 +1868,6 @@ static std::optional<SplitModuleResult> splitEmittedModule(llvm::StringRef emitt
         if (!converted)
           return std::nullopt;
         out.headerBody.append(converted->declaration);
-        out.headerBody.push_back('\n');
         out.methods.push_back(std::move(*converted));
       }
       pendingTemplate = false;
@@ -2438,11 +2442,14 @@ int main(int argc, char **argv) {
     // State rewrites add wire readers; restore dependency order before fusion.
     pm.addNestedPass<func::FuncOp>(pyc::createEliminateWiresPass());
     pm.addNestedPass<func::FuncOp>(pyc::createSelectFoldPass());
+    pm.addNestedPass<func::FuncOp>(pyc::createEliminateDeadStatePass());
+    pm.addPass(std::make_unique<CanonicalizeWorklistPass>());
     pm.addNestedPass<func::FuncOp>(pyc::createFuseCombPass());
   }
   pm.addPass(std::make_unique<CanonicalizeWorklistPass>());
   pm.addPass(createCSEPass());
   addRemoveDeadValuesPassIfSupported(pm);
+  pm.addNestedPass<func::FuncOp>(pyc::createEliminateDeadStatePass());
   pm.addPass(pyc::createEliminateDeadInstancesPass());
   pm.addPass(createSymbolDCEPass());
   // Fusion moves combinational ops into pyc.comb regions. The canonical graph
@@ -2707,6 +2714,7 @@ int main(int argc, char **argv) {
       pyc::CppEmitterOptions cppEmitOpts;
       cppEmitOpts.probePlanPath = probePlanPath;
       cppEmitOpts.parallelInstances = cppParallelInstances;
+      cppEmitOpts.publishBranchThreshold = cppPublishBranchThreshold;
 
       // Collect direct dependencies per module for header includes.
       llvm::StringMap<llvm::SmallVector<std::string>> deps;
@@ -3067,6 +3075,7 @@ int main(int argc, char **argv) {
     pyc::CppEmitterOptions cppEmitOpts;
     cppEmitOpts.probePlanPath = probePlanPath;
     cppEmitOpts.parallelInstances = cppParallelInstances;
+    cppEmitOpts.publishBranchThreshold = cppPublishBranchThreshold;
     if (failed(pyc::emitCpp(*module, os, cppEmitOpts)))
       return 1;
     if (failed(writeSingleOutputStats()))

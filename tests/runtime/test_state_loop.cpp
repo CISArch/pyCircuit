@@ -41,7 +41,9 @@ int main() {
   Wire<1> clk{0}, rst{0}, en{1};
 
   std::vector<Wire<8>> rd(kRegLanes), rinit(kRegLanes), rqRef(kRegLanes),
-      rqLoop(kRegLanes), rqFused(kRegLanes), rqPlain(kRegLanes);
+      rqLoop(kRegLanes), rqFused(kRegLanes), rqPlain(kRegLanes),
+      rdEff(kRegLanes), rdLoop(kRegLanes), rdFused(kRegLanes),
+      rdPlain(kRegLanes);
   std::vector<pycReg<8>> regRef;
   regRef.reserve(kRegLanes);
   RegLoop regLoop, fusedLoop;  // fusedLoop: tick-fuse single-phase lanes
@@ -49,12 +51,12 @@ int main() {
   for (unsigned i = 0; i < kRegLanes; ++i) {
     rd[i] = Wire<8>{i * 7 + 3};
     rinit[i] = Wire<8>{i + 1};
-    regRef.emplace_back(clk, rst, en, rd[i], rinit[i], rqRef[i]);
-    regLoop.add_lanes({{rqLoop[i].data(), rd[i].data(), &rst, &en,
+    regRef.emplace_back(clk, rst, rdEff[i], rinit[i], rqRef[i]);
+    regLoop.add_lanes({{rqLoop[i].data(), rdLoop[i].data(), &rst,
                           rinit[i].data(), 1u}});
-    fusedLoop.add_lanes({{rqFused[i].data(), rd[i].data(), &rst, &en,
+    fusedLoop.add_lanes({{rqFused[i].data(), rdFused[i].data(), &rst,
                            rinit[i].data(), 1u}});
-    plainLoop.add_lanes({{rqPlain[i].data(), rd[i].data(), &rst, &en,
+    plainLoop.add_lanes({{rqPlain[i].data(), rdPlain[i].data(), &rst,
                            rinit[i].data(), 1u}});
   }
 
@@ -65,8 +67,8 @@ int main() {
   DelayLoop delayLoop;
   for (unsigned i = 0; i < kDelayLanes; ++i) {
     dd[i] = Wire<8>{i * 3 + 1};
-    delayRef.emplace_back(clk, rst, en, dd[i], dinit[i], dqRef[i]);
-    delayLoop.add_lanes({{dqLoop[i].data(), dd[i].data(), &rst, &en,
+    delayRef.emplace_back(clk, rst, dd[i], dinit[i], dqRef[i]);
+    delayLoop.add_lanes({{dqLoop[i].data(), dd[i].data(), &rst,
                           dinit[i].data(), 4u, 1u}});
   }
 
@@ -78,89 +80,48 @@ int main() {
     fusedLoop.lane_pending(i);
     regLoop.lane_pending(i);
   }
-  bool prev = false;
   Sum ref, loop;
   for (unsigned c = 0; c < kCycles; ++c) {
-    const bool now = (c % 3) != 0;  // periodic idle + edges
-    clk = Wire<1>{now ? 1u : 0u};
     rst = Wire<1>{(c % 89) == 7 ? 1u : 0u};
     en = Wire<1>{(c % 13) == 9 ? 0u : 1u};
     for (unsigned i = 0; i < kRegLanes; ++i)
       if (rng() % 3 == 0) rd[i] = Wire<8>{rng() & 0xFFu};
     for (unsigned i = 0; i < kDelayLanes; ++i)
       if (rng() % 3 == 0) dd[i] = Wire<8>{rng() & 0xFFu};
+    for (unsigned i = 0; i < kRegLanes; ++i) {
+      rdEff[i] = en.toBool() ? rd[i] : rqRef[i];
+      rdLoop[i] = en.toBool() ? rd[i] : rqLoop[i];
+      rdFused[i] = en.toBool() ? rd[i] : rqFused[i];
+      rdPlain[i] = en.toBool() ? rd[i] : rqPlain[i];
+    }
 
-    const bool rise = (!prev) & now, fall = prev & (!now);
-    prev = now;
     if (c == kCycles / 2)
       for (unsigned i = 0; i < kRegLanes; ++i) plainLoop.lane_pending(i);
-    if (rise) {
-      for (auto &r : regRef) r.tick_sample();
-      for (auto &r : delayRef) r.tick_sample();
-      regLoop.compute(now);
-      plainLoop.compute(now);
-      delayLoop.compute(now);
-    } else if (fall) {
-      for (auto &r : regRef) r.tick_sample();
-      for (auto &r : delayRef) r.tick_sample();
-      regLoop.compute(now);
-      plainLoop.compute(now);
-      delayLoop.compute(now);
-    } else {
-      for (auto &r : regRef) r.tick_sample();
-      for (auto &r : delayRef) r.tick_sample();
-      regLoop.compute(now);
-      plainLoop.compute(now);
-      delayLoop.compute(now);
-    }
-    // A non-edge tick drops the uncommitted sample together with its
-    // write-intent flag, and so does every repeated call at that level.
-    if (!rise)
-      for (unsigned i = 0; i < kRegLanes; ++i)
-        if (*regLoop.lane_pending(i)) {
-          std::fprintf(stderr, "PENDING NOT DROPPED cycle %u lane %u\n", c, i);
-          return 1;
-        }
+    for (auto &r : regRef) r.tick_sample();
+    for (auto &r : delayRef) r.tick_sample();
+    regLoop.compute(true);
+    plainLoop.compute(true);
+    delayLoop.compute(true);
 
-    // Tick-fuse: direct_commit after a rising edge == two-phase compute+commit.
-    const std::vector<std::uint64_t> fusedDirty =
-        rise ? fusedLoop.direct_commit() : std::vector<std::uint64_t>(3, 0);
+    const std::vector<std::uint64_t> &fusedDirty = fusedLoop.direct_commit();
 
     for (unsigned i = 0; i < kRegLanes; ++i) {
-      // Write data is the lane's own q storage for both the two-phase and the
-      // fused loop: the trace writer reads it post-transfer, when q is final.
       if (regLoop.lane_write_data(i) != rqLoop[i].data() ||
           fusedLoop.lane_write_data(i) != rqFused[i].data()) {
         std::fprintf(stderr, "WRITE DATA IS NOT Q cycle %u lane %u\n", c, i);
         return 1;
       }
-      // The flag is only defined at an edge's post-transfer observation
-      // point: fused lanes keep it from their in-compute commit until the
-      // next edge, phased lanes clear it on a non-edge tick.
-      if (rise && *regLoop.lane_pending(i) != *fusedLoop.lane_pending(i)) {
-        std::fprintf(stderr, "FUSED WRITE-INTENT MISMATCH cycle %u lane %u\n",
-                     c, i);
-        return 1;
-      }
     }
-
-    // Wake precision: per-lane bitmaps equal the per-object commit results.
     const auto &regDirty = regLoop.commit();
     const auto &plainDirty = plainLoop.commit();
     const auto delayRes = delayLoop.commit();
-    // The write-intent flag must outlive commit: it is sampled at the
-    // post-transfer observation point. (Fused lanes keep the flag from their
-    // in-compute commit until the next edge overwrites it.)
-    if (rise) {
-      const bool wrote = rst.toBool() | en.toBool();
-      for (unsigned i = 0; i < kRegLanes; ++i) {
-        if (*regLoop.lane_pending(i) != wrote ||
-            *fusedLoop.lane_pending(i) != wrote ||
-            (c >= kCycles / 2 && *plainLoop.lane_pending(i) != wrote)) {
-          std::fprintf(stderr, "PENDING LOST AFTER COMMIT cycle %u lane %u\n",
-                       c, i);
-          return 1;
-        }
+    for (unsigned i = 0; i < kRegLanes; ++i) {
+      if (!*regLoop.lane_pending(i) || !*fusedLoop.lane_pending(i) ||
+          (c >= kCycles / 2 && !*plainLoop.lane_pending(i)) ||
+          !regRef[i].pending) {
+        std::fprintf(stderr, "PENDING LOST AFTER COMMIT cycle %u lane %u\n",
+                     c, i);
+        return 1;
       }
     }
     for (unsigned i = 0; i < kRegLanes; ++i) {
@@ -177,6 +138,10 @@ int main() {
       if (bit(plainDirty, i) != changed ||
           rqPlain[i].value() != rqRef[i].value()) {
         std::fprintf(stderr, "PLAIN MISMATCH cycle %u lane %u\n", c, i);
+        return 1;
+      }
+      if (rqLoop[i].value() != rqRef[i].value()) {
+        std::fprintf(stderr, "REG VALUE MISMATCH cycle %u lane %u\n", c, i);
         return 1;
       }
       ref.mix(rqRef[i].value() + i);
@@ -197,8 +162,6 @@ int main() {
       std::fprintf(stderr, "VALUE MISMATCH cycle %u\n", c);
       return 1;
     }
-    // The dirty bitmaps are consumed in place by the wake walk in generated
-    // code; this test reads them directly, so reset them explicitly.
     regLoop.clearDirty();
     fusedLoop.clearDirty();
     plainLoop.clearDirty();

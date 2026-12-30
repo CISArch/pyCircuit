@@ -25,7 +25,7 @@ bool bit(const std::vector<std::uint64_t> &map, unsigned i) {
 
 template <unsigned W>
 struct Lane {
-  Wire<W> q, qRef, d, init;
+  Wire<W> q, qRef, d, dEff, init;
 };
 
 // Drives one lane group through the generated-code shape: direct_commit() only
@@ -41,9 +41,9 @@ int runGroup(const char *name, unsigned lanes, RegLoop &loop, Wire<1> &clk,
   for (unsigned i = 0; i < lanes; ++i) {
     l[i].d = Wire<W>{static_cast<std::uint64_t>(i * 3 + 1)};
     l[i].init = Wire<W>{static_cast<std::uint64_t>(i + 7)};
-    ref.emplace_back(clk, rst, en, l[i].d, l[i].init, l[i].qRef);
-    loop.add_lanes({{l[i].q.data(), l[i].d.data(), &rst, &en,
-                     l[i].init.data(), words}});
+    ref.emplace_back(clk, rst, l[i].dEff, l[i].init, l[i].qRef);
+    loop.add_lanes({{l[i].q.data(), l[i].dEff.data(), &rst,
+                      l[i].init.data(), words}});
   }
 
   if (probe)
@@ -53,32 +53,21 @@ int runGroup(const char *name, unsigned lanes, RegLoop &loop, Wire<1> &clk,
     for (unsigned i = 0; i < lanes; ++i)
       loop.lane_pending(i);
 
-  bool prev = false;
   for (unsigned c = 0; c < kCycles; ++c) {
-    const bool now = (c % 4) != 1;  // periodic idle + edges
-    clk = Wire<1>{now ? 1u : 0u};
     rst = Wire<1>{(c % 97) == 13 ? 1u : 0u};
     en = Wire<1>{(c % 17) == 5 ? 0u : 1u};
     for (unsigned i = 0; i < lanes; ++i)
       if (rng() % 3 == 0)
         l[i].d = Wire<W>{rng()};
-    const bool rise = (!prev) & now;
-    prev = now;
-    const bool go = rise && (rst.toBool() | en.toBool());
+    for (unsigned i = 0; i < lanes; ++i)
+      l[i].dEff = en.toBool() ? l[i].d : l[i].q;
 
-    // Reference: per-object sampling on the edge, commit right after.
-    if (rise)
-      for (auto &r : ref)
-        r.tick_sample();
-    else
-      for (auto &r : ref)
-        r.tick_sample();
-    // Fused path: the generated code only calls direct_commit() on the edge.
-    const std::vector<std::uint64_t> *dirty =
-        rise ? &loop.direct_commit() : nullptr;
+    for (auto &r : ref)
+      r.tick_sample();
+    const std::vector<std::uint64_t> &dirty = loop.direct_commit();
     for (unsigned i = 0; i < lanes; ++i) {
       const bool changed = ref[i].tick_commit();
-      const bool wakeBit = dirty != nullptr && bit(*dirty, i);
+      const bool wakeBit = bit(dirty, i);
       if (changed != wakeBit) {
         std::fprintf(stderr, "%s: wake mismatch cycle %u lane %u\n", name, c, i);
         return 1;
@@ -98,23 +87,20 @@ int runGroup(const char *name, unsigned lanes, RegLoop &loop, Wire<1> &clk,
                        name, c, i);
           return 1;
         }
-        if (rise && *loop.lane_pending(i) != go) {
+        if (!*loop.lane_pending(i)) {
           std::fprintf(stderr, "%s: pending mismatch cycle %u lane %u\n", name,
                        c, i);
           return 1;
         }
-        if (go) {
-          const auto *q =
-              reinterpret_cast<const Wire<W> *>(loop.lane_write_data(i));
-          const std::uint64_t *src =
-              rst.toBool() ? l[i].init.data() : l[i].d.data();
-          for (unsigned w = 0; w < words; ++w)
-            if (q->data()[w] != src[w]) {
-              std::fprintf(stderr, "%s: write data mismatch cycle %u lane %u\n",
-                           name, c, i);
-              return 1;
-            }
-        }
+        const auto *q =
+            reinterpret_cast<const Wire<W> *>(loop.lane_write_data(i));
+        const Wire<W> &src = rst.toBool() ? l[i].init : l[i].dEff;
+        for (unsigned w = 0; w < words; ++w)
+          if (q->word(w) != src.word(w)) {
+            std::fprintf(stderr, "%s: write data mismatch cycle %u lane %u\n",
+                         name, c, i);
+            return 1;
+          }
       }
     }
     // The wake walk consumes (clears) the bitmap; mirror that here so the
@@ -130,7 +116,7 @@ int runGroup(const char *name, unsigned lanes, RegLoop &loop, Wire<1> &clk,
 // a clean bitmap (no stale bit may leak into a later cycle's wake).
 int runWakeConsume() {
   constexpr unsigned kLanes = 130;  // crosses the 64-lane word boundary
-  Wire<1> clk{0}, rst{0}, en{1};
+  Wire<1> clk{0}, rst{0};
   std::vector<Wire<8>> q(kLanes), qRef(kLanes), d(kLanes), init(kLanes);
   RegLoop loop;
   std::vector<pycReg<8>> ref;
@@ -138,30 +124,20 @@ int runWakeConsume() {
   for (unsigned i = 0; i < kLanes; ++i) {
     d[i] = Wire<8>{static_cast<std::uint64_t>(i * 5 + 1)};
     init[i] = Wire<8>{static_cast<std::uint64_t>(i + 3)};
-    ref.emplace_back(clk, rst, en, d[i], init[i], qRef[i]);
-    loop.add_lanes({{q[i].data(), d[i].data(), &rst, &en, init[i].data(), 1u}});
+    ref.emplace_back(clk, rst, d[i], init[i], qRef[i]);
+    loop.add_lanes({{q[i].data(), d[i].data(), &rst, init[i].data(), 1u}});
   }
   std::mt19937_64 rng(0x5EED);
   FusedLaneWake<kLanes, 0> wake{};  // empty fanout: apply() only consumes
   DirtyBitset<256> comb;
-  bool prev = false;
   unsigned dirtyEdges = 0;
   for (unsigned c = 0; c < kCycles; ++c) {
-    const bool now = (c % 4) != 1;
-    clk = Wire<1>{now ? 1u : 0u};
     rst = Wire<1>{(c % 89) == 11 ? 1u : 0u};
-    en = Wire<1>{(c % 19) == 7 ? 0u : 1u};
     for (unsigned i = 0; i < kLanes; ++i)
       if (rng() % 3 == 0)
         d[i] = Wire<8>{rng()};
-    const bool rise = (!prev) & now;
-    prev = now;
-    // Mirror the generated drive: the reference sees every clock level, so its
-    // previous-level latch stays in sync across falling edges too.
     for (auto &r : ref)
       r.tick_sample();
-    if (!rise)
-      continue;
     std::vector<std::uint64_t> &bits = loop.direct_commit();
     const std::vector<std::uint64_t> expected = [&] {
       std::vector<std::uint64_t> m((kLanes + 63) / 64, std::uint64_t{0});
