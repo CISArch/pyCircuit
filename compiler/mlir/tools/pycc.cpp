@@ -283,7 +283,7 @@ static llvm::cl::opt<std::string> emitStructuralMode(
 static llvm::cl::opt<std::string> fuseCombPartitionMode(
     "fuse-comb-partition",
     llvm::cl::desc("Comb run partitioning mode in pyc-fuse-comb: signature|essent"),
-    llvm::cl::init("signature"));
+    llvm::cl::init("essent"));
 
 static llvm::cl::opt<unsigned> fuseCombSmallPartCutoff(
     "fuse-comb-cutoff",
