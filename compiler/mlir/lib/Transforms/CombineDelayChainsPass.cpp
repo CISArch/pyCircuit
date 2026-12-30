@@ -15,6 +15,8 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/Sequence.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 
 #include <cstddef>
@@ -93,6 +95,28 @@ static void combineStateChains(func::FuncOp function) {
     if (hasIllegalFanout)
       continue;
 
+    auto sideUsesOf = [&](unsigned i) {
+      const StateChainLink &link = linksFromTail[i - 1];
+      llvm::SmallPtrSet<Operation *, 4> chainUsers;
+      chainUsers.insert(chainFromTail[i - 1].getOperation());
+      for (pyc::AliasOp alias : link.aliasesFromConsumerToProducer)
+        chainUsers.insert(alias.getOperation());
+      llvm::SmallVector<OpOperand *, 8> uses;
+      auto collect = [&](Value value) {
+        for (OpOperand &use : value.getUses())
+          if (!chainUsers.contains(use.getOwner()))
+            uses.push_back(&use);
+      };
+      pyc::RegOp reg = chainFromTail[i];
+      collect(reg.getQ());
+      for (pyc::AliasOp alias : link.aliasesFromConsumerToProducer)
+        collect(alias.getResult());
+      return uses;
+    };
+    if (llvm::all_of(llvm::seq<unsigned>(1, chainFromTail.size()),
+                     [&](unsigned i) { return !sideUsesOf(i).empty(); }))
+      continue;
+
     const int64_t depth = static_cast<int64_t>(chainFromTail.size());
     pyc::RegOp head = chainFromTail.back();
     const bool allGenerated = llvm::all_of(
@@ -119,33 +143,8 @@ static void combineStateChains(func::FuncOp function) {
     remapStateOpIdentity(builder, tail.getOperation(), delay.getQ());
     for (unsigned i = 1; i < chainFromTail.size(); ++i) {
       pyc::RegOp reg = chainFromTail[i];
-      llvm::SmallVector<OpOperand *, 8> sideUses;
       const StateChainLink &link = linksFromTail[i - 1];
-      pyc::AliasOp requiredAlias;
-      Operation *requiredUser = nullptr;
-      if (link.aliasesFromConsumerToProducer.empty()) {
-        requiredUser = chainFromTail[i - 1].getOperation();
-      } else {
-        requiredAlias = link.aliasesFromConsumerToProducer.back();
-        requiredUser = requiredAlias.getOperation();
-      }
-      for (OpOperand &use : reg.getQ().getUses())
-        if (use.getOwner() != requiredUser)
-          sideUses.push_back(&use);
-      for (auto aliasIt = link.aliasesFromConsumerToProducer.rbegin();
-           aliasIt != link.aliasesFromConsumerToProducer.rend(); ++aliasIt) {
-        pyc::AliasOp alias = *aliasIt;
-        auto nextAlias = std::next(aliasIt);
-        if (nextAlias == link.aliasesFromConsumerToProducer.rend()) {
-          requiredUser = chainFromTail[i - 1].getOperation();
-        } else {
-          pyc::AliasOp nextAliasOp = *nextAlias;
-          requiredUser = nextAliasOp.getOperation();
-        }
-        for (OpOperand &use : alias.getResult().getUses())
-          if (use.getOwner() != requiredUser)
-            sideUses.push_back(&use);
-      }
+      const auto sideUses = sideUsesOf(i);
       const bool needsObservationView =
           hasExternalObservationIdentity(reg.getOperation()) ||
           llvm::any_of(link.aliasesFromConsumerToProducer, [](pyc::AliasOp a) {

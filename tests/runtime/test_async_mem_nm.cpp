@@ -6,6 +6,80 @@
 
 using namespace pyc::cpp;
 
+template <unsigned AW, unsigned DW, std::size_t Depth>
+struct AsyncBench {
+  using M = pycAsyncMemNM<AW, DW, Depth, 2, 2>;
+  static constexpr unsigned SW = M::StrbWidth;
+  Wire<1> clk{0}, ren[2], wv[2];
+  Wire<AW> ra[2], wa[2];
+  Wire<DW> rd[2], wd[2];
+  Wire<SW> st[2];
+  const Wire<1> *rens[2] = {&ren[0], &ren[1]};
+  const Wire<AW> *ras[2] = {&ra[0], &ra[1]};
+  Wire<DW> *rds[2] = {&rd[0], &rd[1]};
+  const Wire<1> *wvs[2] = {&wv[0], &wv[1]};
+  const Wire<AW> *was[2] = {&wa[0], &wa[1]};
+  const Wire<DW> *wds[2] = {&wd[0], &wd[1]};
+  const Wire<SW> *sts[2] = {&st[0], &st[1]};
+  explicit AsyncBench(bool chase) {
+    if constexpr (AW == DW) {
+      if (chase) {
+        ras[1] = &rd[0];
+        wds[0] = &rd[0];
+        was[1] = &rd[1];
+      }
+    }
+  }
+};
+
+template <unsigned AW, unsigned DW, std::size_t Depth>
+static void stepMatchesTwoPhase(bool chase) {
+  using B = AsyncBench<AW, DW, Depth>;
+  B a(chase), b(chase);
+  typename B::M ma(a.clk, a.rens, a.ras, a.rds, a.wvs, a.was, a.wds, a.sts);
+  typename B::M mb(b.clk, b.rens, b.ras, b.rds, b.wvs, b.was, b.wds, b.sts);
+  ma.mem_watch(2, 9);
+  mb.mem_watch(2, 9);
+  std::uint64_t s = 0x9E3779B97F4A7C15ull;
+  auto next = [&] {
+    s ^= s << 13;
+    s ^= s >> 7;
+    s ^= s << 17;
+    return s;
+  };
+  for (unsigned cycle = 0; cycle < 4000; ++cycle) {
+    for (unsigned p = 0; p < 2; ++p) {
+      const std::uint64_t r = next(), d = next();
+      for (B *x : {&a, &b}) {
+        x->ren[p] = Wire<1>((r >> 0) & 1u);
+        x->wv[p] = Wire<1>((r >> 1) & 1u);
+        x->ra[p] = Wire<AW>(r >> 8);
+        x->wa[p] = Wire<AW>(r >> 24);
+        x->wd[p] = Wire<DW>(d);
+        x->st[p] = Wire<B::SW>(r >> 40);
+      }
+    }
+    ma.eval();
+    mb.eval();
+    ma.tick_sample();
+    const auto ca = ma.has_pending() ? ma.tick_commit() : 0;
+    const auto cb = mb.step();
+    assert(ca == cb);
+    assert(a.rd[0] == b.rd[0] && a.rd[1] == b.rd[1]);
+    assert(ma.mem_hash() == mb.mem_hash());
+    const auto &ea = ma.mem_watch_events();
+    const auto &eb = mb.mem_watch_events();
+    assert(ea.size() == eb.size());
+    if (!ea.empty()) {
+      assert(ea.back().kind == eb.back().kind && ea.back().port == eb.back().port);
+      assert(ea.back().addr == eb.back().addr && ea.back().data == eb.back().data);
+      assert(ea.back().strb == eb.back().strb);
+    }
+    ma.mem_watch_clear();
+    mb.mem_watch_clear();
+  }
+}
+
 int main() {
   // 2 reads x 3 writes, 32 bytes x 32b.
   Wire<1> clk{0};
@@ -119,6 +193,9 @@ int main() {
   }
   settle();
   assert(crd.value() == 16);
+
+  stepMatchesTwoPhase<4, 24, 14>(false);
+  stepMatchesTwoPhase<8, 8, 200>(true);
 
   puts("ASYNC_MEM_NM_TEST_OK");
   return 0;

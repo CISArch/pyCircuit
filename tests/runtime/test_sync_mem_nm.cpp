@@ -1,5 +1,68 @@
 #include "pyc_sync_mem.hpp"
 #include <cstdio>
+template <unsigned AW, unsigned DW, std::size_t Depth, bool OldData>
+struct SyncBench {
+  using M = pyc::cpp::pycSyncMemNM<AW, DW, Depth, 2, 2, OldData>;
+  static constexpr unsigned SW = M::StrbWidth;
+  pyc::cpp::Wire<1> clk{0}, ren[2], wv[2];
+  pyc::cpp::Wire<AW> ra[2], wa[2];
+  pyc::cpp::Wire<DW> rd[2], wd[2];
+  pyc::cpp::Wire<SW> st[2];
+  const pyc::cpp::Wire<1> *rens[2] = {&ren[0], &ren[1]};
+  const pyc::cpp::Wire<AW> *ras[2] = {&ra[0], &ra[1]};
+  pyc::cpp::Wire<DW> *rds[2] = {&rd[0], &rd[1]};
+  const pyc::cpp::Wire<1> *wvs[2] = {&wv[0], &wv[1]};
+  const pyc::cpp::Wire<AW> *was[2] = {&wa[0], &wa[1]};
+  const pyc::cpp::Wire<DW> *wds[2] = {&wd[0], &wd[1]};
+  const pyc::cpp::Wire<SW> *sts[2] = {&st[0], &st[1]};
+  explicit SyncBench(bool chase) {
+    if constexpr (AW == DW) {
+      if (chase) {
+        ras[0] = &rd[1];
+        ras[1] = &rd[0];
+        wds[0] = &rd[0];
+        was[1] = &rd[1];
+      }
+    }
+  }
+};
+
+template <unsigned AW, unsigned DW, std::size_t Depth, bool OldData>
+static bool stepMatchesTwoPhase(bool chase) {
+  using B = SyncBench<AW, DW, Depth, OldData>;
+  B a(chase), b(chase);
+  typename B::M ma(a.clk, a.rens, a.ras, a.rds, a.wvs, a.was, a.wds, a.sts);
+  typename B::M mb(b.clk, b.rens, b.ras, b.rds, b.wvs, b.was, b.wds, b.sts);
+  std::uint64_t s = 0x9E3779B97F4A7C15ull;
+  auto next = [&] {
+    s ^= s << 13;
+    s ^= s >> 7;
+    s ^= s << 17;
+    return s;
+  };
+  for (unsigned cycle = 0; cycle < 4000; ++cycle) {
+    for (unsigned p = 0; p < 2; ++p) {
+      const std::uint64_t r = next(), d = next();
+      for (B *x : {&a, &b}) {
+        x->ren[p] = pyc::cpp::Wire<1>((r >> 0) & 1u);
+        x->wv[p] = pyc::cpp::Wire<1>((r >> 1) & 1u);
+        x->ra[p] = pyc::cpp::Wire<AW>(r >> 8);
+        x->wa[p] = pyc::cpp::Wire<AW>(r >> 24);
+        x->wd[p] = pyc::cpp::Wire<DW>(d);
+        x->st[p] = pyc::cpp::Wire<B::SW>(r >> 40);
+      }
+    }
+    ma.tick_sample();
+    const auto ca = ma.has_pending() ? ma.tick_commit() : 0;
+    const auto cb = mb.step();
+    if (ca != cb || a.rd[0] != b.rd[0] || a.rd[1] != b.rd[1] || ma.mem_hash() != mb.mem_hash()) {
+      printf("FAIL step AW=%u DW=%u old=%d chase=%d cycle %u\n", AW, DW, OldData, chase, cycle);
+      return false;
+    }
+  }
+  return true;
+}
+
 int main() {
   using pyc::cpp::Wire;
   // 2R3W, 32 entries × 64b
@@ -95,6 +158,10 @@ int main() {
     cwd = Wire<64>{crd.value() + 1};
   }
   if (crd.value() != 16) { printf("FAIL posedge counter: %lx\n",(unsigned long)crd.value()); return 1; }
+
+  if (!stepMatchesTwoPhase<3, 20, 6, false>(false) || !stepMatchesTwoPhase<3, 20, 6, true>(false) ||
+      !stepMatchesTwoPhase<4, 4, 12, false>(true) || !stepMatchesTwoPhase<4, 4, 12, true>(true))
+    return 1;
 
   puts("SYNC_MEM_NM_TEST_OK");
   return 0;

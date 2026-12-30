@@ -43,9 +43,12 @@ def check_reset_hoist(text: str, source: str) -> None:
         raise AssertionError(f"{source}: loop compute still reads reset per loop")
     if "fused_commit(_pyc_comb_dirty)" in text:
         raise AssertionError(f"{source}: fused commit still reads reset per loop")
-    if re.search(r"reg_loop_\w+_phased", text):
-        for verb in ("compute_fast", "compute_reset"):
-            if not re.search(r"reg_loop_\w+\." + verb + r"\(", text):
+    for loop in sorted(set(re.findall(r"(reg_loop_\w+_phased)", text))):
+        verbs = ("direct_commit_fast", "direct_commit_reset")
+        if f"{loop}.commit()" in text:
+            verbs = ("compute_fast", "compute_reset")
+        for verb in verbs:
+            if f"{loop}.{verb}(" not in text:
                 raise AssertionError(f"{source}: missing reg loop {verb}")
     if "DelayLoop " in text:
         for verb in ("compute_fast", "compute_reset"):

@@ -21,6 +21,7 @@ int main() {
   dut.rst = pyc::cpp::Wire<1>(1);
   dut.a = pyc::cpp::Wire<8>(0);
   dut.b = pyc::cpp::Wire<8>(0);
+  dut.d = pyc::cpp::Wire<8>(0);
 
   auto step = [&]() { dut.step(); };
   // state takes chain(a, b) at the edge and sum = state + chain(a, b).
@@ -40,5 +41,18 @@ int main() {
     dut.b = pyc::cpp::Wire<8>(b);
     step();
     expect(chain(a, b));
+  }
+
+  std::uint8_t history[4] = {};
+  for (int i = 0; i < 64; ++i) {
+    const auto d = static_cast<std::uint8_t>((i / 6) * 17 + 3);
+    dut.d = pyc::cpp::Wire<8>(d);
+    step();
+    for (int k = 3; k > 0; --k)
+      history[k] = history[k - 1];
+    history[0] = d;
+    assert(dut.tap.value() == history[2]);
+    assert(dut.tap_plus.value() == static_cast<std::uint8_t>(history[1] + 5));
+    assert(dut.tail.value() == history[3]);
   }
 }

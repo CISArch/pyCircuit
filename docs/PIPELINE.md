@@ -76,10 +76,12 @@ See [cpp_device_pch.md](cpp_device_pch.md).
 
 ### Branchless change polls
 
-Comb boundary-input polls emit one OR-reduction condition
-over the dirty bit and every snapshot; only a change updates the snapshots and
-enters the body. Forwarding wires/aliases are dirty-driven because the driver's
-schedule fanout already wakes their consumers. Instance output publishes and
+`eval()` compares each module argument with the value it last saw, once per
+call, and wakes the combs that read a changed argument. State, constants and
+forwarding wires/aliases need no comparison: the driver's schedule fanout
+already wakes their consumers. Only comb inputs computed by a top-level op
+outside any comb keep a per-comb snapshot, folded into one OR-reduction
+condition with the dirty bit. Instance output publishes and
 output-port connects emit `flag |= (cache != value); cache = value;` instead of
 `if (cache != value) { cache = value; flag = true; }` when the assigned target
 is a plain emitted name; other lvalues keep the guarded form. Large models
