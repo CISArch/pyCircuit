@@ -167,12 +167,6 @@ static llvm::cl::opt<unsigned> cppPublishBranchThreshold(
     "cpp-publish-branch-threshold",
     llvm::cl::desc("Emit a conditional-branch comb result publish when the result has at least this many marks (0 = always branchless; default 2)"),
     llvm::cl::init(2));
-static llvm::cl::opt<bool> cppCombStats(
-    "comb-stats",
-    llvm::cl::desc("Emit per-partition counters in the C++ model (real "
-                   "evaluations vs. wakes with no input change) and a "
-                   "dumpCombStats() method. Diagnostic only; slows the model"),
-    llvm::cl::init(false));
 
 static llvm::cl::opt<std::string> cppManifestPath(
     "cpp-manifest",
@@ -2789,8 +2783,7 @@ int main(int argc, char **argv) {
       cppEmitOpts.probePlanPath = probePlanPath;
       cppEmitOpts.parallelInstances = cppParallelInstances;
       cppEmitOpts.publishBranchThreshold = cppPublishBranchThreshold;
-      cppEmitOpts.combStats = cppCombStats;
-
+  
       // Collect direct dependencies per module for header includes.
       llvm::StringMap<llvm::SmallVector<std::string>> deps;
       for (auto f : module->getOps<func::FuncOp>()) {
@@ -3151,7 +3144,6 @@ int main(int argc, char **argv) {
     cppEmitOpts.probePlanPath = probePlanPath;
     cppEmitOpts.parallelInstances = cppParallelInstances;
     cppEmitOpts.publishBranchThreshold = cppPublishBranchThreshold;
-    cppEmitOpts.combStats = cppCombStats;
     if (failed(pyc::emitCpp(*module, os, cppEmitOpts)))
       return 1;
     if (failed(writeSingleOutputStats()))
