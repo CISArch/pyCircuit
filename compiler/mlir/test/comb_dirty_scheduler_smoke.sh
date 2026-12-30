@@ -385,7 +385,10 @@ test "$(grep -c 'if (_pyc_comb_dirty.test(' "${word_cpp}")" -eq 83
 # child's out comb polls its ports the same way).
 word_pass="$(sed -n '/^  inline void eval_comb_pass() {$/,/^  }$/p' "${word_cpp}")"
 test "$(printf '%s\n' "${word_pass}" | sed -n '2,4p' | grep -c 'pyc_constant_[0-9]* = pyc::cpp::Wire<')" -eq 3
-printf '%s\n' "${word_pass}" | sed -n '5p' | grep -q '^    for (unsigned _pyc_iter = 0; ; ++_pyc_iter) {$'
+# Port-only partitions are evaluated once ahead of the fixpoint loop.
+printf '%s\n' "${word_pass}" | sed -n '5p' | grep -q '^    // Loop-invariant work: port-only partitions\.$'
+test "$(printf '%s\n' "${word_pass}" | sed -n '6,21p' | grep -c '^        eval_comb_[0-9]*();$')" -eq 2
+printf '%s\n' "${word_pass}" | sed -n '22p' | grep -q '^    for (unsigned _pyc_iter = 0; ; ++_pyc_iter) {$'
 test "$(printf '%s\n' "${word_pass}" | grep -c 'pyc_constant_')" -eq 3
 test "$(printf '%s\n' "${word_pass}" | grep -c '_pyc_comb_dirty.take([0-9]*u); eval_comb_')" -eq 80
 test "$(printf '%s\n' "${word_pass}" | grep -c '^      _pyc_comb_dirty.take([0-9]*u);$')" -eq 1
