@@ -2446,6 +2446,8 @@ int main(int argc, char **argv) {
     pm.addPass(std::make_unique<CanonicalizeWorklistPass>());
     pm.addNestedPass<func::FuncOp>(pyc::createFuseCombPass());
   }
+  if (emitKind == "cpp")
+    pm.addNestedPass<func::FuncOp>(pyc::createLiftRegEnablePass());
   pm.addPass(std::make_unique<CanonicalizeWorklistPass>());
   pm.addPass(createCSEPass());
   addRemoveDeadValuesPassIfSupported(pm);

@@ -222,31 +222,31 @@ int main() {
     for (auto &r : refDA) r.tick_sample();
     for (auto &r : refDB) r.tick_sample();
 
-    if (rA) loopPA.compute_reset(true); else loopPA.compute_fast(true);
-    if (rB) loopPB.compute_reset(true); else loopPB.compute_fast(true);
-    if (rA) delayA.compute_reset(true); else delayA.compute_fast(true);
-    if (rB) delayB.compute_reset(true); else delayB.compute_fast(true);
+    loopPA.set_reset(&rstA, rA);
+    loopPB.set_reset(&rstB, rB);
+    delayA.set_reset(&rstA, rA);
+    delayB.set_reset(&rstB, rB);
+    fusedA.set_reset(&rstA, rA);
+    fusedB.set_reset(&rstB, rB);
+    noFan.set_reset(&rstA, rA);
+    loopPA.compute(true);
+    loopPB.compute(true);
+    delayA.compute(true);
+    delayB.compute(true);
 
     // Fused walk dispatch: reset high resets the whole group; the release
     // edge runs fast with no lane marks so stale must publish every lane.
     combA.clear();
-    if (rA) {
-      fusedA.fused_commit_reset(combA);
-    } else {
-      if (!prevA) marksA[0] = 0xFFFFull;
-      fusedA.fused_commit_fast(combA);
-    }
+    if (!rA && !prevA)
+      marksA[0] = 0xFFFFull;
+    fusedA.fused_commit(combA);
     prevA = rA;
     combB.clear();
-    if (rB) {
-      fusedB.fused_commit_reset(combB);
-    } else {
-      if (!rB && !prevB) marksB[0] = 1u;
-      fusedB.fused_commit_fast(combB);
-    }
+    if (!rB && !prevB)
+      marksB[0] = 1u;
+    fusedB.fused_commit(combB);
     prevB = rB;
-    if (rA) noFan.fused_commit_reset(combA);
-    else noFan.fused_commit_fast(combA);
+    noFan.fused_commit(combA);
 
     // Write-intent flags at the post-sample observation point.
     if (!*pPA0 || !*pPA69 || !*pPB0) {

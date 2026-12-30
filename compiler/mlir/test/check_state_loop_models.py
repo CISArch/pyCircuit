@@ -34,27 +34,17 @@ FIXTURES = (
 
 
 def check_reset_hoist(text: str, source: str) -> None:
-    """Loop paths must not read reset per loop: one hoisted read per signal in
-    tick_sample drives reset/fast verbs and the fused reset mask."""
+    """Loops never read a reset wire: one hoisted read per signal in
+    tick_sample feeds set_reset, and the loop walks fold it into lane masks."""
     reads = re.findall(r"_pyc_rst_\d+ = (\w+)\.toBool\(\);", text)
     if not reads:
         raise AssertionError(f"{source}: reset signal not hoisted")
-    if re.search(r"\.compute\(", text):
-        raise AssertionError(f"{source}: loop compute still reads reset per loop")
-    if "fused_commit(_pyc_comb_dirty)" in text:
-        raise AssertionError(f"{source}: fused commit still reads reset per loop")
-    if re.search(r"reg_loop_\w+_phased", text):
-        for verb in ("compute_fast", "compute_reset"):
-            if not re.search(r"reg_loop_\w+\." + verb + r"\(", text):
-                raise AssertionError(f"{source}: missing reg loop {verb}")
-    if "DelayLoop " in text:
-        for verb in ("compute_fast", "compute_reset"):
-            if not re.search(r"delay_loop_\d+\." + verb + r"\(", text):
-                raise AssertionError(f"{source}: missing delay loop {verb}")
-    if "_pyc_fused_rst_mask_" in text:
-        for verb in ("fused_commit_fast", "fused_commit_reset"):
-            if verb + "(_pyc_comb_dirty)" not in text:
-                raise AssertionError(f"{source}: missing fused {verb}")
+    for loop in set(re.findall(r"((?:reg_loop_\w+|delay_loop_\d+))\.(?:compute|fused_commit|direct_commit)\(", text)):
+        if not re.search(re.escape(loop) + r"\.set_reset\(&", text):
+            raise AssertionError(f"{source}: {loop} commits without reset state")
+    if re.search(r"reg_loop_\w+\.rst->toBool\(\)", text) or re.search(
+            r"delay_loop_\d+\.rst->toBool\(\)", text):
+        raise AssertionError(f"{source}: loop still reads its reset wire")
 
 
 def check_pending_walk(text: str, source: str) -> None:
@@ -120,8 +110,8 @@ def main() -> None:
                     # be dead code — so only pair tables with .apply() when
                     # one is emitted.
                     seg = text[i:j]
-                    table_driven = "direct_commit_fast()" in seg or \
-                            "fused_commit_fast(_pyc_comb_dirty)" in seg
+                    table_driven = "direct_commit()" in seg or \
+                            "fused_commit(_pyc_comb_dirty)" in seg
                     if not table_driven or \
                             "_pyc_commit_changed_" in seg or \
                             ("FusedLaneWake<" in seg and ".apply(" not in seg):

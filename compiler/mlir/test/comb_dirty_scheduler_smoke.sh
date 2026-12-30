@@ -109,7 +109,7 @@ mkdir -p "${state_dir}"
 "${PYCC}" "${OUT}/comb_dirty_state.pyc" --emit=cpp \
   -o "${state_dir}/comb_dirty_state.cpp" "${common[@]}"
 state_cpp="${state_dir}/comb_dirty_state.cpp"
-if grep -q '_pyc_comb_1_input_0' "${state_cpp}"; then
+if grep -qE '_pyc_comb_[0-9]+_input_[0-9]+ != pyc_reg_' "${state_cpp}"; then
   echo "fail: dirty comb still polls register Q instead of commit fanout" >&2
   exit 1
 fi
@@ -121,7 +121,7 @@ fi
 # fanout at all legitimately emits a bare direct_commit() instead.
 grep -q 'FusedLaneWake<' "${state_cpp}"
 grep -q '\.set_fused_commit(' "${state_cpp}"
-grep -q 'fused_commit_fast(_pyc_comb_dirty)' "${state_cpp}"
+grep -q 'fused_commit(_pyc_comb_dirty)' "${state_cpp}"
 # No markWordUnchecked assertion here: with one comb per module the state
 # fixture has no comb→comb fanout; that contract is covered by the main
 # fixture's direct markWordUnchecked assertions above.

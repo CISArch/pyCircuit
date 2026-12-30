@@ -14,8 +14,8 @@ class pycReg : public ClockedElement<pycReg<Width>> {
 
 public:
   pycReg(Wire<1> &clk, Wire<1> &rst, Wire<Width> &d, Wire<Width> &init,
-         Wire<Width> &q)
-      : Base(clk), rst(rst), d(d), init(init), q(q) {}
+         Wire<Width> &q, Wire<1> *en = nullptr)
+      : Base(clk), rst(rst), d(d), init(init), q(q), en(en) {}
 
   // Applies a pending edge and reports whether the visible output changed.
   inline change_mask_t tick_commit() {
@@ -29,7 +29,8 @@ public:
   }
 
   bool sample() {
-    qNext = rst.toBool() ? init : d;
+    qNext = rst.toBool() ? init
+                        : ((!en || en->toBool()) ? d : q);
     return true;
   }
 
@@ -37,6 +38,7 @@ public:
   Wire<Width> &d;
   Wire<Width> &init;
   Wire<Width> &q;
+  Wire<1> *en;
 
   Wire<Width> qNext{};
 };

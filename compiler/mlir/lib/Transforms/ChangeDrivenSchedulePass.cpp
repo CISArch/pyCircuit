@@ -20,7 +20,8 @@ namespace pyc {
 
 bool isChangeScheduleNode(Operation *op) {
   return isa_and_nonnull<pyc::CombOp, pyc::InstanceOp, pyc::RegOp,
-                         pyc::DelayLineOp, pyc::FifoOp, pyc::AsyncMemNMOp,
+                         pyc::DelayLineOp, pyc::DelayTapOp, pyc::FifoOp,
+                         pyc::AsyncMemNMOp,
                          pyc::SyncMemNMOp, pyc::AsyncFifoOp,
                          pyc::CdcSyncOp>(op);
 }

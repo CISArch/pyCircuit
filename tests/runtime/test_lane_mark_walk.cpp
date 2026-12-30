@@ -97,7 +97,7 @@ int main() {
     f.rst = Wire<1>(1);
     std::vector<std::uint64_t> empty = f.no_marks();
     f.loop.direct_commit_marked(empty.data(), empty.size());
-    check(f.q[3] == kSeed + 3, "reset edge with empty marks keeps q");
+    check(f.q[3] == 0x1003, "reset edge with empty marks publishes init");
     f.loop.direct_commit_marked(full.data(), full.size());
     check(f.q[3] == 0x1003, "reset edge with full marks publishes init");
   }

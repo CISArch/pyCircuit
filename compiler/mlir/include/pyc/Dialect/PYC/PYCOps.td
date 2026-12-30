@@ -347,11 +347,21 @@ def PYC_DelayDepthAttr
     : OptionalAttr<ConfinedAttr<I64Attr, [IntMinValue<1>, IntMaxValue<255>]>>;
 
 def PYC_RegOp : PYC_Op<"reg", [MemoryEffects<[MemRead, MemWrite]>, AllTypesMatch<["next", "init", "q"]>]> {
-  let summary = "Clocked register with reset";
-  let arguments = (ins PYC_ClockType:$clk, PYC_ResetType:$rst, AnyInteger:$next, AnyInteger:$init);
+  let summary = "Clocked register with reset and an optional enable";
+  let arguments = (ins PYC_ClockType:$clk, PYC_ResetType:$rst, AnyInteger:$next, AnyInteger:$init,
+                       Optional<I1>:$en);
   let results = (outs AnyInteger:$q);
   let hasVerifier = 1;
-  let assemblyFormat = "$clk `,` $rst `,` $next `,` $init attr-dict `:` type($q)";
+  let hasCustomAssemblyFormat = 1;
+  let builders = [
+    OpBuilder<(ins "::mlir::Type":$q, "::mlir::Value":$clk,
+                   "::mlir::Value":$rst, "::mlir::Value":$next,
+                   "::mlir::Value":$init),
+      [{
+        odsState.addOperands({clk, rst, next, init});
+        odsState.addTypes(q);
+      }]>
+  ];
 }
 
 // Compact IR form of DEPTH cascaded registers with common controls. Backends

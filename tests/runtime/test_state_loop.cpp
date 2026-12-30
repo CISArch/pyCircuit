@@ -99,6 +99,10 @@ int main() {
       for (unsigned i = 0; i < kRegLanes; ++i) plainLoop.lane_pending(i);
     for (auto &r : regRef) r.tick_sample();
     for (auto &r : delayRef) r.tick_sample();
+    regLoop.set_reset(&rst, rst.toBool());
+    fusedLoop.set_reset(&rst, rst.toBool());
+    plainLoop.set_reset(&rst, rst.toBool());
+    delayLoop.set_reset(&rst, rst.toBool());
     regLoop.compute(true);
     plainLoop.compute(true);
     delayLoop.compute(true);

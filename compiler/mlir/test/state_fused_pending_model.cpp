@@ -92,16 +92,16 @@ struct Ref {
   }
 };
 
-[[noreturn]] void flagMismatch(unsigned cycle, unsigned i) {
-  std::fprintf(stderr, "write-intent mismatch cycle %u %s: got 0 exp 1\n",
-               cycle, kPaths[i]);
+[[noreturn]] void flagMismatch(unsigned cycle, unsigned i, bool exp) {
+  std::fprintf(stderr, "write-intent mismatch cycle %u %s: got %d exp %d\n",
+               cycle, kPaths[i], exp ? 0 : 1, exp ? 1 : 0);
   std::abort();
 }
 
 // One simulation. Probes are bound before cycle `probeAt` (never when
-// kNever); once bound, every register's write-intent flag is checked after each
-// step: each clock edge is a write for lanes whose storage is read
-// post-transfer.
+// kNever); once bound, every register's write-intent flag is checked after
+// each step: a clock edge writes a lane when its reset or its enable is
+// asserted.
 std::uint64_t run(unsigned probeAt) {
     const pyc::cpp::Wire<8> Model::*const bankQ[kBank] = {
       &Model::q_0, &Model::q_1, &Model::q_2, &Model::q_3, &Model::q_4, &Model::q_5,
@@ -140,6 +140,19 @@ std::uint64_t run(unsigned probeAt) {
     const std::uint64_t w[2] = {lcg, (lcg >> 22) & 0x3Full};
     lcg = lcg * 6364136223846793005ULL + 1442695040888963407ULL;
     const std::uint64_t ks = lcg;
+
+    bool expected[kProbes];
+    expected[0] = expected[1] = expected[2] = expected[3] = reset || en;
+    expected[4] = reset || (en && sel);
+    expected[5] = true;
+    expected[6] = true;
+    expected[7] = reset || en;
+    expected[8] = reset2 || en2;
+    expected[9] = reset2 || (en && sel);
+    expected[10] = true;
+    expected[11] = reset || ref.qb;
+    for (unsigned k = 0; k < kBank; ++k)
+      expected[kNamed + k] = (k >= kBank - 2 ? reset2 : reset) || ((ks >> k) & 1);
 
     ref.edge(reset, reset2, en, en2, sel, a, b, w, ks);
 
@@ -199,8 +212,9 @@ std::uint64_t run(unsigned probeAt) {
     if (!bound)
       continue;
     for (unsigned i = 0; i < kProbes; ++i)
-      if (entry[i]->write_post_transfer && !*entry[i]->write_valid)
-        flagMismatch(cycle, i);
+      if (entry[i]->write_post_transfer &&
+          static_cast<bool>(*entry[i]->write_valid) != expected[i])
+        flagMismatch(cycle, i, expected[i]);
   }
   return checksum;
 }

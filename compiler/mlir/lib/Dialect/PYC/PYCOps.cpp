@@ -1163,6 +1163,58 @@ LogicalResult AssignOp::verify() {
   return success();
 }
 
+ParseResult RegOp::parse(OpAsmParser &parser, OperationState &result) {
+  SmallVector<OpAsmParser::UnresolvedOperand, 5> operands;
+  SMLoc loc = parser.getCurrentLocation();
+  for (;;) {
+    OpAsmParser::UnresolvedOperand operand;
+    if (parser.parseOperand(operand, /*allowResultNumber=*/false))
+      return failure();
+    operands.push_back(operand);
+    if (succeeded(parser.parseOptionalComma()))
+      continue;
+    break;
+  }
+  Type qType;
+  if (parser.parseOptionalAttrDict(result.attributes) || parser.parseColon() ||
+      parser.parseType(qType))
+    return failure();
+  auto intTy = dyn_cast<IntegerType>(qType);
+  if (!intTy) {
+    parser.emitError(loc, "pyc.reg requires an integer result type");
+    return failure();
+  }
+  if (operands.size() != 4 && operands.size() != 5) {
+    parser.emitError(loc, "pyc.reg takes clk, rst, next, init "
+                          "and optionally an enable before next");
+    return failure();
+  }
+  Type clkType = ClockType::get(parser.getContext());
+  Type rstType = ResetType::get(parser.getContext());
+  Type i1 = IntegerType::get(parser.getContext(), 1);
+  SmallVector<Type, 5> types = {clkType, rstType, intTy, intTy};
+  SmallVector<OpAsmParser::UnresolvedOperand, 5> ordered = {
+      operands[0], operands[1], operands[2 + (operands.size() == 5)],
+      operands[3 + (operands.size() == 5)]};
+  if (operands.size() == 5) {
+    types.push_back(i1);
+    ordered.push_back(operands[2]);
+  }
+  if (parser.resolveOperands(ordered, types, loc, result.operands))
+    return failure();
+  result.addTypes(intTy);
+  return success();
+}
+
+void RegOp::print(OpAsmPrinter &p) {
+  p << " " << getClk() << ", " << getRst();
+  if (getEn())
+    p << ", " << getEn();
+  p << ", " << getNext() << ", " << getInit();
+  p.printOptionalAttrDict((*this)->getAttrs());
+  p << " : " << getQ().getType();
+}
+
 LogicalResult RegOp::verify() {
   auto nextTy = getNext().getType();
   if (getInit().getType() != nextTy)
