@@ -337,6 +337,21 @@ LogicalResult CppFuncEmitter::analyzeStateLoops() {
 
   for (auto [i, comb] : llvm::enumerate(combs))
     combIndex.try_emplace(comb.getOperation(), static_cast<unsigned>(i));
+  for (pyc::CombOp comb : combs) {
+    CombInputBitUse inputUse = computeCombInputBitUse(comb);
+    if (!inputUse.valid)
+      continue;
+    auto &used = bitUse.usedByConsumer[comb.getOperation()];
+    for (auto [i, input] : llvm::enumerate(comb.getInputs())) {
+      if (i >= inputUse.masks.size())
+        continue;
+      auto it = used.find(input);
+      if (it == used.end())
+        used.try_emplace(input, inputUse.masks[i]);
+      else
+        it->second |= inputUse.masks[i];
+    }
+  }
   for (const EmissionScheduleNode &node : schedule->nodes) {
     if (isa<pyc::CombOp>(node.operation) &&
         !combIndex.contains(node.operation))

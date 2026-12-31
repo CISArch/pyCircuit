@@ -18,6 +18,7 @@
 #include "mlir/IR/Visitors.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/APInt.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/STLExtras.h"
@@ -164,6 +165,21 @@ struct LaneMark {
 using LaneMarkTable =
     llvm::DenseMap<std::pair<unsigned, unsigned>, llvm::SmallVector<LaneMark>>;
 
+// Bit-use analysis for a fused comb body: input bit k is in masks[i] when the
+// comb's results can depend on bit k of input i. Unrecognized ops make the
+// analysis invalid so callers keep whole-value wakes.
+struct CombInputBitUse {
+  llvm::SmallVector<llvm::APInt> masks;
+  bool valid = false;
+};
+
+struct CombBitUseInfo {
+  llvm::DenseMap<mlir::Operation *, llvm::DenseMap<mlir::Value, llvm::APInt>>
+      usedByConsumer;
+};
+
+CombInputBitUse computeCombInputBitUse(pyc::CombOp comb);
+
 // Helpers shared across the emitter files.
 mlir::FailureOr<EmissionSchedule> readEmissionSchedule(mlir::func::FuncOp func);
 bool functionHasSequentialState(mlir::func::FuncOp f, mlir::ModuleOp mod,
@@ -201,9 +217,10 @@ mlir::LogicalResult emitCombMethod(pyc::CombOp comb, llvm::raw_ostream &os,
                                    const CppEmitterOptions &opts,
                                    const EmissionSchedule &schedule,
                                    const llvm::DenseMap<mlir::Operation *, unsigned> &combIndices,
-                                   const llvm::DenseMap<int64_t, llvm::SmallVector<pyc::DelayLineOp>> *delayLoopLines = nullptr,
-                                   const LaneMarkTable *laneMarks = nullptr,
-                                   llvm::StringRef structName = llvm::StringRef());
+                                   const llvm::DenseMap<int64_t, llvm::SmallVector<pyc::DelayLineOp>> *delayLoopLines,
+                                   const LaneMarkTable *laneMarks,
+                                   llvm::StringRef structName,
+                                   const CombBitUseInfo &bitUse);
 
 struct InstInfo {
   pyc::InstanceOp op;
@@ -298,6 +315,7 @@ private:
   // NM names, filled post-sort.
   llvm::DenseMap<mlir::Operation *, std::string> syncMemNMInstName;
   llvm::DenseMap<mlir::Operation *, unsigned> combIndex;
+  CombBitUseInfo bitUse;
   bool evalGateOn = false;
   llvm::SmallVector<unsigned> evalGateArgs;
   std::vector<InstInfo> instInfos;
