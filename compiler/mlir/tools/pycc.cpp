@@ -277,8 +277,7 @@ static llvm::cl::opt<std::string> emitStructuralMode(
 static llvm::cl::opt<std::string> fuseCombPartitionMode(
     "fuse-comb-partition",
     llvm::cl::desc("Comb run partitioning mode in pyc-fuse-comb: signature|gsim|essent"),
-    llvm::cl::init(std::string(pyc::fuseCombPartitionName(
-        pyc::FuseCombOptions{}.partition))));
+    llvm::cl::init("gsim"));
 
 static llvm::cl::opt<unsigned> fuseCombMaxSupernodeSize(
     "fuse-comb-max-size",
