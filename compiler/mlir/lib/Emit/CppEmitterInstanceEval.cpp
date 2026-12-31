@@ -282,13 +282,13 @@ CppFuncEmitter::primBoundaryInputs(
   return boundary;
 }
 
-// Emit the body of eval_prim_<k>(): take the dirty bit, refresh the polled
-// boundary snapshots, run the primitive, and wake the fanout of every output
-// that changed (the PYC_UNLIKELY publish form of a comb result).
+// Emit the body of eval_prim_<k>(): refresh the polled boundary snapshots,
+// run the primitive, and wake the fanout of every output that changed (the
+// PYC_UNLIKELY publish form of a comb result). The caller takes the dirty
+// bit before the call, exactly like eval_comb_<k>().
 void CppFuncEmitter::emitPrimEvalBody(Operation *op, unsigned k,
                                       llvm::ArrayRef<std::pair<unsigned, Value>> boundary,
                                       llvm::StringRef body) {
-  os << body << "_pyc_comb_dirty.take(" << k << "u);\n";
   for (auto [i, input] : boundary)
     os << body << "_pyc_prim_" << k << "_input_" << i << " = " << nt.get(input)
        << ";\n";
@@ -362,11 +362,12 @@ void CppFuncEmitter::emitPrimDirtyEval(Operation *op, llvm::StringRef indent) {
       os << indent << "if (!_pyc_prim_fire && " << snap << " != " << nt.get(input)
          << ") _pyc_prim_fire = true;\n";
     }
-    os << indent << "if (PYC_UNLIKELY(_pyc_prim_fire)) eval_prim_" << k << "();\n";
+    os << indent << "if (PYC_UNLIKELY(_pyc_prim_fire)) { _pyc_comb_dirty.take(" << k
+       << "u); eval_prim_" << k << "(); }\n";
     return;
   }
-  os << indent << "if (PYC_UNLIKELY(" << guard << "))\n";
-  os << indent << "  eval_prim_" << k << "();\n";
+  os << indent << "if (PYC_UNLIKELY(" << guard << ")) { _pyc_comb_dirty.take(" << k
+     << "u); eval_prim_" << k << "(); }\n";
 }
 
 LogicalResult CppFuncEmitter::emitInstanceHelpers() {

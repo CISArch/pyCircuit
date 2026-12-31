@@ -223,8 +223,7 @@ LogicalResult CppFuncEmitter::emitConstructor() {
        << "u; ++_pyc_id)\n";
     os << "      _pyc_comb_dirty.mark(_pyc_id);\n";
     if (primsInline) {
-      os << "    for (unsigned _pyc_id = "
-         << ((static_cast<unsigned>(combs.size()) + 63u) & ~63u)
+      os << "    for (unsigned _pyc_id = " << combs.size()
          << "u; _pyc_id < " << dirtyBits << "u; ++_pyc_id)\n";
       os << "      _pyc_comb_dirty.mark(_pyc_id);\n";
     }

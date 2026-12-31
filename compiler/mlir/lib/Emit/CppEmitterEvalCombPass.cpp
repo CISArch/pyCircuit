@@ -143,21 +143,19 @@ void CppFuncEmitter::assignInlinePrimDirtyBits() {
   inlinePrims.clear();
   if (!primsInline)
     return;
-  // Primitives start on a fresh dirty word so no word mixes comb and
-  // primitive bits: the comb run dispatchers probe whole words.
-  unsigned next = (static_cast<unsigned>(combs.size()) + 63u) & ~63u;
-  auto assign = [&](Operation *op) {
-    combIndex.try_emplace(op, next++);
-    inlinePrims.push_back(op);
+  // Primitives take the bits right after the combs so they share the dirty
+  // words (and the word-probing run dispatch) with them. They are numbered
+  // in block order (their position in the scan), so a primitive that sits
+  // between combs of one word joins that word's run.
+  unsigned next = static_cast<unsigned>(combs.size());
+  auto isEvalPrim = [](Operation *op) {
+    return isa<pyc::FifoOp, pyc::AsyncFifoOp, pyc::AsyncMemNMOp, pyc::InstanceOp>(op);
   };
-  for (const InstInfo &ii : instInfos)
-    assign(const_cast<pyc::InstanceOp &>(ii.op).getOperation());
-  for (auto fifo : fifos)
-    assign(fifo.getOperation());
-  for (auto fifo : asyncFifos)
-    assign(fifo.getOperation());
-  for (auto mem : asyncMemNMs)
-    assign(mem.getOperation());
+  for (Operation &op : top)
+    if (isEvalPrim(&op)) {
+      combIndex.try_emplace(&op, next++);
+      inlinePrims.push_back(&op);
+    }
   dirtyBits = next;
 }
 
@@ -248,28 +246,77 @@ LogicalResult CppFuncEmitter::emitEvalCombPass() {
   // design stale; repeat until every wake has been consumed.
   os << "    for (unsigned _pyc_iter = 0; ; ++_pyc_iter) {\n";
 
-  // A wordClean group pays off only when it can skip checks for several
-  // combs. In the per-comb dispatch most guarded combs are interleaved with
-  // plain wire ops, so only runs of >= 2 consecutive same-word guarded combs
-  // with increasing indices are dispatched as a run; a singleton would add a
-  // load+branch on the hot path.
-  llvm::SmallVector<int64_t> combGuardWordOf;
-  combGuardWordOf.reserve(ordered.size());
-  for (Operation *op : ordered) {
-    int64_t word = -1;
-    if (auto comb = dyn_cast<pyc::CombOp>(*op))
-      if (!hasDirtyPolledBoundaryInput(comb))
-        word = combIndex.lookup(comb.getOperation()) / 64;
-    combGuardWordOf.push_back(word);
-  }
-  llvm::SmallVector<bool> runContinues(ordered.size(), false);
-  for (unsigned i = 0; i + 1 < ordered.size(); ++i)
-    if (combGuardWordOf[i] >= 0 && combGuardWordOf[i] == combGuardWordOf[i + 1] &&
-        combIndex.lookup(ordered[i]) < combIndex.lookup(ordered[i + 1]))
-      runContinues[i] = true;
+  // Word-probing run dispatch. A "run member" is an op that runs from its
+  // dirty bit alone: a comb without polled boundary inputs, or an inline
+  // primitive without polled module inputs. Consecutive run members that
+  // share a dirty word and have increasing indices form one run, probed with
+  // a single wordClean(word); anything shorter stays behind its own guard,
+  // since a singleton run would only add a load+branch on the hot path.
+  auto runMemberBit = [&](Operation *op) -> int64_t {
+    auto it = combIndex.find(op);
+    if (it == combIndex.end())
+      return -1;
+    if (auto comb = dyn_cast<pyc::CombOp>(op))
+      if (hasDirtyPolledBoundaryInput(comb))
+        return -1;
+    else if (!primBoundaryInputs(primEvalInputs(op)).empty())
+      return -1;
+    return static_cast<int64_t>(it->second);
+  };
+  llvm::SmallVector<int64_t> memberBit;
+  memberBit.reserve(ordered.size());
+  for (Operation *op : ordered)
+    memberBit.push_back(runMemberBit(op));
 
-  // The first member of a run emits the whole run; the rest only advance.
-  unsigned dispatchedUntil = 0;
+  // runEnd[i] is one past the last member of the run starting at i, or 0 when
+  // i does not start a run; runStart[i] is the first index of the run that
+  // contains i, or -1.
+  llvm::SmallVector<unsigned> runEnd(ordered.size(), 0);
+  llvm::SmallVector<int> runStart(ordered.size(), -1);
+  for (unsigned i = 0; i < ordered.size();) {
+    if (memberBit[i] < 0 || i + 1 >= ordered.size() || memberBit[i + 1] < 0 ||
+        memberBit[i] / 64 != memberBit[i + 1] / 64 ||
+        memberBit[i] >= memberBit[i + 1]) {
+      ++i;
+      continue;
+    }
+    unsigned end = i + 2;
+    while (end < ordered.size() && memberBit[end] >= 0 &&
+           memberBit[end] / 64 == memberBit[i] / 64 && memberBit[end] > memberBit[end - 1])
+      ++end;
+    runEnd[i] = end;
+    for (unsigned k = i; k < end; ++k)
+      runStart[k] = static_cast<int>(i);
+    i = end;
+  }
+
+  auto isPrim = [](Operation *op) {
+    return !isa<pyc::CombOp>(op);
+  };
+  auto emitRun = [&](unsigned start) {
+    llvm::SmallVector<unsigned> bits, primBits;
+    for (unsigned k = start; k < runEnd[start]; ++k) {
+      bits.push_back(static_cast<unsigned>(memberBit[k]));
+      if (isPrim(ordered[k]))
+        primBits.push_back(static_cast<unsigned>(memberBit[k]));
+    }
+    emitCombRunDispatch(bits, "    ", os, primBits);
+  };
+  // Dispatch one run member at opIdx: the whole run if it starts here,
+  // nothing if its run was already emitted, else its own one-line guard.
+  auto dispatchRunMember = [&](unsigned opIdx) {
+    if (int start = runStart[opIdx]; start >= 0) {
+      if (static_cast<unsigned>(start) == opIdx)
+        emitRun(opIdx);
+      return;
+    }
+    unsigned bit = static_cast<unsigned>(memberBit[opIdx]);
+    const char *callee = isPrim(ordered[opIdx]) ? "eval_prim_" : "eval_comb_";
+    os << "    if (PYC_UNLIKELY(_pyc_comb_dirty.test(" << bit << "u))) {\n"
+       << "      _pyc_comb_dirty.take(" << bit << "u);\n"
+       << "      " << callee << bit << "();\n"
+       << "    }\n";
+  };
 
   unsigned opIdx = 0;
   for (Operation *op : ordered) {
@@ -280,28 +327,10 @@ LogicalResult CppFuncEmitter::emitEvalCombPass() {
       continue;
     }
     if (auto comb = dyn_cast<pyc::CombOp>(*op)) {
-      unsigned index = combIndex.lookup(comb.getOperation());
-      if (!hasDirtyPolledBoundaryInput(comb)) {
-        if (opIdx >= dispatchedUntil) {
-          if (runContinues[opIdx]) {
-            unsigned end = opIdx + 2;
-            while (runContinues[end - 1])
-              ++end;
-            llvm::SmallVector<unsigned> run;
-            for (unsigned k = opIdx; k < end; ++k)
-              run.push_back(combIndex.lookup(ordered[k]));
-            emitCombRunDispatch(run, "    ", os);
-            dispatchedUntil = end;
-          } else {
-            os << "    if (_pyc_comb_dirty.test(" << index << "u)) {\n";
-            os << "      _pyc_comb_dirty.take(" << index << "u);\n";
-            os << "      eval_comb_" << index << "();\n";
-            os << "    }\n";
-          }
-        }
-      } else {
-        emitGuardedCombCall(comb, index, "    ", os, nt);
-      }
+      if (memberBit[opIdx] >= 0)
+        dispatchRunMember(opIdx);
+      else
+        emitGuardedCombCall(comb, combIndex.lookup(comb.getOperation()), "    ", os, nt);
       ++opIdx;
       continue;
     }
@@ -359,8 +388,12 @@ LogicalResult CppFuncEmitter::emitEvalCombPass() {
       continue;
     }
     if (isa<pyc::FifoOp, pyc::AsyncFifoOp, pyc::AsyncMemNMOp, pyc::InstanceOp>(*op)) {
-      // Eval primitives run from their dirty bit like a comb.
-      emitPrimDirtyEval(op, "    ");
+      // Eval primitives run from their dirty bit like a comb: in a word
+      // run when they sit in one, else behind the polled guard.
+      if (memberBit[opIdx] >= 0)
+        dispatchRunMember(opIdx);
+      else
+        emitPrimDirtyEval(op, "    ");
       ++opIdx;
       continue;
     }

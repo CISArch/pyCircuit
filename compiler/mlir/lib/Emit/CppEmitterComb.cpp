@@ -127,10 +127,13 @@ bool isDirtyDrivenInput(Value input) {
 // otherwise take the run's lowest set member bit until none is left. Bits at
 // or below the dispatched one are dropped for this visit, so each member runs
 // at most once per pass, exactly like one test per comb.
-// The dispatcher takes the member's dirty bit before calling it.
+// The dispatcher takes the member's dirty bit before calling it. A member
+// listed in `primIndices` is an inline eval primitive and calls
+// eval_prim_<k>() instead of eval_comb_<k>().
 void emitCombRunDispatch(llvm::ArrayRef<unsigned> combIndices,
-                                llvm::StringRef indent,
-                                llvm::raw_ostream &os) {
+                                 llvm::StringRef indent,
+                                 llvm::raw_ostream &os,
+                                 llvm::ArrayRef<unsigned> primIndices) {
   const unsigned word = combIndices.front() / 64;
   std::uint64_t mask = 0;
   for (unsigned index : combIndices)
@@ -145,9 +148,12 @@ void emitCombRunDispatch(llvm::ArrayRef<unsigned> combIndices,
   os << indent
      << "    _pyc_rest = ~((std::uint64_t{2} << __builtin_ctzll(_pyc_bits)) - 1);\n";
   os << indent << "    switch (__builtin_ctzll(_pyc_bits)) {\n";
-  for (unsigned index : combIndices)
+  for (unsigned index : combIndices) {
+    const bool isPrim = llvm::is_contained(primIndices, index);
     os << indent << "    case " << index % 64 << ": _pyc_comb_dirty.take(" << index
-       << "u); eval_comb_" << index << "(); break;\n";
+       << "u); " << (isPrim ? "eval_prim_" : "eval_comb_") << index
+       << "(); break;\n";
+  }
   os << indent << "    }\n";
   os << indent << "  }\n";
   os << indent << "}\n";
