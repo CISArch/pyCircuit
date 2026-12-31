@@ -366,25 +366,26 @@ echo "ok comb word dispatch self-wake abort"
 # Fixed-point module: the runs are {b1, s0}, the interleaved x/y chains up
 # to bit 63 and their continuation in word 1; s1 stays a singleton. The
 # instance u_child is inline like a comb: its dirty bit is the first one
-# after the 64-bit boundary past the 80 combs (bit 128, set 129 wide), the
-# scan only carries `if (PYC_UNLIKELY(test(128u))) eval_prim_128();`, and
-# the body takes the bit before eval_instance_cached_0(). Its constant
-# input k8 is not polled: constants never trigger a primitive.
+# after the combs (bit 84, set 85 wide), numbered in block order so it can
+# join a word run; here its neighbours are not in its word, so the scan
+# carries `if (PYC_UNLIKELY(test(84u))) { take(84u); eval_prim_84(); }`,
+# and the body calls eval_instance_cached_0(). Its constant input k8 is
+# not polled: constants never trigger a primitive.
 word_cpp="${word_fixed}/comb_word_dispatch.cpp"
-grep -q 'DirtyBitset<129>' "${word_cpp}"
+grep -q 'DirtyBitset<85>' "${word_cpp}"
 test "$(grep -c '_pyc_comb_dirty.word(0u) & 0x5ull' "${word_cpp}")" -eq 2
 test "$(grep -c '_pyc_comb_dirty.word(0u) & 0xFFFFFFFFFFFFFFC0ull' "${word_cpp}")" -eq 2
 test "$(grep -c '_pyc_comb_dirty.word(1u) & 0xFFFFFull' "${word_cpp}")" -eq 2
 test "$(grep -c 'if (!_pyc_comb_dirty.wordClean(' "${word_cpp}")" -eq 3
 test "$(grep -c 'switch (__builtin_ctzll(_pyc_bits))' "${word_cpp}")" -eq 3
 test "$(grep -c '& _pyc_rest' "${word_cpp}")" -eq 6
-test "$(grep -c 'if (_pyc_comb_dirty.test(3u))' "${word_cpp}")" -eq 1
-# The constructor marks the comb range and the primitive range; the alignment
-# gap between them stays clean (the child struct has its own single-range
-# loop, so count inside the top module's constructor only).
+test "$(grep -c 'if (PYC_UNLIKELY(_pyc_comb_dirty.test(3u)))' "${word_cpp}")" -eq 1
+# The constructor marks the comb range and the primitive range (the child
+# struct has its own single-range loop, so count inside the top module's
+# constructor only).
 word_ctor="$(sed -n '/^  comb_word_dispatch() {$/,/^  }$/p' "${word_cpp}")"
 test "$(printf '%s\n' "${word_ctor}" | grep -c '_pyc_comb_dirty.mark(_pyc_id)')" -eq 2
-grep -q 'for (unsigned _pyc_id = 128u; _pyc_id < 129u; ++_pyc_id)' "${word_cpp}"
+grep -q 'for (unsigned _pyc_id = 84u; _pyc_id < 85u; ++_pyc_id)' "${word_cpp}"
 # eval_comb_pass() assigns the three constants once ahead of the passes, the
 # run members and the singleton take their dirty bit in the dispatcher, and
 # only the polled combs a1, x0, y0 poll their inputs in the guarded call.
@@ -395,24 +396,25 @@ printf '%s\n' "${word_pass}" | sed -n '5p' | grep -q '^    for (unsigned _pyc_it
 # reads a constant: the instance's constant input is not polled.
 test "$(printf '%s\n' "${word_pass}" | grep -c 'pyc_constant_')" -eq 3
 test "$(printf '%s\n' "${word_pass}" | grep -c '_pyc_comb_dirty.take([0-9]*u); eval_comb_')" -eq 80
-test "$(printf '%s\n' "${word_pass}" | grep -c '^      _pyc_comb_dirty.take([0-9]*u);$')" -eq 1
+test "$(printf '%s\n' "${word_pass}" | grep -c '^      _pyc_comb_dirty.take([0-9]*u);$')" -eq 2
 test "$(printf '%s\n' "${word_pass}" | grep -c 'const std::uint64_t _pyc_comb_guard = ')" -eq 3
 test "$(printf '%s\n' "${word_pass}" | grep -c '^        eval_comb_[0-9]*();$')" -eq 3
 # The inline instance: one guarded call in the scan, its body in
-# eval_prim_128() with no input snapshot (its only non-driven input is a
-# constant).
-printf '%s\n' "${word_pass}" | grep -q '^    if (PYC_UNLIKELY(_pyc_comb_dirty.test(128u)))$'
-printf '%s\n' "${word_pass}" | grep -q '^      eval_prim_128();$'
-test "$(printf '%s\n' "${word_pass}" | grep -c 'eval_prim_128()')" -eq 1
+# eval_prim_84() with no input snapshot (its only non-driven input is a
+# constant); the guard takes the bit, the body does not.
+printf '%s\n' "${word_pass}" | grep -q '^    if (PYC_UNLIKELY(_pyc_comb_dirty.test(84u))) {$'
+printf '%s\n' "${word_pass}" | grep -q '^      _pyc_comb_dirty.take(84u);$'
+printf '%s\n' "${word_pass}" | grep -q '^      eval_prim_84();$'
+test "$(printf '%s\n' "${word_pass}" | grep -c 'eval_prim_84()')" -eq 1
 test "$(printf '%s\n' "${word_pass}" | grep -c 'eval_instance_cached_0')" -eq 0
-word_prim="$(sed -n '/^  inline void eval_prim_128() {$/,/^  }$/p' "${word_cpp}")"
-printf '%s\n' "${word_prim}" | grep -q '^    _pyc_comb_dirty.take(128u);$'
+word_prim="$(sed -n '/^  inline void eval_prim_84() {$/,/^  }$/p' "${word_cpp}")"
+test "$(printf '%s\n' "${word_prim}" | grep -c '_pyc_comb_dirty.take')" -eq 0
 printf '%s\n' "${word_prim}" | grep -q '^    eval_instance_cached_0();$'
-test "$(printf '%s\n' "${word_prim}" | grep -c '_pyc_prim_128_input_')" -eq 0
+test "$(printf '%s\n' "${word_prim}" | grep -c '_pyc_prim_84_input_')" -eq 0
 # Each polled comb guards its pass call site, and the child's out comb polls
 # its ports in eval(). No primitive guard or input snapshot exists any more.
 test "$(grep -c 'const std::uint64_t _pyc_comb_guard = ' "${word_cpp}")" -eq 4
-test "$(grep -c '_pyc_prim_guard\|_pyc_prim_128_input_' "${word_cpp}")" -eq 0
+test "$(grep -c '_pyc_prim_guard\|_pyc_prim_84_input_' "${word_cpp}")" -eq 0
 if grep -q '_pyc_comb_inputs_changed' "${word_cpp}"; then
   echo "fail: word dispatch fixture kept the old comb guard form" >&2
   exit 1
