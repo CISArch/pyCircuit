@@ -53,9 +53,19 @@ void CppFuncEmitter::emitPrimitiveOutputWake(llvm::ArrayRef<mlir::Value> outputs
                                              llvm::StringRef prefix) {
   for (auto [i, output] : llvm::enumerate(outputs))
     emitGuardedMetadataCombFanout(
-        std::string(prefix.str()) + "_" + std::to_string(i) + " != " +
-            nt.get(output),
+        "PYC_UNLIKELY(" + prefix.str() + "_" + std::to_string(i) + " != " +
+            nt.get(output) + ")",
         output, os, *schedule, combIndex, nt, indent);
+}
+
+// A constant (through forwarding aliases) never changes, so it needs no
+// snapshot poll: a primitive whose inputs are all constants runs once from
+// the constructor's dirty mark and never again.
+static bool isConstantPrimInput(Value v) {
+  while (Value target = getValueCppAliasTarget(v))
+    v = target;
+  Operation *def = v.getDefiningOp();
+  return def && isa<pyc::ConstantOp, arith::ConstantOp>(def);
 }
 
 void CppFuncEmitter::emitFifoEvalWithCache(pyc::FifoOp fifo,
@@ -259,43 +269,32 @@ CppFuncEmitter::primEvalInputs(Operation *op) {
   return inputs;
 }
 
-// Dirty-bit triggered evaluation of one eval primitive, mirroring
-// emitGuardedCombCall: the dirty bit (set by the fanout of every producer
-// the schedule covers) or a changed boundary snapshot (module input or
-// constant, which no dirty bit covers) runs the primitive; its outputs are
-// published with the same wake marks as the cache path, so downstream
-// combs and primitives are marked from output changes only.
-void CppFuncEmitter::emitPrimDirtyEval(Operation *op, llvm::StringRef indent) {
-  auto it = combIndex.find(op);
-  if (it == combIndex.end())
-    return; // Full-topo path: the primitive has no dirty bit.
-  const unsigned k = it->second;
-
+// Boundary inputs of one eval primitive that no dirty bit covers and that
+// can actually change (module inputs): constants are skipped, they never
+// trigger anything. Returns (snapshot position, value) pairs.
+llvm::SmallVector<std::pair<unsigned, Value>>
+CppFuncEmitter::primBoundaryInputs(
+    const llvm::SmallVector<std::pair<unsigned, Value>> &inputs) {
   llvm::SmallVector<std::pair<unsigned, Value>> boundary;
-  bool allPlain = true;
-  for (auto [i, input] : primEvalInputs(op))
-    if (!isDirtyDrivenInput(input)) {
+  for (auto [i, input] : inputs)
+    if (!isDirtyDrivenInput(input) && !isConstantPrimInput(input))
       boundary.emplace_back(i, input);
-      allPlain &= isPlainEmittedName(nt.get(input));
-    }
-  auto snap = [&](unsigned i) {
-    return "_pyc_prim_" + std::to_string(k) + "_input_" + std::to_string(i);
-  };
-  const unsigned word = k / 64;
-  const std::uint64_t bit = std::uint64_t{1} << (k % 64);
+  return boundary;
+}
 
+// Emit the body of eval_prim_<k>(): take the dirty bit, refresh the polled
+// boundary snapshots, run the primitive, and wake the fanout of every output
+// that changed (the PYC_UNLIKELY publish form of a comb result).
+void CppFuncEmitter::emitPrimEvalBody(Operation *op, unsigned k,
+                                      llvm::ArrayRef<std::pair<unsigned, Value>> boundary,
+                                      llvm::StringRef body) {
+  os << body << "_pyc_comb_dirty.take(" << k << "u);\n";
+  for (auto [i, input] : boundary)
+    os << body << "_pyc_prim_" << k << "_input_" << i << " = " << nt.get(input)
+       << ";\n";
   const InstInfo *ii = nullptr;
-  if (auto inst = dyn_cast<pyc::InstanceOp>(op)) {
+  if (auto inst = dyn_cast<pyc::InstanceOp>(op))
     ii = &instInfos[instIndex.lookup(inst.getOperation())];
-    // Clock-only ports cannot change an eval result; like the cache path,
-    // keep them bound on every pass instead of polling them.
-    auto inst2 = ii->op;
-    for (unsigned i = 0; i < inst2.getNumOperands(); ++i)
-      if (i < ii->clockOnlyIn.size() && ii->clockOnlyIn[i])
-        os << indent << ii->member << "->" << ii->inPorts[i] << " = "
-           << nt.get(inst2.getOperand(i)) << ";\n";
-  }
-
   std::string instName;
   llvm::SmallVector<Value> outputs;
   bool isMem = false;
@@ -310,56 +309,64 @@ void CppFuncEmitter::emitPrimDirtyEval(Operation *op, llvm::StringRef indent) {
     outputs.assign(mem.getRdatas().begin(), mem.getRdatas().end());
     isMem = true;
   }
-  const std::string prefix = "_pyc_prim_" + std::to_string(k) + "_out_before";
-
-  auto emitBody = [&](llvm::StringRef body) {
-    if (ii) {
-      emitInstanceEvalWithCache(*ii, body, llvm::StringRef());
-      return;
-    }
-    emitPrimitiveOutputSnapshots(outputs, body, prefix);
-    os << body << instName << (isMem ? "->eval();\n" : ".eval();\n");
-    emitPrimitiveOutputWake(outputs, body, prefix);
-  };
-
-  if (allPlain) {
-    // One OR-reduction condition speculatively checks the dirty bit and
-    // every boundary snapshot; only a change updates snapshots and enters
-    // the body.
-    os << indent << "{\n";
-    os << indent << "  const std::uint64_t _pyc_prim_guard = (_pyc_comb_dirty.word("
-       << word << "u) & 0x" << llvm::utohexstr(bit) << "ull)";
-    for (auto [i, input] : boundary)
-      os << " | (" << snap(i) << " != " << nt.get(input) << ")";
-    os << ";\n";
-    os << indent << "  if (_pyc_prim_guard != 0) {\n";
-    os << indent << "    _pyc_comb_dirty.take(" << k << "u);\n";
-    for (auto [i, input] : boundary)
-      os << indent << "    " << snap(i) << " = " << nt.get(input) << ";\n";
-    emitBody(indent.str() + "    ");
-    os << indent << "  }\n";
-    os << indent << "}\n";
+  if (ii) {
+    emitInstanceEvalWithCache(*ii, body, llvm::StringRef());
     return;
   }
-  os << indent << "{\n";
-  os << indent << "  bool _pyc_prim_inputs_changed = _pyc_comb_dirty.take(" << k
-     << "u);\n";
-  for (auto [i, input] : boundary) {
-    if (isPlainEmittedName(nt.get(input))) {
-      os << indent << "  _pyc_prim_inputs_changed |= (" << snap(i) << " != "
-         << nt.get(input) << ");\n";
-      os << indent << "  " << snap(i) << " = " << nt.get(input) << ";\n";
-      continue;
-    }
-    os << indent << "  if (" << snap(i) << " != " << nt.get(input) << ") {\n";
-    os << indent << "    " << snap(i) << " = " << nt.get(input) << ";\n";
-    os << indent << "    _pyc_prim_inputs_changed = true;\n";
-    os << indent << "  }\n";
+  const std::string prefix = "_pyc_prim_" + std::to_string(k) + "_out_before";
+  emitPrimitiveOutputSnapshots(outputs, body, prefix);
+  os << body << instName << (isMem ? "->eval();\n" : ".eval();\n");
+  emitPrimitiveOutputWake(outputs, body, prefix);
+}
+
+// Dirty-bit triggered evaluation of one eval primitive, mirroring the comb
+// dispatch: the primitive's body lives in eval_prim_<k>() and the scan only
+// carries a one-line guard on the dirty bit plus the polled module inputs.
+void CppFuncEmitter::emitPrimDirtyEval(Operation *op, llvm::StringRef indent) {
+  auto it = combIndex.find(op);
+  if (it == combIndex.end())
+    return; // Full-topo path: the primitive has no dirty bit.
+  const unsigned k = it->second;
+  auto boundary = primBoundaryInputs(primEvalInputs(op));
+
+  const InstInfo *ii = nullptr;
+  if (auto inst = dyn_cast<pyc::InstanceOp>(op)) {
+    ii = &instInfos[instIndex.lookup(inst.getOperation())];
+    // Clock-only ports cannot change an eval result; like the cache path,
+    // keep them bound on every pass instead of polling them.
+    auto inst2 = ii->op;
+    for (unsigned i = 0; i < inst2.getNumOperands(); ++i)
+      if (i < ii->clockOnlyIn.size() && ii->clockOnlyIn[i])
+        os << indent << ii->member << "->" << ii->inPorts[i] << " = "
+           << nt.get(inst2.getOperand(i)) << ";\n";
   }
-  os << indent << "  if (_pyc_prim_inputs_changed) {\n";
-  emitBody(indent.str() + "    ");
-  os << indent << "  }\n";
-  os << indent << "}\n";
+
+  // The guard: dirty bit (set by the fanout of every producer the schedule
+  // covers) or a changed module-input snapshot. Constants are not polled.
+  std::string guard = "_pyc_comb_dirty.test(" + std::to_string(k) + "u)";
+  bool allPlain = true;
+  for (auto [i, input] : boundary) {
+    allPlain &= isPlainEmittedName(nt.get(input));
+    guard += " | (_pyc_prim_" + std::to_string(k) + "_input_" +
+             std::to_string(i) + " != " + nt.get(input) + ")";
+  }
+  if (!allPlain) {
+    // A non-plain input lvalue must not be read speculatively: take the bit
+    // first and compare each such input inside its own branch.
+    // Branches in sequence; eval_prim_<k>() refreshes every snapshot, so
+    // the first hit short-circuits the rest.
+    os << indent << "bool _pyc_prim_fire = _pyc_comb_dirty.test(" << k << "u);\n";
+    for (auto [i, input] : boundary) {
+      const std::string snap =
+          "_pyc_prim_" + std::to_string(k) + "_input_" + std::to_string(i);
+      os << indent << "if (!_pyc_prim_fire && " << snap << " != " << nt.get(input)
+         << ") _pyc_prim_fire = true;\n";
+    }
+    os << indent << "if (PYC_UNLIKELY(_pyc_prim_fire)) eval_prim_" << k << "();\n";
+    return;
+  }
+  os << indent << "if (PYC_UNLIKELY(" << guard << "))\n";
+  os << indent << "  eval_prim_" << k << "();\n";
 }
 
 LogicalResult CppFuncEmitter::emitInstanceHelpers() {

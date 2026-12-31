@@ -250,6 +250,16 @@ public:
   // Dirty-bit triggered evaluation of one eval primitive, emitted inline in
   // eval_comb_pass() at the primitive's schedule position.
   void emitPrimDirtyEval(mlir::Operation *op, llvm::StringRef indent);
+  // Boundary inputs (no dirty bit, can change: module inputs) of one eval
+  // primitive, as (snapshot position, value); constants are left out.
+  llvm::SmallVector<std::pair<unsigned, mlir::Value>> primBoundaryInputs(
+      const llvm::SmallVector<std::pair<unsigned, mlir::Value>> &inputs);
+  // Body of eval_prim_<k>() for one eval primitive (take, snapshots, eval,
+  // output wake); emitted once per primitive ahead of eval_comb_pass().
+  void emitPrimEvalBody(
+      mlir::Operation *op, unsigned k,
+      llvm::ArrayRef<std::pair<unsigned, mlir::Value>> boundary,
+      llvm::StringRef body);
   // Inputs an eval primitive reads combinationally, as (position, value) in
   // one stable order shared by the snapshot declaration and the guard.
   llvm::SmallVector<std::pair<unsigned, mlir::Value>> primEvalInputs(

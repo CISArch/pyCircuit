@@ -205,6 +205,16 @@ LogicalResult CppFuncEmitter::emitEvalCombPass() {
       return failure();
   }
 
+  // The eval primitives' bodies, one function each, so the scan below only
+  // carries their guard and call (see emitPrimDirtyEval).
+  for (Operation *prim : inlinePrims) {
+    unsigned k = combIndex.lookup(prim);
+    auto boundary = primBoundaryInputs(primEvalInputs(prim));
+    os << "  inline void eval_prim_" << k << "() {\n";
+    emitPrimEvalBody(prim, k, boundary, "    ");
+    os << "  }\n\n";
+  }
+
   // eval_comb_pass(): one dirty-driven scan over the combs and, on this
   // path, the eval primitives (see emitPrimDirtyEval), repeated until no
   // wake is left. The IR may still carry "late" pyc.assign ops, so the

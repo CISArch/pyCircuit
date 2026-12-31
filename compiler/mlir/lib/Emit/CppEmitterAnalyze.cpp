@@ -542,10 +542,9 @@ LogicalResult CppFuncEmitter::analyzeEvalGateAndInstances() {
     // constants) are polled through snapshots, exactly like a comb.
     for (Operation *prim : inlinePrims) {
       unsigned k = combIndex.lookup(prim);
-      for (auto [i, input] : primEvalInputs(prim))
-        if (!isDirtyDrivenInput(input))
-          os << "  " << cppType(input.getType()) << " _pyc_prim_" << k
-             << "_input_" << i << "{};\n";
+      for (auto [i, input] : primBoundaryInputs(primEvalInputs(prim)))
+        os << "  " << cppType(input.getType()) << " _pyc_prim_" << k
+           << "_input_" << i << "{};\n";
     }
     os << "\n";
   }
