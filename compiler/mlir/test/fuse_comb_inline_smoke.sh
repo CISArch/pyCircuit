@@ -48,9 +48,9 @@ if not ok:
 check_ir "" 5 1 1
 # Cost model inlines the one-op shared %x cone (K=2) and extracts the wide one.
 check_ir "=inline=cost" 4 2 1
-# Node-cost override 1 forces extraction everywhere; 64 forces inlining too.
+# Node-cost override 1 forces extraction everywhere; 256 forces inlining too.
 check_ir "=inline=cost node-cost=1" 5 1 1
-check_ir "=inline=cost node-cost=64" 3 2 2
+check_ir "=inline=cost node-cost=256" 3 2 2
 
 rm -rf "${OUT}"
 mkdir -p "${OUT}"

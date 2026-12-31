@@ -324,7 +324,7 @@ static llvm::cl::opt<std::string> fuseCombInline(
 
 static llvm::cl::opt<int64_t> fuseCombNodeCost(
     "fuse-comb-node-cost",
-    llvm::cl::desc("Override extracted-node cost in word-ops; 0 derives it from publish/wake terms"),
+    llvm::cl::desc("Override extracted-node cost in host instructions; 0 derives it from dispatch/publish terms"),
     llvm::cl::init(0));
 
 static llvm::cl::opt<bool> clFlatten(

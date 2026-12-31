@@ -191,9 +191,8 @@ static void latchPolledInputs(ArrayRef<Operation *> run) {
                                [&](OpOperand &use) { return inRun.contains(use.getOwner()); });
 }
 
-// Word-level cost unit for the inline/extract decision, matching the emitted
-// C++ work: each op touches its operand and result words, wide multiply
-// loops over word pairs, and wide divide reduces one bit per step.
+// Cost unit for the inline/extract decision: host instructions executed by
+// the emitted C++ (x86-64, -O3); R is the 64-bit word count of the result.
 static unsigned typeWords(Type type) {
   if (auto integer = dyn_cast<IntegerType>(type))
     return std::max(1u, (integer.getWidth() + 63u) / 64u);
@@ -201,18 +200,31 @@ static unsigned typeWords(Type type) {
 }
 
 static unsigned opWork(Operation *op) {
-  unsigned resultWords = 0;
-  for (Type type : op->getResultTypes())
-    resultWords += typeWords(type);
-  unsigned work = resultWords;
-  for (Value operand : op->getOperands())
-    work += typeWords(operand.getType());
-  if (isa<pyc::MulOp>(op) && resultWords > 1)
-    work += resultWords * resultWords;
+  Type resultType = op->getResult(0).getType();
+  unsigned r = typeWords(resultType);
+  if (isa<pyc::ConstantOp>(op))
+    return r;
+  if (isa<pyc::MulOp>(op))
+    return r == 1 ? 3u : 11u * r * r - 35u * r + 43u;
   if (isa<pyc::UdivOp, pyc::UremOp, pyc::SdivOp, pyc::SremOp>(op))
-    if (auto integer = dyn_cast<IntegerType>(op->getResult(0).getType()))
-      work += 3u * integer.getWidth() * resultWords;
-  return work;
+    return r == 1 ? 8u : 13u * cast<IntegerType>(resultType).getWidth() * r / 2;
+  if (isa<pyc::AddOp, pyc::SubOp>(op))
+    return r == 1 ? 3u : 13u * r;
+  if (isa<pyc::EqOp, pyc::UltOp>(op))
+    return r == 1 ? 3u : 5u * r;
+  if (isa<pyc::SltOp>(op))
+    return r == 1 ? 6u : 8u * r;
+  if (isa<pyc::MuxOp>(op))
+    return 5u * r + 4;
+  if (isa<pyc::SextOp>(op))
+    return 3u * r + 3;
+  if (isa<pyc::ShlOp, pyc::LshrOp, pyc::AshrOp>(op))
+    return r == 1 ? 10u : 20u * r;
+  if (isa<pyc::ShliOp, pyc::LshriOp, pyc::AshriOp>(op))
+    return 5u * r;
+  if (isa<pyc::TruncOp, pyc::ZextOp, pyc::ExtractOp, pyc::ConcatOp>(op))
+    return 2u * r + 1;
+  return 3u * r;
 }
 
 static bool isInlinePureOp(Operation *op) {
@@ -367,10 +379,10 @@ static void splitRun(ArrayRef<Operation *> run, Operation *end,
             evalWork += opWork(def);
         }
       }
-      // Node overhead in word-ops: dirty test+take+call (4), each published
-      // result compares/assigns its words, computes a change mask, and wakes
-      // every consumer group.
-      int64_t nodeCost = 4;
+      // Node overhead: taking the dirty bit, the call and the dispatch loop
+      // cost 9; each published result compares and stores its words and ORs
+      // its wake mask into the dirty word.
+      int64_t nodeCost = 9;
       for (Operation *op : groupOps[root]) {
         for (Value result : op->getResults()) {
           llvm::SmallVector<unsigned, 4> wakes;
@@ -383,8 +395,7 @@ static void splitRun(ArrayRef<Operation *> run, Operation *end,
           wakes.erase(std::unique(wakes.begin(), wakes.end()), wakes.end());
           if (wakes.empty())
             continue;
-          nodeCost += 3 * static_cast<int64_t>(typeWords(result.getType())) + 1 +
-                      static_cast<int64_t>(wakes.size());
+          nodeCost += 6 * static_cast<int64_t>(typeWords(result.getType())) + 2;
         }
       }
       if (nodeCostOverride > 0)
@@ -2055,7 +2066,7 @@ struct FuseCombPass : public PassWrapper<FuseCombPass, OperationPass<func::FuncO
       llvm::cl::init("off")};
   Option<int64_t> nodeCost{
       *this, "node-cost",
-      llvm::cl::desc("Override extracted-node cost in word-ops; 0 derives it from publish/wake terms"),
+      llvm::cl::desc("Override extracted-node cost in host instructions; 0 derives it from dispatch/publish terms"),
       llvm::cl::init(0)};
 
   void runOnOperation() override {
