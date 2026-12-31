@@ -5,8 +5,10 @@ using namespace mlir;
 namespace pyc {
 namespace cpp_emit {
 
-// Fanout wake of `value` as sorted (comb dirty word, OR mask) pairs, merged
-// per word: up to 64 combs sharing a dirty word collapse to one store.
+// Fanout wake of `value` as sorted (dirty word, OR mask) pairs, merged per
+// word: up to 64 consumers sharing a dirty word collapse to one store. A
+// target is whatever the index table maps (combs, plus the eval primitives on
+// the no-topo path); state sources without a dirty bit are skipped.
 // Appends to `out` without merging across prior entries.
 void collectFanoutWordMasks(
     Value value, const EmissionSchedule &schedule,
@@ -19,11 +21,10 @@ void collectFanoutWordMasks(
   llvm::SmallSet<unsigned, 8> uniqueFanouts;
   for (uint64_t targetId : schedule.nodes[sourceIt->second].fanout) {
     const EmissionScheduleNode &target = schedule.nodes[targetId];
-    if (!isa<pyc::CombOp>(target.operation))
-      continue;
     auto it = combIndices.find(target.operation);
-    if (it != combIndices.end())
-      uniqueFanouts.insert(it->second);
+    if (it == combIndices.end())
+      continue;
+    uniqueFanouts.insert(it->second);
   }
   llvm::SmallVector<unsigned> fanouts(uniqueFanouts.begin(),
                                       uniqueFanouts.end());

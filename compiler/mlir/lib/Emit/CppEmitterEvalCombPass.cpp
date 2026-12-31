@@ -5,17 +5,9 @@ using namespace mlir;
 namespace pyc {
 namespace cpp_emit {
 
-LogicalResult CppFuncEmitter::emitEvalCombPass() {
-  // Emit fused comb helpers. Indices match body order (same as placement).
-  for (auto [i, comb] : llvm::enumerate(combs)) {
-    if (failed(emitCombMethod(comb, os, nt, static_cast<unsigned>(i), opts,
-                              *schedule, combIndex, &delayLoopLines,
-                              &laneMarkTable, f.getSymName())))
-      return failure();
-  }
-
-  auto topoOrder = [&](bool includePrims, llvm::SmallVector<Operation *> &ordered) -> bool {
-    ordered.clear();
+bool CppFuncEmitter::topoOrderOps(bool includePrims,
+                                  llvm::SmallVector<Operation *> &ordered) {
+  ordered.clear();
 
     llvm::SmallVector<Operation *> nodes;
     llvm::SmallVector<std::string> nodeKey;
@@ -143,15 +135,80 @@ LogicalResult CppFuncEmitter::emitEvalCombPass() {
     for (unsigned idx : out)
       ordered.push_back(nodes[idx]);
     return true;
+}
+
+void CppFuncEmitter::assignInlinePrimDirtyBits() {
+  dirtyBits = static_cast<unsigned>(combs.size());
+  primsInline = !hasFullTopo;
+  inlinePrims.clear();
+  if (!primsInline)
+    return;
+  // Primitives start on a fresh dirty word so no word mixes comb and
+  // primitive bits: the comb run dispatchers probe whole words.
+  unsigned next = (static_cast<unsigned>(combs.size()) + 63u) & ~63u;
+  auto assign = [&](Operation *op) {
+    combIndex.try_emplace(op, next++);
+    inlinePrims.push_back(op);
   };
+  for (const InstInfo &ii : instInfos)
+    assign(const_cast<pyc::InstanceOp &>(ii.op).getOperation());
+  for (auto fifo : fifos)
+    assign(fifo.getOperation());
+  for (auto fifo : asyncFifos)
+    assign(fifo.getOperation());
+  for (auto mem : asyncMemNMs)
+    assign(mem.getOperation());
+  dirtyBits = next;
+}
 
-  hasFullTopo = topoOrder(/*includePrims=*/true, fullOrdered);
+// Place each eval primitive right after the last op already in `ordered`
+// that produces one of its dirty-driven inputs (primitives placed earlier
+// count), so its outputs are fresh for the consumers that follow it. The
+// repeated pass below covers whatever backward edges remain.
+static void insertInlinePrims(llvm::SmallVector<Operation *> &ordered,
+                              const llvm::SmallVector<Operation *, 16> &prims) {
+  llvm::DenseMap<Operation *, unsigned> position;
+  for (auto [i, op] : llvm::enumerate(ordered))
+    position[op] = static_cast<unsigned>(i);
+  for (Operation *prim : prims) {
+    unsigned insertAt = 0;
+    for (Value v : prim->getOperands()) {
+      while (Value target = getValueCppAliasTarget(v))
+        v = target;
+      Operation *def = v.getDefiningOp();
+      if (def && isa<pyc::WireOp>(def)) {
+        // The single driver of the wire (uniqueness was checked by the
+        // topological order) is the producer that matters.
+        for (OpOperand &use : v.getUses())
+          if (auto a = dyn_cast<pyc::AssignOp>(use.getOwner());
+              a && use.getOperandNumber() == 0) {
+            def = a;
+            break;
+          }
+      }
+      auto it = position.find(def);
+      if (it != position.end())
+        insertAt = std::max(insertAt, it->second + 1);
+    }
+    ordered.insert(ordered.begin() + insertAt, prim);
+    for (unsigned i = insertAt; i < ordered.size(); ++i)
+      position[ordered[i]] = static_cast<unsigned>(i);
+  }
+}
 
-  // eval_comb_pass(): evaluate all combinational ops/assigns.
-  //
-  // Note: The IR is allowed to have "late" pyc.assign ops (e.g. queue wrappers
-  // that defer wiring). To keep C++ simulation correct, eval() runs a small
-  // fixed-point iteration that alternates comb evaluation and primitive eval.
+LogicalResult CppFuncEmitter::emitEvalCombPass() {
+  // Emit fused comb helpers. Indices match body order (same as placement).
+  for (auto [i, comb] : llvm::enumerate(combs)) {
+    if (failed(emitCombMethod(comb, os, nt, static_cast<unsigned>(i), opts,
+                              *schedule, combIndex, &delayLoopLines,
+                              &laneMarkTable, f.getSymName())))
+      return failure();
+  }
+
+  // eval_comb_pass(): one dirty-driven scan over the combs and, on this
+  // path, the eval primitives (see emitPrimDirtyEval), repeated until no
+  // wake is left. The IR may still carry "late" pyc.assign ops, so the
+  // scan order is not required to be topological.
   //
   // Guard grouping: consecutive guarded combs that share one 64-bit dirty
   // word form a run dispatched by emitCombRunDispatch: a wordClean(word)
@@ -161,23 +218,25 @@ LogicalResult CppFuncEmitter::emitEvalCombPass() {
   if (!hasFullTopo) {
   os << "  inline void eval_comb_pass() {\n";
   llvm::SmallVector<Operation *> ordered;
-  const bool blockOrder = !topoOrder(/*includePrims=*/false, ordered);
-  if (blockOrder) {
+  if (topoOrderOps(/*includePrims=*/false, ordered)) {
+    insertInlinePrims(ordered, inlinePrims);
+  } else {
     for (Operation &op : top) {
       if (isa<func::ReturnOp>(op) || isa<pyc::WireOp>(op))
         continue;
       ordered.push_back(&op);
     }
-    // Constants and delay taps keep their value for the whole call, so they
-    // are assigned once ahead of the passes.
-    for (Operation *op : ordered)
-      if (isa<arith::ConstantOp, pyc::ConstantOp, pyc::DelayTapOp>(*op))
-        if (failed(emitCombAssign(*op, os, nt, /*ps=*/nullptr, &delayLoopLines)))
-          return failure();
-    // Block order may wake a comb that already ran, so one pass can leave the
-    // design stale; repeat until every wake has been consumed.
-    os << "    for (unsigned _pyc_iter = 0; ; ++_pyc_iter) {\n";
   }
+  // Constants and delay taps keep their value for the whole call, so they
+  // are assigned once ahead of the passes.
+  for (Operation *op : ordered)
+    if (isa<arith::ConstantOp, pyc::ConstantOp, pyc::DelayTapOp>(*op))
+      if (failed(emitCombAssign(*op, os, nt, /*ps=*/nullptr, &delayLoopLines)))
+        return failure();
+  // A pass may wake a comb or primitive that already ran (block order, or
+  // a primitive feeding an earlier consumer), so one pass can leave the
+  // design stale; repeat until every wake has been consumed.
+  os << "    for (unsigned _pyc_iter = 0; ; ++_pyc_iter) {\n";
 
   // A wordClean group pays off only when it can skip checks for several
   // combs. In the per-comb dispatch most guarded combs are interleaved with
@@ -280,7 +339,7 @@ LogicalResult CppFuncEmitter::emitEvalCombPass() {
       // Plain wire computation must run every pass: it feeds outputs, polled
       // combs, and downstream combs regardless of dirty state, so it must
       // never sit inside a wordClean guard group.
-      if (blockOrder && isa<arith::ConstantOp, pyc::ConstantOp, pyc::DelayTapOp>(*op)) {
+      if (isa<arith::ConstantOp, pyc::ConstantOp, pyc::DelayTapOp>(*op)) {
         ++opIdx;
         continue;
       }
@@ -289,15 +348,14 @@ LogicalResult CppFuncEmitter::emitEvalCombPass() {
       ++opIdx;
       continue;
     }
-    if (isa<pyc::FifoOp,
-            pyc::AsyncFifoOp,
-            pyc::AsyncMemNMOp,
-            pyc::SyncMemNMOp,
-            pyc::CdcSyncOp,
-            pyc::InstanceOp,
-            pyc::RegOp,
-            pyc::DelayLineOp>(*op)) {
-      // Primitives are evaluated in eval(), and regs only tick.
+    if (isa<pyc::FifoOp, pyc::AsyncFifoOp, pyc::AsyncMemNMOp, pyc::InstanceOp>(*op)) {
+      // Eval primitives run from their dirty bit like a comb.
+      emitPrimDirtyEval(op, "    ");
+      ++opIdx;
+      continue;
+    }
+    if (isa<pyc::SyncMemNMOp, pyc::CdcSyncOp, pyc::RegOp, pyc::DelayLineOp>(*op)) {
+      // State sources only tick.
       ++opIdx;
       continue;
     }
@@ -308,14 +366,12 @@ LogicalResult CppFuncEmitter::emitEvalCombPass() {
     ++opIdx;
     return op->emitError("unsupported op for C++ emission: ") << op->getName();
   }
-  if (blockOrder) {
-    os << "    if (_pyc_comb_dirty.empty()) break;\n";
-    os << "    if (_pyc_iter >= " << (combs.size() + 2) << "u) {\n";
-    os << "      std::cerr << \"pyc eval_comb_pass failed to converge\" << \"\\n\";\n";
-    os << "      std::abort();\n";
-    os << "    }\n";
-    os << "    }\n";
-  }
+  os << "    if (_pyc_comb_dirty.empty()) break;\n";
+  os << "    if (_pyc_iter >= " << (dirtyBits + 2) << "u) {\n";
+  os << "      std::cerr << \"pyc eval_comb_pass failed to converge\" << \"\\n\";\n";
+  os << "      std::abort();\n";
+  os << "    }\n";
+  os << "    }\n";
   os << "  }\n\n";
   } // !hasFullTopo
   return success();

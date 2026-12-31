@@ -11,7 +11,9 @@ void CppFuncEmitter::emitInstanceEvalWithCache(const InstInfo &ii,
   auto it = instIndex.find(const_cast<pyc::InstanceOp &>(ii.op).getOperation());
   if (it == instIndex.end())
     return;
-  llvm::StringRef helperName = instanceEvalHelperNames[it->second];
+  // Also called from eval_comb_pass(), which runs before the helper
+  // names are collected; the helper's name is its instance index.
+  std::string helperName = "eval_instance_cached_" + std::to_string(it->second);
   if (parallelInstances) {
     // Sequential call site of a wake-deferring helper: buffer the fanout
     // words, then merge them into the shared dirty set in order.
@@ -225,6 +227,139 @@ void CppFuncEmitter::emitAsyncMemEvalWithCache(pyc::AsyncMemNMOp mem,
   os << indent << instName << "_eval_cache_valid = true;\n";
   os << indent << "#endif\n";
   emitPrimitiveOutputWake(outputs, indent, outputSnapshot);
+}
+
+llvm::SmallVector<std::pair<unsigned, Value>>
+CppFuncEmitter::primEvalInputs(Operation *op) {
+  llvm::SmallVector<std::pair<unsigned, Value>> inputs;
+  auto add = [&](Value v) {
+    inputs.emplace_back(static_cast<unsigned>(inputs.size()), v);
+  };
+  if (auto fifo = dyn_cast<pyc::FifoOp>(op)) {
+    add(fifo.getInValid());
+    add(fifo.getInData());
+    add(fifo.getOutReady());
+  } else if (auto fifo = dyn_cast<pyc::AsyncFifoOp>(op)) {
+    add(fifo.getInRst());
+    add(fifo.getOutRst());
+    add(fifo.getInValid());
+    add(fifo.getInData());
+    add(fifo.getOutReady());
+  } else if (auto mem = dyn_cast<pyc::AsyncMemNMOp>(op)) {
+    for (unsigned k = 0; k < mem.getRens().size(); ++k) {
+      add(mem.getRens()[k]);
+      add(mem.getRaddrs()[k]);
+    }
+  } else if (auto inst = dyn_cast<pyc::InstanceOp>(op)) {
+    const InstInfo &ii = instInfos[instIndex.lookup(inst.getOperation())];
+    for (unsigned i = 0; i < inst.getNumOperands(); ++i)
+      if (!(i < ii.clockOnlyIn.size() && ii.clockOnlyIn[i]))
+        add(inst.getOperand(i));
+  }
+  return inputs;
+}
+
+// Dirty-bit triggered evaluation of one eval primitive, mirroring
+// emitGuardedCombCall: the dirty bit (set by the fanout of every producer
+// the schedule covers) or a changed boundary snapshot (module input or
+// constant, which no dirty bit covers) runs the primitive; its outputs are
+// published with the same wake marks as the cache path, so downstream
+// combs and primitives are marked from output changes only.
+void CppFuncEmitter::emitPrimDirtyEval(Operation *op, llvm::StringRef indent) {
+  auto it = combIndex.find(op);
+  if (it == combIndex.end())
+    return; // Full-topo path: the primitive has no dirty bit.
+  const unsigned k = it->second;
+
+  llvm::SmallVector<std::pair<unsigned, Value>> boundary;
+  bool allPlain = true;
+  for (auto [i, input] : primEvalInputs(op))
+    if (!isDirtyDrivenInput(input)) {
+      boundary.emplace_back(i, input);
+      allPlain &= isPlainEmittedName(nt.get(input));
+    }
+  auto snap = [&](unsigned i) {
+    return "_pyc_prim_" + std::to_string(k) + "_input_" + std::to_string(i);
+  };
+  const unsigned word = k / 64;
+  const std::uint64_t bit = std::uint64_t{1} << (k % 64);
+
+  const InstInfo *ii = nullptr;
+  if (auto inst = dyn_cast<pyc::InstanceOp>(op)) {
+    ii = &instInfos[instIndex.lookup(inst.getOperation())];
+    // Clock-only ports cannot change an eval result; like the cache path,
+    // keep them bound on every pass instead of polling them.
+    auto inst2 = ii->op;
+    for (unsigned i = 0; i < inst2.getNumOperands(); ++i)
+      if (i < ii->clockOnlyIn.size() && ii->clockOnlyIn[i])
+        os << indent << ii->member << "->" << ii->inPorts[i] << " = "
+           << nt.get(inst2.getOperand(i)) << ";\n";
+  }
+
+  std::string instName;
+  llvm::SmallVector<Value> outputs;
+  bool isMem = false;
+  if (auto fifo = dyn_cast<pyc::FifoOp>(op)) {
+    instName = nt.get(fifo.getInReady()) + "_inst";
+    outputs = {fifo.getInReady(), fifo.getOutValid(), fifo.getOutData()};
+  } else if (auto fifo = dyn_cast<pyc::AsyncFifoOp>(op)) {
+    instName = nt.get(fifo.getInReady()) + "_inst";
+    outputs = {fifo.getInReady(), fifo.getOutValid(), fifo.getOutData()};
+  } else if (auto mem = dyn_cast<pyc::AsyncMemNMOp>(op)) {
+    instName = asyncMemNMInstName.lookup(mem.getOperation());
+    outputs.assign(mem.getRdatas().begin(), mem.getRdatas().end());
+    isMem = true;
+  }
+  const std::string prefix = "_pyc_prim_" + std::to_string(k) + "_out_before";
+
+  auto emitBody = [&](llvm::StringRef body) {
+    if (ii) {
+      emitInstanceEvalWithCache(*ii, body, llvm::StringRef());
+      return;
+    }
+    emitPrimitiveOutputSnapshots(outputs, body, prefix);
+    os << body << instName << (isMem ? "->eval();\n" : ".eval();\n");
+    emitPrimitiveOutputWake(outputs, body, prefix);
+  };
+
+  if (allPlain) {
+    // One OR-reduction condition speculatively checks the dirty bit and
+    // every boundary snapshot; only a change updates snapshots and enters
+    // the body.
+    os << indent << "{\n";
+    os << indent << "  const std::uint64_t _pyc_prim_guard = (_pyc_comb_dirty.word("
+       << word << "u) & 0x" << llvm::utohexstr(bit) << "ull)";
+    for (auto [i, input] : boundary)
+      os << " | (" << snap(i) << " != " << nt.get(input) << ")";
+    os << ";\n";
+    os << indent << "  if (_pyc_prim_guard != 0) {\n";
+    os << indent << "    _pyc_comb_dirty.take(" << k << "u);\n";
+    for (auto [i, input] : boundary)
+      os << indent << "    " << snap(i) << " = " << nt.get(input) << ";\n";
+    emitBody(indent.str() + "    ");
+    os << indent << "  }\n";
+    os << indent << "}\n";
+    return;
+  }
+  os << indent << "{\n";
+  os << indent << "  bool _pyc_prim_inputs_changed = _pyc_comb_dirty.take(" << k
+     << "u);\n";
+  for (auto [i, input] : boundary) {
+    if (isPlainEmittedName(nt.get(input))) {
+      os << indent << "  _pyc_prim_inputs_changed |= (" << snap(i) << " != "
+         << nt.get(input) << ");\n";
+      os << indent << "  " << snap(i) << " = " << nt.get(input) << ";\n";
+      continue;
+    }
+    os << indent << "  if (" << snap(i) << " != " << nt.get(input) << ") {\n";
+    os << indent << "    " << snap(i) << " = " << nt.get(input) << ";\n";
+    os << indent << "    _pyc_prim_inputs_changed = true;\n";
+    os << indent << "  }\n";
+  }
+  os << indent << "  if (_pyc_prim_inputs_changed) {\n";
+  emitBody(indent.str() + "    ");
+  os << indent << "  }\n";
+  os << indent << "}\n";
 }
 
 LogicalResult CppFuncEmitter::emitInstanceHelpers() {
