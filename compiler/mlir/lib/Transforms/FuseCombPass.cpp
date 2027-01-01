@@ -199,7 +199,7 @@ static void latchPolledInputs(ArrayRef<Operation *> run) {
 // order topological; visiting groups from the far side keeps each one's
 // edges complete at its turn.
 static void splitRun(ArrayRef<Operation *> run, Operation *end,
-                     llvm::DenseSet<Operation *> &cuts) {
+                     llvm::DenseSet<Operation *> &cuts, unsigned tinyMerge) {
   if (run.size() < 2)
     return;
   latchPolledInputs(run);
@@ -263,15 +263,66 @@ static void splitRun(ArrayRef<Operation *> run, Operation *end,
   joinSole(true);
   joinSole(false);
 
-  llvm::SmallVector<std::pair<std::pair<size_t, unsigned>, unsigned>> order;
-  for (auto [i, op] : llvm::enumerate(run))
-    order.emplace_back(key(find(group[op])), i);
-  llvm::sort(order);
-  for (auto [i, entry] : llvm::enumerate(order)) {
-    Operation *op = run[entry.second];
-    op->moveBefore(end);
-    if (i == 0 || order[i - 1].first != entry.first)
-      cuts.insert(op);
+  llvm::SmallVector<unsigned> roots;
+  for (unsigned g = 0; g < n; ++g)
+    if (find(g) == g)
+      roots.push_back(g);
+  llvm::sort(roots, [&](unsigned a, unsigned b) { return key(a) < key(b); });
+  llvm::SmallVector<unsigned> rank(n, 0);
+  for (auto [i, g] : llvm::enumerate(roots))
+    rank[g] = i;
+  llvm::SmallVector<unsigned> size(n, 0);
+  for (Operation *op : run)
+    if (!isa<pyc::ConstantOp>(op))
+      ++size[find(group[op])];
+  // Groups reading the same set of other groups wake together, so single-op
+  // ones among them run as one block that wakes on the union of their sources.
+  if (tinyMerge) {
+    llvm::SmallVector<std::vector<unsigned>> preds(n);
+    llvm::DenseSet<std::pair<unsigned, unsigned>> seen;
+    for (auto [from, to] : edges)
+      if (unsigned a = find(from), b = find(to);
+          a != b && !sigs[a]->empty() && seen.insert({b, a}).second)
+        preds[b].push_back(a);
+    std::map<std::vector<unsigned>, unsigned> samePreds;
+    for (unsigned g : roots) {
+      auto &p = preds[g];
+      llvm::sort(p);
+      if (p.empty() || size[g] > tinyMerge)
+        continue;
+      auto [it, fresh] = samePreds.try_emplace(p, g);
+      if (!fresh)
+        parent[g] = it->second;
+    }
+    llvm::erase_if(roots, [&](unsigned g) { return find(g) != g; });
+  }
+  // Lay the groups out in key order as far as the group graph allows; a
+  // joined group takes the first position of its members.
+  llvm::DenseSet<std::pair<unsigned, unsigned>> seen;
+  llvm::SmallVector<llvm::SmallVector<unsigned, 4>> succs(n);
+  llvm::SmallVector<unsigned> indeg(n, 0);
+  for (auto [from, to] : edges)
+    if (unsigned a = find(from), b = find(to); a != b && seen.insert({a, b}).second) {
+      succs[a].push_back(b);
+      ++indeg[b];
+    }
+  using Ready = std::pair<unsigned, unsigned>;
+  std::priority_queue<Ready, std::vector<Ready>, std::greater<Ready>> ready;
+  for (unsigned g : roots)
+    if (indeg[g] == 0)
+      ready.emplace(rank[g], g);
+  llvm::SmallVector<llvm::SmallVector<Operation *, 8>> members(n);
+  for (Operation *op : run)
+    members[find(group[op])].push_back(op);
+  while (!ready.empty()) {
+    unsigned g = ready.top().second;
+    ready.pop();
+    cuts.insert(members[g].front());
+    for (Operation *op : members[g])
+      op->moveBefore(end);
+    for (unsigned s : succs[g])
+      if (--indeg[s] == 0)
+        ready.emplace(rank[s], s);
   }
 }
 
@@ -1747,7 +1798,7 @@ static llvm::DenseSet<Operation *> splitRuns(Block &block,
     else if (options.partition == FuseCombPartition::Essent)
       splitRunEssent(run, &op, cuts, options.essent, essentStatsFor);
     else
-      splitRun(run, &op, cuts);
+      splitRun(run, &op, cuts, options.tinyMerge);
     run.clear();
   }
   return cuts;
@@ -1766,6 +1817,7 @@ struct FuseCombPass : public PassWrapper<FuseCombPass, OperationPass<func::FuncO
     essentMaxCostOption = options.essent.maxCost;
     essentMaxWakeOption = options.essent.maxWake;
     partitionStatsOption = options.essent.stats;
+    tinyMergeOption = options.tinyMerge;
   }
 
   StringRef getArgument() const override { return "pyc-fuse-comb"; }
@@ -1803,6 +1855,12 @@ struct FuseCombPass : public PassWrapper<FuseCombPass, OperationPass<func::FuncO
                      "wake-set size to stderr"),
       llvm::cl::init(FuseCombEssentOptions{}.stats)};
 
+  Option<unsigned> tinyMergeOption{
+      *this, "merge-tiny-ops",
+     llvm::cl::desc("Join groups of at most this many ops that read the same "
+                     "set of other groups; 0 = off"),
+     llvm::cl::init(FuseCombOptions{}.tinyMerge)};
+
   void runOnOperation() override {
     func::FuncOp f = getOperation();
     FuseCombOptions options;
@@ -1826,6 +1884,7 @@ struct FuseCombPass : public PassWrapper<FuseCombPass, OperationPass<func::FuncO
     options.essent.maxCost = essentMaxCostOption;
     options.essent.maxWake = essentMaxWakeOption;
     options.essent.stats = partitionStatsOption;
+    options.tinyMerge = tinyMergeOption;
     if (options.partition == FuseCombPartition::Gsim &&
         options.gsim.maxSupernodeSize == 0) {
       f.emitError("pyc-fuse-comb max-supernode-size must be positive");
