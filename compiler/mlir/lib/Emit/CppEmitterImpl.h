@@ -79,6 +79,7 @@ void emitCombRunDispatch(llvm::ArrayRef<unsigned> combIndices,
 bool hasDirtyPolledBoundaryInput(pyc::CombOp comb);
 mlir::BlockArgument getPortArgument(mlir::Value input);
 bool isCombPolledInput(mlir::Value input);
+llvm::SmallVector<unsigned> polledCombInputs(pyc::CombOp comb);
 bool isPlainEmittedName(llvm::StringRef name);
 
 struct NameTable {
