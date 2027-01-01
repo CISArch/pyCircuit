@@ -348,7 +348,7 @@ echo "ok comb word dispatch behavior"
 # must hand it to the next pass so the pass limit aborts instead of a hang.
 word_wake="${word_dir}/self_wake"
 mkdir -p "${word_wake}"
-sed 's/case 6: _pyc_comb_dirty.take(6u); eval_comb_6(); break;/case 6: _pyc_comb_dirty.take(6u); eval_comb_6(); _pyc_comb_dirty.mark(6u); break;/' \
+sed 's/s->_pyc_comb_dirty.take(6u); s->eval_comb_6(); }/s->_pyc_comb_dirty.take(6u); s->eval_comb_6(); s->_pyc_comb_dirty.mark(6u); }/' \
   "${word_fixed}/comb_word_dispatch.cpp" > "${word_wake}/comb_word_dispatch.cpp"
 test "$(grep -c '_pyc_comb_dirty.mark(6u)' "${word_wake}/comb_word_dispatch.cpp")" -eq 1
 "${CXX}" -std=c++17 -O0 -DFIXED_POINT=1 \
@@ -378,7 +378,7 @@ test "$(grep -c '_pyc_comb_dirty.word(1u) & 0xFFFFFull' "${word_cpp}")" -eq 2
 # Three runs in the top module and one in the child, whose out comb is now
 # dispatched from its dirty bit as well.
 test "$(grep -c 'if (!_pyc_comb_dirty.wordClean(' "${word_cpp}")" -eq 4
-test "$(grep -c 'switch (__builtin_ctzll(_pyc_bits))' "${word_cpp}")" -eq 4
+test "$(grep -c '_pyc_run\[__builtin_ctzll(_pyc_bits)\](this)' "${word_cpp}")" -eq 4
 test "$(grep -c '& _pyc_rest' "${word_cpp}")" -eq 8
 test "$(grep -c 'if (PYC_UNLIKELY(_pyc_comb_dirty.test(1u)))' "${word_cpp}")" -eq 1
 # The constructor marks the comb range and the primitive range (the child
@@ -403,7 +403,7 @@ printf '%s\n' "${word_pass}" | sed -n '5p' | grep -q '^    for (unsigned _pyc_it
 # Three constants are rebuilt once per pass and nothing else in the pass
 # reads a constant: the instance's constant input is not polled.
 test "$(printf '%s\n' "${word_pass}" | grep -c 'pyc_constant_')" -eq 3
-test "$(printf '%s\n' "${word_pass}" | grep -c '_pyc_comb_dirty.take([0-9]*u); eval_comb_')" -eq 83
+test "$(printf '%s\n' "${word_pass}" | grep -o '_pyc_comb_dirty.take([0-9]*u); s->eval_comb_' | wc -l)" -eq 83
 test "$(printf '%s\n' "${word_pass}" | grep -c '^      _pyc_comb_dirty.take([0-9]*u);$')" -eq 2
 # The inline instance: one guarded call in the scan, its body in
 # eval_prim_84() with no input snapshot (its only non-driven input is a

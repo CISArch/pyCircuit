@@ -124,16 +124,17 @@ bool isDirtyDrivenInput(Value input) {
 
 // Dispatch one run of guarded combs that share a dirty word (member indices
 // increasing along the emitted order): skip a clean word with one probe,
-// otherwise take the run's lowest set member bit until none is left. Bits at
-// or below the dispatched one are dropped for this visit, so each member runs
-// at most once per pass, exactly like one test per comb.
+// otherwise dispatch one snapshot of the run's dirty bits after another, each
+// from its lowest set member bit up. Bits at or below the lowest dispatched
+// one are left for the next pass, so a member runs once per pass unless it
+// is re-marked after it ran.
 // The dispatcher takes the member's dirty bit before calling it. A member
 // listed in `primIndices` is an inline eval primitive and calls
 // eval_prim_<k>() instead of eval_comb_<k>().
 void emitCombRunDispatch(llvm::ArrayRef<unsigned> combIndices,
-                                 llvm::StringRef indent,
-                                 llvm::raw_ostream &os,
-                                 llvm::ArrayRef<unsigned> primIndices) {
+                         llvm::StringRef structName, llvm::StringRef indent,
+                         llvm::raw_ostream &os,
+                         llvm::ArrayRef<unsigned> primIndices) {
   const unsigned word = combIndices.front() / 64;
   std::uint64_t mask = 0;
   for (unsigned index : combIndices)
@@ -141,20 +142,31 @@ void emitCombRunDispatch(llvm::ArrayRef<unsigned> combIndices,
   const std::string bits = "(_pyc_comb_dirty.word(" + std::to_string(word) +
                            "u) & 0x" + llvm::utohexstr(mask) + "ull) & _pyc_rest";
   os << indent << "if (!_pyc_comb_dirty.wordClean(" << word << "u)) {\n";
+  // One entry per dirty bit: the member's dispatch, or null for a bit outside
+  // the run. An indirect call needs no range check, unlike a switch.
+  llvm::SmallVector<std::string, 64> entries(64, "nullptr");
+  for (unsigned index : combIndices) {
+    const bool isPrim = llvm::is_contained(primIndices, index);
+    entries[index % 64] = "[](" + structName.str() +
+                        " *s) { s->_pyc_comb_dirty.take(" +
+                        std::to_string(index) + "u); s->" +
+                        (isPrim ? "eval_prim_" : "eval_comb_") +
+                        std::to_string(index) + "(); }";
+  }
+  os << indent << "  static void (*const _pyc_run[64])(" << structName
+     << " *) = {";
+  llvm::interleaveComma(entries, os);
+  os << "};\n";
   os << indent << "  std::uint64_t _pyc_rest = ~0ull;\n";
   os << indent << "  for (std::uint64_t _pyc_bits = " << bits
      << "; _pyc_bits != 0;\n";
   os << indent << "       _pyc_bits = " << bits << ") {\n";
   os << indent
      << "    _pyc_rest = ~((std::uint64_t{2} << __builtin_ctzll(_pyc_bits)) - 1);\n";
-  os << indent << "    switch (__builtin_ctzll(_pyc_bits)) {\n";
-  for (unsigned index : combIndices) {
-    const bool isPrim = llvm::is_contained(primIndices, index);
-    os << indent << "    case " << index % 64 << ": _pyc_comb_dirty.take(" << index
-       << "u); " << (isPrim ? "eval_prim_" : "eval_comb_") << index
-       << "(); break;\n";
-  }
-  os << indent << "    }\n";
+  os << indent << "    do {\n";
+  os << indent << "      _pyc_run[__builtin_ctzll(_pyc_bits)](this);\n";
+  os << indent << "      _pyc_bits &= _pyc_bits - 1;\n";
+  os << indent << "    } while (_pyc_bits != 0);\n";
   os << indent << "  }\n";
   os << indent << "}\n";
 }
