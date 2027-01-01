@@ -10,29 +10,25 @@
 # Now the child keeps _pyc_out_dirty[words]: one bit per output port, set by
 # a guarded store when the port's value actually changes. The parent's
 # instance helper copies and clears the bitmap and visits only the set bits.
-# When the invalidation is state-only (no input differs from the child's last
-# eval()) the parent calls the child's eval_state_only(), which is eval()
-# minus the port-only polled combs (the relay).
+# The child's eval() compares its input ports once at entry, so the forced
+# re-entry after a clock edge runs a port relay only when the port changed.
 #
 # Gate:
-#  1. the fixture reaches the protocol (child: bitmap + eval_state_only;
-#     parent: packed cache, state-only branch, bitmap sweep spanning 2 words);
-#  2. eval_state_only() is eval() minus the relay line, byte for byte (the
-#     ESSENT dispatch and the publishes are shared), and eval() keeps it.
-#     Soundness of skipping the relay: the parent only takes the state-only
-#     path when no packed input differs, and every port the relay compares is
-#     a packed input (argumentIsClockOnly() is false for any argument a comb
-#     reads), so the relay would copy equal values and wake nothing;
+#  1. the fixture reaches the protocol (child: bitmap; parent: packed cache,
+#     bitmap sweep spanning 2 words);
+#  2. the child's relay is dispatched from its dirty bit, which only the
+#     entry scan of the input ports sets, and no second entry point or
+#     per-comb input snapshot is emitted;
 #  3. the nested case: the child is a parent too (it has a stateful
-#     grandchild), so its eval_state_only() must still run its own instance
-#     helper, which is itself on the protocol;
+#     grandchild), so its eval() must still run its own instance helper,
+#     which is itself on the protocol;
 #  4. the driven model is semantically right after every eval() (software
 #     model of the registers), on both clock edges, through reset release;
 #  5. the run is identical with -DPYC_DISABLE_INSTANCE_EVAL_CACHE, i.e. the
 #     protocol changes no observable behaviour;
 #  6. a parallel parent (--cpp-parallel-instances, which needs two sibling
-#     instances) stays off the protocol -- wake-deferring helpers, no state-
-#     only call, no bitmap sweep, no tag -- and runs like the serial emission.
+#     instances) stays off the protocol -- wake-deferring helpers, no bitmap
+#     sweep -- and runs like the serial emission.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
@@ -82,19 +78,15 @@ def fn_body(body, name):
 child = struct_body("BChild")
 top = struct_body("BTop")
 
-# 1. the child is a boundary child: a 2-word bitmap (74 outputs) and eval_state_only().
+# 1. the child is a boundary child: a 2-word bitmap (74 outputs).
 m = re.search(r"^  std::array<std::uint64_t, (\d+)> _pyc_out_dirty\{\};", child, re.M)
 assert m and m.group(1) == "2", f"child bitmap must span 2 words, got {m.group(1) if m else None}"
-assert re.search(r"^  void eval_state_only\(\)(?: \{|;)", child, re.M), "child must define eval_state_only()"
 
 # Every child output store is guarded and sets its own bit; none is bare.
 bare = re.findall(r"^    (q\d+|konst|relay|grand) = pyc_\w+;\n", child, re.M)
 assert not bare, f"unguarded child output stores: {bare[:5]}"
 guarded = re.findall(r"^    if \((\w+) != (\w+)\) \{ \1 = \2; _pyc_out_dirty\[(\d)\] \|= 0x([0-9a-f]+)ull; \}\n", child, re.M)
-# Two copies: eval() and eval_state_only() each publish (and set bits).
-assert len(guarded) == 2 * 74, f"expected 74 guarded output stores x 2 methods, got {len(guarded)}"
-assert guarded[:74] == guarded[74:], "eval() and eval_state_only() must publish identically"
-guarded = guarded[:74]
+assert len(guarded) == 74, f"expected 74 guarded output stores, got {len(guarded)}"
 # Bit index follows the port's position in the result list: q0 -> word 0 bit 0,
 # q64 -> word 1 bit 0, relay (port 72) -> word 1 bit 8, grand (port 73) -> bit 9.
 by_port = {g[0]: (int(g[2]), int(g[3], 16)) for g in guarded}
@@ -105,52 +97,43 @@ assert by_port["konst"] == (1, 0x80), by_port["konst"]
 assert by_port["relay"] == (1, 0x100), by_port["relay"]
 assert by_port["grand"] == (1, 0x200), by_port["grand"]
 
-# 2. eval_state_only() is exactly eval() minus the relay line: not "similar",
-# byte-identical. The ESSENT dispatch (polling loops, publish) must be shared,
-# or a register commit could leave an output stale.
+# 2. the relay is an identity comb on an input port: eval() compares the port
+# once at entry and marks the combs that read it, and the dispatcher runs the
+# relay from its dirty bit. No input snapshot and no second entry point.
 ev = fn_body(child, "eval")
-es = fn_body(child, "eval_state_only")
-assert ev is not None and es is not None, "child must define eval() and eval_state_only()"
-# The relay is an identity comb: the dispatcher takes its dirty bit and runs
-# the body (its publishes are the change detector).
-relay = "    (void)_pyc_comb_dirty.take(0u);\n    eval_comb_0();\n"
-assert ev.count(relay) == 1, "eval() must run the relay exactly once"
-assert relay not in es, "eval_state_only() must skip the relay"
-assert es.strip(), "eval_state_only() must still run the dispatch"
-assert ev.replace(relay, "", 1) == es, "eval_state_only() must be eval() minus the relay, byte for byte"
+assert ev is not None, "child must define eval()"
+scan = re.search(r"^    if \(d != (_pyc_port_in_\d+)\) \{\n      \1 = d;\n      _pyc_comb_dirty\.markWordUnchecked\(0u, (0x[0-9a-f]+ull)\);\n    \}\n", ev, re.M)
+assert scan, "eval() must compare the input port once and mark its readers"
+assert "eval_comb_0();" in ev and "_pyc_comb_dirty.take(0u); eval_comb_0();" in ev, "the relay must be dispatched from its dirty bit"
+assert "eval_state_only" not in text, "no eval_state_only() is emitted any more"
+assert not re.search(r"_pyc_comb_\d+_input_\d+", text), "no per-comb input snapshot"
 
-# 2b. the nested case: the child is a parent too. Its eval_state_only() must
-# still run its own instance helper, and that helper is itself on the protocol
-# (the grandchild is a stateful callee, so a boundary child).
+# 2b. the nested case: the child is a parent too. Its eval() must still run
+# its own instance helper, and that helper is itself on the protocol (the
+# grandchild is a stateful callee, so a boundary child).
 grand = struct_body("BGrand")
 assert re.search(r"^  std::array<std::uint64_t, 1> _pyc_out_dirty\{\};", grand, re.M), "grandchild must be a boundary child"
-assert re.search(r"^  void eval_state_only\(\)(?: \{|;)", grand, re.M), "grandchild must define eval_state_only()"
 nested = fn_body(child, "eval_instance_cached_0")
 assert nested is not None, "child must have an instance helper for the grandchild"
-assert "u_grand__inst_eval_cache_state_only" in nested, "nested helper must compute the state-only case"
-assert "u_grand__inst->eval_state_only();" in nested, "nested helper must call eval_state_only()"
-assert "u_grand__inst->eval();" in nested, "nested helper must still call eval()"
+assert "u_grand__inst->eval();" in nested, "nested helper must call eval()"
 assert "std::uint64_t _pyc_out_dirty[1];" in nested, "nested helper must sweep through the bitmap"
-assert es.count("eval_instance_cached_0();") == 1 and ev.count("eval_instance_cached_0();") == 1, \
-    "eval_state_only() must run the nested instance helper exactly like eval()"
-# The child's tick_commit() tags the grandchild the same way the top tags the child.
+assert ev.count("eval_instance_cached_0();") == 1, "eval() must run the nested instance helper exactly once"
+# The child's tick_commit() invalidates the grandchild the same way the top
+# invalidates the child.
 tcc = fn_body(child, "tick_commit")
-assert tcc is not None and "u_grand__inst_eval_cache_state_dirty = true;" in tcc, \
-    "child's tick_commit() must tag the grandchild's invalidation"
+assert tcc is not None and "u_grand__inst_eval_cache_valid = false;" in tcc, \
+    "child's tick_commit() must invalidate the grandchild's cache"
 # The grandchild has clock-only operands (p0..p11 unread, clk): those are left
-# out of its packed input words, and it is never on the state-only path with a
-# changed input, so the relay it does not have is not missed. Only rst and d
-# are packed, in that order.
+# out of its packed input words. Only rst and d are packed, in that order.
 packed = re.findall(r"appendPackedWireWords\(_pyc_inputs, _pyc_inputs_off, (\w+)\)", nested)
 assert packed == ["rst", "d"], f"grandchild's packed inputs must be exactly rst, d: {packed}"
 
-# 3. the parent uses the protocol: packed cache, state-only branch, bitmap sweep.
+# 3. the parent uses the protocol: packed cache and bitmap sweep.
 helper = fn_body(top, "eval_instance_cached_0")
 assert helper is not None, "parent must have the instance helper"
 assert "_eval_cache_words != _pyc_inputs" in helper, "parent must use the packed input cache"
-assert "u_child__inst_eval_cache_state_only" in helper, "parent must compute the state-only case"
-assert "u_child__inst->eval_state_only();" in helper, "parent must call eval_state_only() on the state-only path"
-assert "u_child__inst->eval();" in helper, "parent must still call eval() otherwise"
+assert "u_child__inst->eval();" in helper, "parent must re-enter the child through eval()"
+assert "eval_state_only" not in helper, "parent must not call eval_state_only()"
 sweep = helper[helper.index("std::uint64_t _pyc_out_dirty[2];"):]
 for w in (0, 1):
     assert f"_pyc_out_dirty[{w}] = u_child__inst->_pyc_out_dirty[{w}];" in sweep, f"word {w} not read"
@@ -169,9 +152,9 @@ assert "pyc_instance_" in case0 and " != u_child__inst->q64" in case0, \
 case9 = w1[w1.index("case 9: {"):w1.index("} break;", w1.index("case 9: {"))]
 assert "pyc_instance_" in case9 and " != u_child__inst->grand" in case9, \
     "word 1 bit 9 must be port grand (the nested instance's output)"
-# The forced invalidation raises the state-dirty flag the helper consumes.
+# The forced invalidation drops the cache, so the helper re-enters the child.
 tc = fn_body(top, "tick_commit")
-assert tc is not None and "u_child__inst_eval_cache_state_dirty = true;" in tc, "tick_commit() must tag the invalidation"
+assert tc is not None and "u_child__inst_eval_cache_valid = false;" in tc, "tick_commit() must invalidate the child's cache"
 print("emit checks passed")
 PY
 
@@ -208,8 +191,7 @@ fi
 
 # 6. the parallel parent. With two sibling instances the emitter applies
 # --cpp-parallel-instances: the helper takes the wake-deferring signature and
-# is not on the protocol (no state-only call, no bitmap sweep, and
-# tick_commit() leaves the tag alone). Its run must match the serial emission
+# is not on the protocol (no bitmap sweep). Its run must match the serial emission
 # of the same two-instance design. Both return the sibling's konst as a 75th
 # port, so the driver is compiled with -DPYC_TWO_INSTANCES.
 GEN="${ROOT}/compiler/mlir/test/Inputs/gen_instance_boundary_bitmap.py"
@@ -230,8 +212,6 @@ top = m.group(1)
 assert len(re.findall(r"^  inline bool eval_instance_cached_\d+\(std::uint64_t \*_pyc_wake\) \{", top, re.M)) == 2, \
     "a parallel parent's helpers must take the wake buffer"
 for line in top.splitlines():
-    assert "_eval_cache_state_dirty = true;" not in line, "a parallel parent must not set the state-only tag"
-    assert "->eval_state_only();" not in line, "a parallel parent must not call eval_state_only()"
     assert "std::uint64_t _pyc_out_dirty[" not in line, "a parallel parent must not sweep the bitmap"
 print("parallel emit checks passed")
 PY

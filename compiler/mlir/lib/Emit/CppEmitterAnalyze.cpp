@@ -562,14 +562,13 @@ LogicalResult CppFuncEmitter::analyzeEvalGateAndInstances() {
       instHasSequentialCallee.push_back(functionHasSequentialState(ii.callee, mod, seqMemo));
     }
     // Parent side of the boundary protocol: a stateful generated callee emits
-    // the output bitmap and eval_state_only() (see isBoundaryChild).
+    // the output bitmap (see isBoundaryChild).
     for (const auto &ii : instInfos)
       instBoundary.push_back(!ii.ext && functionHasSequentialState(ii.callee, mod, seqMemo));
   }
 
   // Child side, only for an instantiated module (the top module has no parent
-  // to read its bitmap): the child marks the outputs it changed and offers
-  // eval_state_only(), which leaves out the input-port relay.
+  // to read its bitmap): the child marks the outputs it changed.
   llvm::DenseMap<Operation *, SeqStateKind> boundarySeqMemo{};
   isBoundaryChild = isInstantiatedModule(mod, f) &&
                     functionHasSequentialState(f, mod, boundarySeqMemo);

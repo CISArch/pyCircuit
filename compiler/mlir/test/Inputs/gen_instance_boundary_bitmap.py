@@ -6,17 +6,17 @@ protocol takes every path it owns:
 
   * the child has sequential state, so the parent's tick_commit() force-
     invalidates it after every clock edge;
-  * it has a port-only polled comb (the input relay), which eval_state_only()
-    must skip;
+  * it has a port relay, which runs from the dirty bit the eval() entry scan
+    of the input ports sets;
   * it has combinational outputs that READ A REGISTER (qN = r ^ N), which is
-    why the state-only re-entry must still run the child's dispatch instead of
+    why the forced re-entry must still run the child's dispatch instead of
     only re-publishing outputs;
   * it has more than 64 outputs, so the bitmap spans two words;
   * it has a constant output and a pure relay output;
   * the parent feeds it 12+ operands so the packed input cache is selected;
   * it has a stateful child of its own (@BGrand), so it is a boundary child
-    *and* a parent: its eval_state_only() must still run its own instance
-    helper (Rocket's IBuf has exactly this shape).
+    *and* a parent: its eval() must still run its own instance helper
+    (Rocket's IBuf has exactly this shape).
 
 With --second-instance the parent instantiates @BChild twice and returns the
 second instance's konst as one extra port. Two sibling instances are what lets

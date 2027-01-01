@@ -208,7 +208,6 @@ bool hasDirtyPolledBoundaryInput(pyc::CombOp comb) {
   return llvm::any_of(comb.getInputs(), isCombPolledInput);
 }
 
-
 // Branchless polls may only assign a plain emitted name (a Wire member or a
 // local); dereferences, calls and other side-effecting lvalues stay guarded.
 bool isPlainEmittedName(llvm::StringRef name) {
@@ -252,18 +251,6 @@ llvm::SmallVector<unsigned> polledCombInputs(pyc::CombOp comb) {
     if (isCombPolledInput(input))
       polled.push_back(inputIndex);
   return polled;
-}
-
-// A polled comb whose inputs are all module ports or constants: its result
-// cannot change between the dispatches of one eval().
-bool isPortOnlyPolledComb(pyc::CombOp comb) {
-  return comb && hasDirtyPolledBoundaryInput(comb) &&
-         llvm::all_of(comb.getInputs(), [](Value input) {
-           if (isa<BlockArgument>(input))
-             return true;
-           Operation *def = input.getDefiningOp();
-           return def && isa<pyc::ConstantOp, arith::ConstantOp>(def);
-         });
 }
 
 // Emit a call to eval_comb_<idx> guarded by the dirty bit and its boundary

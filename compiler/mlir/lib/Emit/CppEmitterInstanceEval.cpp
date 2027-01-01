@@ -406,23 +406,7 @@ LogicalResult CppFuncEmitter::emitInstanceHelpers() {
            << nt.get(inst.getOperand(i)) << ";\n";
       }
     };
-    // A state-only re-entry: the cache is invalid, no input differs and the
-    // snapshot was taken at least once.
-    auto emitBoundaryCacheFlags = [&]() {
-      std::string inputsChanged = ii.member + "_eval_cache_inputs_changed";
-      os << "    const bool " << inputsChanged << " = (" << ii.member
-         << "_eval_cache_words != _pyc_inputs);\n";
-      os << "    // First-ever call has no meaningful snapshot: `was_valid` gates that.\n";
-      os << "    const bool " << ii.member << "_eval_cache_state_only = " << changedFlag
-         << " && !" << inputsChanged << " && " << ii.member << "_eval_cache_state_dirty && "
-         << ii.member << "_eval_cache_was_valid;\n";
-      os << "    " << changedFlag << " = " << changedFlag << " || " << inputsChanged << ";\n";
-    };
     if (usePackedCache) {
-      // With the boundary protocol, "cache invalid" and "inputs changed" are
-      // separate, so a state-only re-entry can call eval_state_only().
-      const bool boundaryInst =
-          instBoundary[instIndex.lookup(ii.op)] && !parallelInstances;
       os << "    std::array<std::uint64_t, " << instancePackedCacheWordCount(ii) << "> _pyc_inputs{};\n";
       os << "    std::size_t _pyc_inputs_off = 0;\n";
       for (unsigned i = 0; i < inst.getNumOperands(); ++i) {
@@ -431,34 +415,20 @@ LogicalResult CppFuncEmitter::emitInstanceHelpers() {
         std::string inValue = nt.get(inst.getOperand(i));
         os << "    pyc::cpp::appendPackedWireWords(_pyc_inputs, _pyc_inputs_off, " << inValue << ");\n";
       }
-      if (boundaryInst)
-        emitBoundaryCacheFlags();
-      else
-        os << "    if (!" << changedFlag << " && (" << ii.member << "_eval_cache_words != _pyc_inputs)) " << changedFlag
-           << " = true;\n";
+      os << "    if (!" << changedFlag << " && (" << ii.member << "_eval_cache_words != _pyc_inputs)) " << changedFlag
+         << " = true;\n";
       os << "    if (" << changedFlag << ") {\n";
       for (unsigned i = 0; i < inst.getNumOperands(); ++i) {
         std::string inValue = nt.get(inst.getOperand(i));
         os << "      " << ii.member << "->" << ii.inPorts[i] << " = " << inValue << ";\n";
       }
-      if (boundaryInst)
-        os << "      if (" << ii.member << "_eval_cache_state_only) {\n"
-           << "        " << ii.member << "->eval_state_only();\n"
-           << "      } else {\n"
-           << "        " << ii.member << "->eval();\n"
-           << "      }\n";
-      else
-        os << "      " << ii.member << "->eval();\n";
+      os << "      " << ii.member << "->eval();\n";
       os << "      " << ii.member << "_eval_cache_words = _pyc_inputs;\n";
       os << "    } else {\n";
       emitClockOnlyAssigns("      ");
       os << "    }\n";
       os << "    _pyc_inst_changed = " << changedFlag << ";\n";
       os << "    " << ii.member << "_eval_cache_valid = true;\n";
-      if (boundaryInst) {
-        os << "    " << ii.member << "_eval_cache_was_valid = true;\n";
-        os << "    " << ii.member << "_eval_cache_state_dirty = false;\n";
-      }
       os << "    #endif\n";
     } else {
       os << "    #ifndef PYC_DISABLE_VERSIONED_INPUT_CACHE\n";

@@ -117,10 +117,10 @@ int main() {
   //   clk=0, tick_sample, tick_commit, eval         (falling edge)
   //
   // Stimulus: d changes on most cycles, but every 8th cycle holds the previous
-  // value for 3 cycles, and the pads toggle slowly. The state-only path (a
-  // clock edge with no input change) is taken after every edge; holding d
-  // additionally makes the *first* eval() of a cycle a cache hit, so the only
-  // work in that cycle is the state-only re-entry.
+  // value for 3 cycles, and the pads toggle slowly. A clock edge with no
+  // input change is taken after every edge; holding d additionally makes the
+  // *first* eval() of a cycle a cache hit, so the only work in that cycle is
+  // the forced re-entry of the child.
   for (unsigned i = 0; i < kCycles; ++i) {
     const bool rst = i < 3;
     const bool hold = (i / 8u) % 3u == 2u && (i % 8u) < 3u;
@@ -135,19 +135,16 @@ int main() {
     dut.eval();
     readOutputs(dut);
     check(i, "pre-rise", r, d);
-    // The forced invalidation is tagged as state-only by tick_commit() (the
-    // emit checks assert the tag) and consumed by the eval() that closes step().
+    // The forced invalidation of the child's cache (the emit checks assert
+    // it) is consumed by the eval() that closes step().
     r = rst ? 0u : d;  // the rising edge sampled d (reset forces 0)
     dut.step();
-    PYC_TAG("CONSUMED-RISE", dut.u_child__inst_eval_cache_state_dirty, false);
-    PYC_TAG("CONSUMED-RISE-GRAND", dut.u_child__inst->u_grand__inst_eval_cache_state_dirty, false);
     readOutputs(dut);
     check(i, "post-rise", r, d);
     accumulate(1u);
 
     dut.clk = pyc::cpp::Wire<1>(0);
     dut.step();
-    PYC_TAG("CONSUMED-FALL", dut.u_child__inst_eval_cache_state_dirty, false);
     readOutputs(dut);
     check(i, "post-fall", r, d);
     accumulate(3u);

@@ -79,7 +79,6 @@ void emitCombRunDispatch(llvm::ArrayRef<unsigned> combIndices,
 bool hasDirtyPolledBoundaryInput(pyc::CombOp comb);
 mlir::BlockArgument getPortArgument(mlir::Value input);
 bool isCombPolledInput(mlir::Value input);
-bool isPortOnlyPolledComb(pyc::CombOp comb);
 llvm::SmallVector<unsigned> polledCombInputs(pyc::CombOp comb);
 bool isPlainEmittedName(llvm::StringRef name);
 
@@ -376,8 +375,6 @@ private:
   // Boundary protocol between a parent and an instantiated stateful child.
   bool isBoundaryChild = false;
   unsigned outDirtyWords = 0;
-  llvm::DenseSet<mlir::Operation *> portOnlyCombs;
-  bool skipPortRelay = false;
   bool parallelInstances = false;
   unsigned parallelThreads = 0;
   unsigned wakeWords = 0;

@@ -207,11 +207,6 @@ static void insertInlinePrims(llvm::SmallVector<Operation *> &ordered,
 }
 
 LogicalResult CppFuncEmitter::emitCombMethods() {
-  // Port relays that eval_state_only() leaves out (see emitEvalNode).
-  if (isBoundaryChild)
-    for (Operation &op : top)
-      if (auto comb = dyn_cast<pyc::CombOp>(op); isPortOnlyPolledComb(comb))
-        portOnlyCombs.insert(comb.getOperation());
   // Emit fused comb helpers. Indices match body order (same as placement).
   for (auto [i, comb] : llvm::enumerate(combs)) {
     if (failed(emitCombMethod(comb, os, nt, static_cast<unsigned>(i), opts,
