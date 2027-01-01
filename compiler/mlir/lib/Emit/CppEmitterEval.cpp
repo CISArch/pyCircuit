@@ -129,6 +129,9 @@ LogicalResult CppFuncEmitter::emitEval() {
             pyc::LshrOp,
             pyc::AshrOp,
             arith::SelectOp>(*op)) {
+      if (isa<arith::ConstantOp, pyc::ConstantOp>(*op))
+        // A default member initialiser: never assigned in eval code.
+        return success();
       if (failed(emitCombAssign(*op, os, nt, /*ps=*/nullptr, &delayLoopLines)))
         return failure();
       return success();
@@ -295,7 +298,10 @@ LogicalResult CppFuncEmitter::emitEval() {
           return failure();
     }
   } else {
-    // Primitives are inline in eval_comb_pass() on this path.
+    // Primitives are inline in eval_comb_pass() on this path. Port-only
+    // polled combs cannot change between the dispatches of one eval(), so
+    // they run once here, before the first pass (which skips them, as does
+    // every SCC part).
     os << "    eval_comb_pass();\n";
   }
 

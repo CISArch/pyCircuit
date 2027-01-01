@@ -387,23 +387,24 @@ test "$(grep -c 'if (PYC_UNLIKELY(_pyc_comb_dirty.test(1u)))' "${word_cpp}")" -e
 word_ctor="$(sed -n '/^  comb_word_dispatch() {$/,/^  }$/p' "${word_cpp}")"
 test "$(printf '%s\n' "${word_ctor}" | grep -c '_pyc_comb_dirty.mark(_pyc_id)')" -eq 2
 grep -q 'for (unsigned _pyc_id = 84u; _pyc_id < 85u; ++_pyc_id)' "${word_cpp}"
-# eval() compares each input port with its snapshot once and marks the combs
-# that read it (a -> a1, p -> x0, q -> y0, and the child's i); no comb keeps
-# an input snapshot.
-test "$(grep -c 'if ([a-z] != _pyc_port_in_[0-9]*) {$' "${word_cpp}")" -eq 4
-grep -q 'markWordUnchecked(0u, 0x2ull);' "${word_cpp}"
-grep -q 'markWordUnchecked(0u, 0x10ull);' "${word_cpp}"
-grep -q 'markWordUnchecked(0u, 0x20ull);' "${word_cpp}"
-test "$(grep -c '_pyc_comb_[0-9]*_input_[0-9]*' "${word_cpp}")" -eq 0
-# eval_comb_pass() assigns the three constants once ahead of the passes; the
-# run members and the singletons take their dirty bit in the dispatcher.
+# eval() hoists the port-only partitions x0/y0 ahead of the fixpoint loop
+# (oncePerEval: their inputs are module ports, so no dispatch can change
+# them); the run members and the singleton take their dirty bit in the
+# dispatcher, and only the polled comb a1 polls its inputs in the guarded
+# call. The three constants are default member initialisers (see the
+# struct declaration), so nothing in the pass assigns them.
+# The child's out comb is an identity comb (it only yields its ports): its
+# result publishes are the change detector, so it takes the dirty bit without
+# polling.
 word_pass="$(sed -n '/^  inline void eval_comb_pass() {$/,/^  }$/p' "${word_cpp}")"
-test "$(printf '%s\n' "${word_pass}" | sed -n '2,4p' | grep -c 'pyc_constant_[0-9]* = pyc::cpp::Wire<')" -eq 3
+printf '%s\n' "${word_pass}" | sed -n '2p' | grep -q '^    // Eval-invariant work: port-only partitions\.$'
+test "$(printf '%s\n' "${word_pass}" | sed -n '3,4p' | grep -c '^    eval_comb_[0-9]*();$')" -eq 2
 printf '%s\n' "${word_pass}" | sed -n '5p' | grep -q '^    for (unsigned _pyc_iter = 0; ; ++_pyc_iter) {$'
-# Three constants are rebuilt once per pass and nothing else in the pass
-# reads a constant: the instance's constant input is not polled.
-test "$(printf '%s\n' "${word_pass}" | grep -c 'pyc_constant_')" -eq 3
-test "$(printf '%s\n' "${word_pass}" | grep -c '_pyc_comb_dirty.take([0-9]*u); eval_comb_')" -eq 83
+# Constants: one default member initialiser each, no bare `{}` declaration.
+# Four in the file: three in the top module and one in the child.
+test "$(grep -c '^  pyc::cpp::Wire<[0-9]*> pyc_constant_[0-9]* = pyc::cpp::Wire<[0-9]*>({' "${word_cpp}")" -eq 4
+test "$(grep -c '^  pyc::cpp::Wire<[0-9]*> pyc_constant_[0-9]*{};' "${word_cpp}")" -eq 0
+test "$(printf '%s\n' "${word_pass}" | grep -c '_pyc_comb_dirty.take([0-9]*u); eval_comb_')" -eq 80
 test "$(printf '%s\n' "${word_pass}" | grep -c '^      _pyc_comb_dirty.take([0-9]*u);$')" -eq 2
 # The inline instance: one guarded call in the scan, its body in
 # eval_prim_84() with no input snapshot (its only non-driven input is a

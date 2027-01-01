@@ -342,15 +342,18 @@ LogicalResult CppFuncEmitter::emitEvalCombPass() {
       ordered.push_back(&op);
     }
   }
-  // Constants and delay taps keep their value for the whole call, so they
-  // are assigned once ahead of the passes.
+  // Delay taps keep their value for the whole call, so they are read once
+  // ahead of the passes. (Constants are default member initialisers.)
   for (Operation *op : ordered)
-    if (isa<arith::ConstantOp, pyc::ConstantOp, pyc::DelayTapOp>(*op))
+    if (isa<pyc::DelayTapOp>(*op))
       if (failed(emitCombAssign(*op, os, nt, /*ps=*/nullptr, &delayLoopLines)))
         return failure();
   // A pass may wake a comb or primitive that already ran (block order, or
   // a primitive feeding an earlier consumer), so one pass can leave the
   // design stale; repeat until every wake has been consumed.
+  // Polled combs whose inputs are all module ports or constants are
+  // invariant across the dispatches of one eval(): eval() runs them once
+  // at its entry and every dispatch here leaves them out.
   os << "    for (unsigned _pyc_iter = 0; ; ++_pyc_iter) {\n";
 
   // Word-probing run dispatch. A "run member" is an op that runs from its
@@ -484,9 +487,15 @@ LogicalResult CppFuncEmitter::emitEvalCombPass() {
             pyc::AshrOp,
             arith::SelectOp>(*op)) {
       // Plain wire computation must run every pass: it feeds outputs, polled
-      // combs, and downstream combs regardless of dirty state, so it must
-      // never sit inside a wordClean guard group.
-      if (isa<arith::ConstantOp, pyc::ConstantOp, pyc::DelayTapOp>(*op)) {
+      // combs, and downstream combs regardless of dirty state. It is never
+      // part of a dispatch run, so it is already outside every guard.
+      if (isa<arith::ConstantOp, pyc::ConstantOp>(*op)) {
+        // A default member initialiser: never assigned in eval code.
+        ++opIdx;
+        continue;
+      }
+      if (isa<pyc::DelayTapOp>(*op)) {
+        // Read once before the fixpoint loop (see above).
         ++opIdx;
         continue;
       }

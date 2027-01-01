@@ -49,6 +49,7 @@ LogicalResult CppFuncEmitter::emitHeaderAndPorts() {
   struct Decl {
     std::string name;
     Type ty;
+    std::string init;  // non-empty only for top-level constants
   };
   std::vector<Decl> decls;
   decls.reserve(256);
@@ -56,7 +57,22 @@ LogicalResult CppFuncEmitter::emitHeaderAndPorts() {
     for (Value r : op->getResults()) {
       if (getValueCppStorage(r) != CppStorageKind::Struct)
         continue;
-      decls.push_back(Decl{nt.get(r), r.getType()});
+    std::string init;
+    // A top-level constant never changes, so it is initialised here, once,
+    // at construction, and nothing in eval() assigns it. Readers that take
+    // its address before the first eval() (reg loops) see the value rather
+    // than a zero-initialised Wire.
+    if (isa<pyc::ConstantOp, arith::ConstantOp>(op))
+      init = constantInitExpr(*op);
+    decls.push_back(Decl{nt.get(r), r.getType(), std::move(init)});
+for (const Decl &d : decls) {
+  os << "  " << cppType(d.ty) << " " << d.name;
+  if (d.init.empty())
+    os << "{}";
+  else
+    os << " = " << d.init;
+  os << ";\n";
+}
     }
   });
   std::sort(decls.begin(), decls.end(), [](const Decl &a, const Decl &b) { return a.name < b.name; });
