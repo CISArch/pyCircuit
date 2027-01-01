@@ -308,6 +308,12 @@ static llvm::cl::opt<bool> fuseCombPartitionStats(
                    "size from pyc-fuse-comb to stderr"),
     llvm::cl::init(pyc::FuseCombEssentOptions{}.stats));
 
+static llvm::cl::opt<unsigned> fuseCombMergeTiny(
+    "fuse-comb-merge-tiny",
+    llvm::cl::desc("Join comb groups of at most this many ops that read the same "
+                   "set of other groups; 0 = off"),
+    llvm::cl::init(pyc::FuseCombOptions{}.tinyMerge));
+
 static llvm::cl::opt<bool> postFuseEliminateWires(
     "post-fuse-eliminate-wires",
     llvm::cl::desc("Run pyc-eliminate-wires again after pyc-fuse-comb: fusion "
@@ -2501,6 +2507,7 @@ int main(int argc, char **argv) {
     fuseCombOptions.essent.maxCost = fuseCombEssentMaxCost;
     fuseCombOptions.essent.maxWake = fuseCombEssentMaxWake;
     fuseCombOptions.essent.stats = fuseCombPartitionStats;
+    fuseCombOptions.tinyMerge = fuseCombMergeTiny;
     pm.addNestedPass<func::FuncOp>(pyc::createFuseCombPass(fuseCombOptions));
     if (postFuseEliminateWires) {
       // Fusion orders the comb partitions topologically, so a wire whose

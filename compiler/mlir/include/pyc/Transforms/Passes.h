@@ -35,6 +35,7 @@ struct FuseCombOptions {
   FuseCombPartition partition = FuseCombPartition::Signature;
   FuseCombGsimOptions gsim;
   FuseCombEssentOptions essent;
+  unsigned tinyMerge = 1;
 };
 
 llvm::StringRef fuseCombPartitionName(FuseCombPartition partition);
