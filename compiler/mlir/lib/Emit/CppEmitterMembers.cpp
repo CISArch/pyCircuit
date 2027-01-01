@@ -98,9 +98,22 @@ LogicalResult CppFuncEmitter::emitMembers() {
     for (const auto &ii : instInfos) {
       auto inst = ii.op;
       os << "  bool " << ii.member << "_eval_cache_valid = false;\n";
+      const bool memberBoundary =
+          instIndex.count(inst.getOperation()) &&
+          instBoundary[instIndex.lookup(inst.getOperation())];
       if (usePackedInstanceEvalCache(ii)) {
         os << "  std::array<std::uint64_t, " << instancePackedCacheWordCount(ii) << "> " << ii.member
            << "_eval_cache_words{};\n";
+        if (memberBoundary) {
+          // (A parallel parent keeps the two flags but never touches them: its
+          // helper is not on the protocol; see boundaryInst. Deciding that here
+          // would need hasFullTopo, which is computed later.)
+          os << "  // Boundary protocol: set by tick_commit()'s forced invalidation,\n"
+             << "  // cleared by the instance helper; gates the child's eval_state_only().\n"
+             << "  bool " << ii.member << "_eval_cache_state_dirty = false;\n"
+             << "  // True once the packed snapshot has been taken at least once.\n"
+             << "  bool " << ii.member << "_eval_cache_was_valid = false;\n";
+        }
       } else {
         for (unsigned i = 0; i < inst.getNumOperands(); ++i) {
           if (i < ii.clockOnlyIn.size() && ii.clockOnlyIn[i])
@@ -116,6 +129,14 @@ LogicalResult CppFuncEmitter::emitMembers() {
       }
     }
     os << "\n";
+  }
+
+  if (isBoundaryChild) {
+    os << "  // Boundary output dirty bitmap (child side of the instance protocol).\n"
+       << "  // Bit i is set while output port i holds a value the parent has not yet\n"
+       << "  // copied; only this module's eval()/eval_state_only() set bits and only\n"
+       << "  // the parent's instance helper clears them.\n"
+       << "  std::array<std::uint64_t, " << outDirtyWords << "> _pyc_out_dirty{};\n\n";
   }
 
     struct NamedProbeInfo {

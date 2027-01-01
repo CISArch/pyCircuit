@@ -342,6 +342,42 @@ LogicalResult CppFuncEmitter::emitEvalCombPass() {
       ordered.push_back(&op);
     }
   }
+  // Early-out gate: when every statement this pass emits is the dispatch of
+  // a dirty bit in one word, the whole body is dead whenever that word is
+  // clean and one probe replaces walking each guard.
+  int64_t gateWord = -1;
+  bool gateable = true;
+  for (Operation *op : ordered) {
+    if (auto comb = dyn_cast<pyc::CombOp>(*op)) {
+      // Polled here on every call regardless of dirty state: not gateable.
+      if (hasDirtyPolledBoundaryInput(comb)) {
+        gateable = false;
+        break;
+      }
+      int64_t w = static_cast<int64_t>(combIndex.lookup(op)) / 64;
+      if (gateWord < 0)
+        gateWord = w;
+      else if (w != gateWord) {
+        gateable = false;
+        break;
+      }
+      continue;
+    }
+    // Anything else that emits a statement must run regardless of dirty
+    // state, so it disables the gate.
+    const bool silent =
+        isa<pyc::ConstantOp, arith::ConstantOp, pyc::DelayTapOp,
+            pyc::SyncMemNMOp, pyc::CdcSyncOp, pyc::RegOp, pyc::DelayLineOp,
+            func::ReturnOp, pyc::WireOp>(op) ||
+        (isa<pyc::AssignOp>(*op) &&
+         getValueCppStorage(cast<pyc::AssignOp>(*op).getDst()) == CppStorageKind::Alias);
+    if (!silent) {
+      gateable = false;
+      break;
+    }
+  }
+  if (gateable && gateWord >= 0)
+    os << "    if (_pyc_comb_dirty.wordClean(" << gateWord << "u)) return;\n";
   // Delay taps keep their value for the whole call, so they are read once
   // ahead of the passes. (Constants are default member initialisers.)
   for (Operation *op : ordered)

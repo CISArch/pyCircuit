@@ -559,6 +559,14 @@ LogicalResult CppFuncEmitter::emitTick() {
         if (primsInline)
           os << "    _pyc_comb_dirty.mark(" << combIndex.lookup(instInfos[i].op.getOperation())
              << "u);\n";
+        // Boundary-protocol instance: tag this as a state-only invalidation.
+        // The helper still re-enters the child (its register commits woke
+        // combs), but through eval_state_only() rather than a full eval().
+        // A parallel parent's helper is not on the protocol (see
+        // boundaryInst), so it neither sets nor reads the tag.
+        if (instBoundary[i] && !parallelInstances &&
+            usePackedInstanceEvalCache(instInfos[i]))
+          os << "    " << instInfos[i].member << "_eval_cache_state_dirty = true;\n";
       }
     }
   }

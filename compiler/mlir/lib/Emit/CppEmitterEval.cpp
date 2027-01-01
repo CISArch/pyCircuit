@@ -93,6 +93,10 @@ LogicalResult CppFuncEmitter::emitEval() {
         os << indent << "  eval_comb_" << index << "();\n";
         os << indent << "}\n";
       } else {
+        // eval_state_only(): a port-only comb is the input-port relay; with no
+        // input changed it re-copies identical values, so leave it out.
+        if (skipPortRelay && portOnlyCombs.contains(comb.getOperation()))
+          return success();
         emitGuardedCombCall(comb, index, indent, os, nt, opts.combStats);
       }
       return success();
@@ -179,6 +183,10 @@ LogicalResult CppFuncEmitter::emitEval() {
   } else if (hasFullTopo && !fullOrdered.empty()) {
     unsigned evalTopoChunkNodes =
         opts.evalTopoChunkNodes ? opts.evalTopoChunkNodes : ~0u;
+    // A boundary child emits eval() inline so eval_state_only() can share the
+    // same emitEvalNode line (and drop the relay from it).
+    if (isBoundaryChild)
+      evalTopoChunkNodes = ~0u;
     if (fullOrdered.size() > evalTopoChunkNodes) {
       topoEvalMethods.reserve((fullOrdered.size() + evalTopoChunkNodes - 1) / evalTopoChunkNodes);
       for (unsigned begin = 0, chunkIdx = 0; begin < fullOrdered.size(); begin += evalTopoChunkNodes, ++chunkIdx) {
@@ -200,6 +208,14 @@ LogicalResult CppFuncEmitter::emitEval() {
     return f.emitError("missing return");
   auto emitOutputPublish = [&](llvm::StringRef indent) {
     for (auto [i, v] : llvm::enumerate(ret.getOperands())) {
+      if (isBoundaryChild) {
+        // Boundary children: the parent sweeps outputs through the boundary
+        // bitmap, so a port that changed must leave a bit behind.
+        os << indent << "if (" << outNames[i] << " != " << nt.get(v) << ") { "
+           << outNames[i] << " = " << nt.get(v) << "; _pyc_out_dirty[" << (i / 64)
+           << "] |= 0x" << llvm::utohexstr(1ull << (i % 64)) << "ull; }\n";
+        continue;
+      }
       if (isPlainEmittedName(outNames[i])) {
         os << indent << outNames[i] << " = " << nt.get(v) << ";\n";
         continue;
@@ -209,7 +225,12 @@ LogicalResult CppFuncEmitter::emitEval() {
     }
   };
 
-  os << "  void eval() {\n";
+  // eval() body, shared with eval_state_only() (see isBoundaryChild). The
+  // only difference is `skipPortRelay`, which emitEvalNode consults for
+  // port-only polled combs (the input-port relay).
+  auto emitEvalMethod = [&](const char *methodName, bool withRelay) -> LogicalResult {
+  skipPortRelay = !withRelay;
+  os << "  void " << methodName << "() {\n";
   // A delay tap is state: its wire must carry the value of the last commit
   // even when nothing else is dirty and the gate returns early below. The
   // op also appears in the scheduled body, where the refresh is a no-op
@@ -316,6 +337,18 @@ LogicalResult CppFuncEmitter::emitEval() {
   }
 
   os << "  }\n\n";
+  return success();
+  };
+  if (failed(emitEvalMethod("eval", /*withRelay=*/true)))
+    return failure();
+  // eval_state_only(): the parent's re-entry after a clock edge with no
+  // input changed; it leaves out the input-port relay (see emitEvalNode).
+  if (isBoundaryChild) {
+    os << "  // eval() minus the input-port relay; for the parent's state-only\n"
+       << "  // re-entry (no input differs since the last eval()).\n";
+    if (failed(emitEvalMethod("eval_state_only", /*withRelay=*/false)))
+      return failure();
+  }
   return success();
 }
 
