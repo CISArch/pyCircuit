@@ -182,7 +182,8 @@ mlir::LogicalResult emitCombAssign(mlir::Operation &op, llvm::raw_ostream &os,
                                    NameTable &nt,
                                    CppEmitterPlacementState *ps = nullptr,
                                    const llvm::DenseMap<int64_t, llvm::SmallVector<pyc::DelayLineOp>> *delayLoopLines = nullptr,
-                                   llvm::StringRef structName = llvm::StringRef());
+                                    llvm::StringRef structName = llvm::StringRef(),
+                                   llvm::StringRef indent = "    ");
 void collectFanoutWordMasks(mlir::Value value, const EmissionSchedule &schedule,
                             const llvm::DenseMap<mlir::Operation *, unsigned> &combIndices,
                             llvm::SmallVectorImpl<std::pair<unsigned, uint64_t>> &out);
@@ -240,7 +241,9 @@ public:
   mlir::LogicalResult emitBindings();
   mlir::LogicalResult emitConstructor();
   mlir::LogicalResult buildLaneMarkTable();
-  mlir::LogicalResult emitEvalCombPass();
+  mlir::LogicalResult emitCombMethods();
+  // One dispatch pass over combPassOrder, inside eval() at the given indent.
+  mlir::LogicalResult emitCombPassBody(llvm::StringRef indent);
   mlir::LogicalResult planParallelStages();
   mlir::LogicalResult emitInstanceHelpers();
   mlir::LogicalResult emitEval();
@@ -365,6 +368,11 @@ private:
   llvm::SmallVector<std::string> instanceEvalHelperNames;
   llvm::SmallVector<mlir::Operation *> fullOrdered;
   bool hasFullTopo = false;
+  // Comb order of the partial schedule: topological, or in block order when
+  // the combs alone are cyclic.
+  llvm::SmallVector<mlir::Operation *> combPassOrder;
+  // True when that order is the block order (the op graph is cyclic).
+  bool combPassBlockOrder = false;
   // Boundary protocol between a parent and an instantiated stateful child.
   bool isBoundaryChild = false;
   unsigned outDirtyWords = 0;

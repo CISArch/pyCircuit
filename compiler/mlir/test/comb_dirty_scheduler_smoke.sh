@@ -238,9 +238,9 @@ echo "ok ungated primitive ticks"
 # dirty word is dispatched by its lowest set bit instead of one test per
 # comb, and each member runs at most once per pass. The fixed-point module
 # spans two dirty words and carries two comb-granularity cycles (a1 <- wb <-
-# b1 <- a2, inst.out -> s1 -> inst.fb), covering eval_comb_pass(), the SCC
-# worklist path and its disabled form; the plain module takes the
-# single-pass topological eval().
+# b1 <- a2, inst.out -> s1 -> inst.fb), covering the dispatch loop of
+# eval(), the SCC worklist path and its disabled form; the plain module takes
+# the single-pass topological eval().
 word_src="${ROOT}/compiler/mlir/test/Inputs"
 word_driver="${word_src}/comb_word_dispatch_driver.cpp"
 word_dir="${OUT}/word_dispatch"
@@ -387,30 +387,32 @@ test "$(grep -c 'if (PYC_UNLIKELY(_pyc_comb_dirty.test(1u)))' "${word_cpp}")" -e
 word_ctor="$(sed -n '/^  comb_word_dispatch() {$/,/^  }$/p' "${word_cpp}")"
 test "$(printf '%s\n' "${word_ctor}" | grep -c '_pyc_comb_dirty.mark(_pyc_id)')" -eq 2
 grep -q 'for (unsigned _pyc_id = 84u; _pyc_id < 85u; ++_pyc_id)' "${word_cpp}"
-# eval() hoists the port-only partitions x0/y0 ahead of the fixpoint loop
-# (oncePerEval: their inputs are module ports, so no dispatch can change
-# them); the run members and the singleton take their dirty bit in the
-# dispatcher, and only the polled comb a1 polls its inputs in the guarded
-# call. The three constants are default member initialisers (see the
-# struct declaration), so nothing in the pass assigns them.
-# The child's out comb is an identity comb (it only yields its ports): its
-# result publishes are the change detector, so it takes the dirty bit without
+# The dispatch pass is inlined in the top module's eval(): the loop over the
+# dispatch order. The three constants are default member initialisers (see
+# the struct declaration), so nothing in the pass assigns them. The child's
+# out comb is an identity comb (it only yields its ports): its result
+# publishes are the change detector, so it takes the dirty bit without
 # polling.
-word_pass="$(sed -n '/^  inline void eval_comb_pass() {$/,/^  }$/p' "${word_cpp}")"
-printf '%s\n' "${word_pass}" | sed -n '2p' | grep -q '^    // Eval-invariant work: port-only partitions\.$'
-test "$(printf '%s\n' "${word_pass}" | sed -n '3,4p' | grep -c '^    eval_comb_[0-9]*();$')" -eq 2
+word_pass="$(awk '/^  void eval\(\) \{$/{buf=""; on=1; next} on && /^  }$/{
+  if (buf ~ /_pyc_iter/) printf "%s", buf; on=0; next} on{buf=buf $0 "\n"}' "${word_cpp}")"
+test -n "${word_pass}"
+# The run members and the singletons take their dirty bit in the dispatcher,
+# and the polled combs a1, x0, y0 guard their call sites.
+test "$(printf '%s\n' "${word_pass}" | grep -c '^      for (unsigned _pyc_iter = 0; ; ++_pyc_iter) {$')" -eq 1
 # Constants: one default member initialiser each, no bare `{}` declaration.
 # Four in the file: three in the top module and one in the child.
 test "$(grep -c '^  static constexpr pyc::cpp::Wire<[0-9]*> pyc_constant_[0-9]* = pyc::cpp::Wire<[0-9]*>{' "${word_cpp}")" -eq 4
 test "$(grep -c '^  pyc::cpp::Wire<[0-9]*> pyc_constant_[0-9]*{};' "${word_cpp}")" -eq 0
 test "$(printf '%s\n' "${word_pass}" | grep -c '_pyc_comb_dirty.take([0-9]*u); eval_comb_')" -eq 80
-test "$(printf '%s\n' "${word_pass}" | grep -c '^      _pyc_comb_dirty.take([0-9]*u);$')" -eq 2
+test "$(printf '%s\n' "${word_pass}" | grep -c '^          _pyc_comb_dirty.take([0-9]*u);$')" -eq 2
+test "$(printf '%s\n' "${word_pass}" | grep -c 'const std::uint64_t _pyc_comb_guard = ')" -eq 3
+test "$(printf '%s\n' "${word_pass}" | grep -c '^          eval_comb_[0-9]*();$')" -eq 1
 # The inline instance: one guarded call in the scan, its body in
 # eval_prim_84() with no input snapshot (its only non-driven input is a
 # constant); the guard takes the bit, the body does not.
-printf '%s\n' "${word_pass}" | grep -q '^    if (PYC_UNLIKELY(_pyc_comb_dirty.test(84u))) {$'
-printf '%s\n' "${word_pass}" | grep -q '^      _pyc_comb_dirty.take(84u);$'
-printf '%s\n' "${word_pass}" | grep -q '^      eval_prim_84();$'
+printf '%s\n' "${word_pass}" | grep -q '^        if (PYC_UNLIKELY(_pyc_comb_dirty.test(84u))) {$'
+printf '%s\n' "${word_pass}" | grep -q '^          _pyc_comb_dirty.take(84u);$'
+printf '%s\n' "${word_pass}" | grep -q '^          eval_prim_84();$'
 test "$(printf '%s\n' "${word_pass}" | grep -c 'eval_prim_84()')" -eq 1
 test "$(printf '%s\n' "${word_pass}" | grep -c 'eval_instance_cached_0')" -eq 0
 word_prim="$(sed -n '/^  inline void eval_prim_84() {$/,/^  }$/p' "${word_cpp}")"
@@ -420,7 +422,7 @@ test "$(printf '%s\n' "${word_prim}" | grep -c '_pyc_prim_84_input_')" -eq 0
 # Each polled comb guards its call site, and the child's out comb is an
 # identity comb and takes its dirty bit without polling. No primitive guard
 # or input snapshot exists any more.
-test "$(grep -c 'const std::uint64_t _pyc_comb_guard = ' "${word_cpp}")" -eq 4
+test "$(grep -c 'const std::uint64_t _pyc_comb_guard = ' "${word_cpp}")" -eq 3
 test "$(grep -c '(void)_pyc_comb_dirty.take(0u);' "${word_cpp}")" -eq 1
 test "$(grep -c '_pyc_prim_guard\|_pyc_prim_84_input_' "${word_cpp}")" -eq 0
 if grep -q '_pyc_comb_inputs_changed' "${word_cpp}"; then
@@ -457,8 +459,10 @@ if grep -q 'eval_prim_group_\|eval_fixpoint_fallback_path\|eval_fast_scc_path\|e
   echo "fail: generated C++ still carries the separate primitive phase" >&2
   exit 1
 fi
-word_eval="$(sed -n '/^  void eval() {$/,/^  }$/p' "${word_cpp}" | sed -n '/eval_comb_pass();/,$p')"
-test "$(printf '%s\n' "${word_eval}" | grep -c 'eval_comb_pass();')" -eq 1
+# The separate primitive phase is gone and the dispatch loop lives in eval():
+# no eval_comb_pass() call and no fixpoint helper is emitted any more.
+test "$(grep -c 'eval_comb_pass();' "${word_cpp}")" -eq 0
+test "$(printf '%s\n' "${word_pass}" | grep -c 'if (_pyc_comb_dirty.empty()) break;')" -eq 1
 # The instance is inline like a comb: it must wake the combs that read its
 # output. Without that wake s1 (inst.out ^ 51) stays stale after the
 # instance fires, exactly like a comb whose producer never marked it.

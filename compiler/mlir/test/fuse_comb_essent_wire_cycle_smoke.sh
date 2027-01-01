@@ -237,7 +237,7 @@ fi
 python3 - "${OUT}/essent/EssentBlackboxWireCycle.cpp" <<'PY'
 import re, sys
 src = open(sys.argv[1]).read()
-p = src[src.index("::eval_comb_pass() {"):]
+p = src[src.index("::eval() {"):]
 p = p[:p.index("\n  }\n")]
 order = [int(x) for x in re.findall(r"eval_comb_(\d+)\(\);", p)]
 def body(n):

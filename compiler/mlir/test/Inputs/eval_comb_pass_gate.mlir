@@ -29,8 +29,8 @@ module attributes {pyc.frontend.contract = "pycircuit", pyc.top = @CombPassGate}
     %w = pyc.wire : i8
     // Top-level constant: read by the relay, the instance and the output.
     %seven = pyc.constant 7 : i8
-    // Port relay: only block arguments and a constant. Polled, but hoisted
-    // to eval() entry, so it emits nothing inside eval_comb_pass().
+    // Port relay: only block arguments and a constant. Its guard polls the
+    // port on every pass of the dispatch loop.
     %relay = pyc.xor %in, %seven : i8, i8 -> i8
     // The wire pseudo-cycle through the registered black box. %b reads the
     // wire and the relay, both dirty-driven.

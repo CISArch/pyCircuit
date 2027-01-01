@@ -6,7 +6,7 @@ namespace pyc {
 namespace cpp_emit {
 
 LogicalResult CppFuncEmitter::emitEval() {
-  // Runs of guarded combs (see eval_comb_pass above) are computed on the exact
+  // Runs of guarded combs (see emitCombPassBody) are computed on the exact
   // emitted sequence so a run never degenerates to a single member: the first
   // comb of a run maps to the comb indices of the whole run, every later
   // member to an empty list because its run already dispatched it.
@@ -318,8 +318,11 @@ LogicalResult CppFuncEmitter::emitEval() {
           return failure();
     }
   } else {
-    // Primitives are inline in eval_comb_pass() on this path. Partial
-    os << "    eval_comb_pass();\n";
+    // Primitives are inline in the comb dispatch on this path. Partial
+    // schedule: the port relays run once, then the dispatch loop runs in
+    // eval() itself.
+    if (failed(emitCombPassBody("    ")))
+      return failure();
   }
 
   // Connect return values to output ports.

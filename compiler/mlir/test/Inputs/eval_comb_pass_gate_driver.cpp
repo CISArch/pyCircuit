@@ -10,8 +10,8 @@ using Dut = pyc::gen::CombPassGate;
 // relay and konst are checked against their definition on every eval(); the
 // register and the wire fixpoint (o, b) are pinned by the golden line the
 // smoke script captured from the emitter before the gate existed, in both
-// eval modes. A wrong early-out in eval_comb_pass() (a gate that returns
-// while the dirty word is not clean) shows up as a stale b.
+// eval modes. A wrong early-out in the comb pass (a gate that skips the
+// dispatch while the dirty word is not clean) shows up as a stale b.
 //
 //   relay = in ^ 7        (port relay, combinational in the current input)
 //   o     = y             (register: y' = rst ? 5 : x ^ relay)

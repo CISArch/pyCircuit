@@ -5,16 +5,16 @@ using namespace mlir;
 namespace pyc {
 namespace cpp_emit {
 
-static void assignExpr(Value result, Type ty, llvm::raw_ostream &os, NameTable &nt,
-                       llvm::function_ref<void(llvm::raw_ostream &)> buildExpr,
-                       CppEmitterPlacementState *ps) {
+static void assignExprAt(Value result, Type ty, llvm::raw_ostream &os, NameTable &nt,
+                         llvm::function_ref<void(llvm::raw_ostream &)> buildExpr,
+                         CppEmitterPlacementState *ps, llvm::StringRef indent) {
   std::string expr;
   llvm::raw_string_ostream ess(expr);
   buildExpr(ess);
   if (ps)
     ps->emitValueAssign(result, ty, nt.get(result), ess.str(), os);
   else
-    os << "    " << nt.get(result) << " = " << ess.str() << ";\n";
+    os << indent << nt.get(result) << " = " << ess.str() << ";\n";
 }
 
 // Loop-aware delay tap read. Empty delayLoopLines = per-object expression.
@@ -104,7 +104,13 @@ std::string constantInitExpr(Operation &op, bool braces) {
 LogicalResult emitCombAssign(Operation &op, llvm::raw_ostream &os, NameTable &nt,
                              CppEmitterPlacementState *ps,
                              const llvm::DenseMap<int64_t, llvm::SmallVector<pyc::DelayLineOp>> *delayLoopLines,
-                             llvm::StringRef structName) {
+                             llvm::StringRef structName, llvm::StringRef indent) {
+  // Statements at eval level start at `indent`.
+  auto assignExpr = [&](Value result, Type ty, llvm::raw_ostream &s, NameTable &n,
+                        llvm::function_ref<void(llvm::raw_ostream &)> buildExpr,
+                        CppEmitterPlacementState *p) {
+    return assignExprAt(result, ty, s, n, buildExpr, p, indent);
+  };
   if (ps) {
     for (Value v : op.getOperands())
       (void)ps->emitLocalDeclIfNeeded(v, v.getType(), nt.get(v), os);
