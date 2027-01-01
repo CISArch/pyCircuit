@@ -380,6 +380,26 @@ bool CppFuncEmitter::isClockedExt(const InstInfo &ii) {
          });
 }
 
+// True when a module of mod other than f instantiates f.
+static bool isInstantiatedModule(ModuleOp mod, func::FuncOp f) {
+  for (func::FuncOp g : mod.getOps<func::FuncOp>()) {
+    if (g.isDeclaration())
+      continue;
+    bool found = false;
+    g.walk([&](pyc::InstanceOp inst) {
+      auto calleeAttr = inst->getAttrOfType<FlatSymbolRefAttr>("callee");
+      if (calleeAttr && calleeAttr.getValue() == f.getSymName()) {
+        found = true;
+        return WalkResult::interrupt();
+      }
+      return WalkResult::advance();
+    });
+    if (found)
+      return true;
+  }
+  return false;
+}
+
 LogicalResult CppFuncEmitter::analyzeEvalGateAndInstances() {
   // Model-level eval gate: skip eval() when no comb is dirty and no input
   // that can reach an evaluated node changed. Primitives that read state
@@ -541,42 +561,21 @@ LogicalResult CppFuncEmitter::analyzeEvalGateAndInstances() {
     for (const auto &ii : instInfos) {
       instHasSequentialCallee.push_back(functionHasSequentialState(ii.callee, mod, seqMemo));
     }
-    // Parent side of the boundary protocol: a generated (non-ext) callee that
-    // is stateful (so tick_commit() force-invalidates it) emits the output
-    // bitmap and eval_state_only(); see isBoundaryChild below.
+    // Parent side of the boundary protocol: a stateful generated callee emits
+    // the output bitmap and eval_state_only() (see isBoundaryChild).
     for (const auto &ii : instInfos)
       instBoundary.push_back(!ii.ext && functionHasSequentialState(ii.callee, mod, seqMemo));
   }
 
-  // Boundary dirty-bitmap protocol (child side). A parent that force-invalidates
-  // a stateful child after every clock edge re-enters the child's eval() even
-  // when the child's inputs are unchanged. Two facts let that re-entry be made
-  // cheap, but only for a module that is *instantiated*: the top module has no
-  // parent to read a bitmap, and its unconditional output stores are already
-  // the right form.
-  //   1. Output dirty bitmap: the child marks each output port whose value it
-  //      actually changed; the parent sweeps only the marked ports.
-  //   2. eval_state_only(): eval() minus the once-per-eval input-port relay,
-  //      which is a no-op exactly when no input differs since the last eval().
-  const bool isInstantiated = llvm::any_of(mod.getOps<func::FuncOp>(), [&](func::FuncOp g) {
-    if (g.isDeclaration())
-      return false;
-    bool found = false;
-    g.walk([&](pyc::InstanceOp inst) {
-      auto calleeAttr = inst->getAttrOfType<FlatSymbolRefAttr>("callee");
-      if (calleeAttr && calleeAttr.getValue() == f.getSymName()) {
-        found = true;
-        return WalkResult::interrupt();
-      }
-      return WalkResult::advance();
-    });
-    return found;
-  });
+  // Child side, only for an instantiated module (the top module has no parent
+  // to read its bitmap): the child marks the outputs it changed and offers
+  // eval_state_only(), which leaves out the input-port relay.
   llvm::DenseMap<Operation *, SeqStateKind> boundarySeqMemo{};
-  isBoundaryChild = isInstantiated && functionHasSequentialState(f, mod, boundarySeqMemo);
+  isBoundaryChild = isInstantiatedModule(mod, f) &&
+                    functionHasSequentialState(f, mod, boundarySeqMemo);
   outDirtyWords = isBoundaryChild
-                                      ? static_cast<unsigned>((f.getNumResults() + 63) / 64)
-                                      : 0u;
+                      ? static_cast<unsigned>((f.getNumResults() + 63) / 64)
+                      : 0u;
 
   // Medium fanout glue modules still explode into large TUs if they keep the
   // per-port versioned cache form. Prefer the exact packed-word cache once an

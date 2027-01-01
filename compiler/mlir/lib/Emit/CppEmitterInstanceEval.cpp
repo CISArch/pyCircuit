@@ -406,15 +406,23 @@ LogicalResult CppFuncEmitter::emitInstanceHelpers() {
            << nt.get(inst.getOperand(i)) << ";\n";
       }
     };
+    // A state-only re-entry: the cache is invalid, no input differs and the
+    // snapshot was taken at least once.
+    auto emitBoundaryCacheFlags = [&]() {
+      std::string inputsChanged = ii.member + "_eval_cache_inputs_changed";
+      os << "    const bool " << inputsChanged << " = (" << ii.member
+         << "_eval_cache_words != _pyc_inputs);\n";
+      os << "    // First-ever call has no meaningful snapshot: `was_valid` gates that.\n";
+      os << "    const bool " << ii.member << "_eval_cache_state_only = " << changedFlag
+         << " && !" << inputsChanged << " && " << ii.member << "_eval_cache_state_dirty && "
+         << ii.member << "_eval_cache_was_valid;\n";
+      os << "    " << changedFlag << " = " << changedFlag << " || " << inputsChanged << ";\n";
+    };
     if (usePackedCache) {
-      // Boundary-protocol instance: split "cache invalid" from "inputs changed"
-      // so a state-only re-entry (parent's tick_commit() invalidated us, no
-      // input differs) can take the child's eval_state_only() instead of a
-      // full eval(). The child's register commits woke the combs that read
-      // them, so its dispatch still runs; only the port relay is skipped.
+      // With the boundary protocol, "cache invalid" and "inputs changed" are
+      // separate, so a state-only re-entry can call eval_state_only().
       const bool boundaryInst =
           instBoundary[instIndex.lookup(ii.op)] && !parallelInstances;
-      std::string inputsChanged;
       os << "    std::array<std::uint64_t, " << instancePackedCacheWordCount(ii) << "> _pyc_inputs{};\n";
       os << "    std::size_t _pyc_inputs_off = 0;\n";
       for (unsigned i = 0; i < inst.getNumOperands(); ++i) {
@@ -423,33 +431,24 @@ LogicalResult CppFuncEmitter::emitInstanceHelpers() {
         std::string inValue = nt.get(inst.getOperand(i));
         os << "    pyc::cpp::appendPackedWireWords(_pyc_inputs, _pyc_inputs_off, " << inValue << ");\n";
       }
-      if (boundaryInst) {
-        inputsChanged = ii.member + "_eval_cache_inputs_changed";
-        os << "    const bool " << inputsChanged << " = (" << ii.member
-           << "_eval_cache_words != _pyc_inputs);\n";
-        os << "    // First-ever call has no meaningful snapshot: `was_valid` gates that.\n";
-        os << "    const bool " << ii.member << "_eval_cache_state_only = " << changedFlag
-           << " && !" << inputsChanged << " && " << ii.member << "_eval_cache_state_dirty && "
-           << ii.member << "_eval_cache_was_valid;\n";
-        os << "    " << changedFlag << " = " << changedFlag << " || " << inputsChanged << ";\n";
-      } else {
+      if (boundaryInst)
+        emitBoundaryCacheFlags();
+      else
         os << "    if (!" << changedFlag << " && (" << ii.member << "_eval_cache_words != _pyc_inputs)) " << changedFlag
            << " = true;\n";
-      }
       os << "    if (" << changedFlag << ") {\n";
       for (unsigned i = 0; i < inst.getNumOperands(); ++i) {
         std::string inValue = nt.get(inst.getOperand(i));
         os << "      " << ii.member << "->" << ii.inPorts[i] << " = " << inValue << ";\n";
       }
-      if (boundaryInst) {
-        os << "      if (" << ii.member << "_eval_cache_state_only) {\n";
-        os << "        " << ii.member << "->eval_state_only();\n";
-        os << "      } else {\n";
-        os << "        " << ii.member << "->eval();\n";
-        os << "      }\n";
-      } else {
+      if (boundaryInst)
+        os << "      if (" << ii.member << "_eval_cache_state_only) {\n"
+           << "        " << ii.member << "->eval_state_only();\n"
+           << "      } else {\n"
+           << "        " << ii.member << "->eval();\n"
+           << "      }\n";
+      else
         os << "      " << ii.member << "->eval();\n";
-      }
       os << "      " << ii.member << "_eval_cache_words = _pyc_inputs;\n";
       os << "    } else {\n";
       emitClockOnlyAssigns("      ");
@@ -580,23 +579,13 @@ LogicalResult CppFuncEmitter::emitInstanceHelpers() {
                              parallelInstances);
       os << "    }\n";
     };
-    // Boundary-protocol instance: the child left a bit for every output it
-    // changed since our last sweep, so visit only those ports. The per-port
-    // compare stays: it decides whether *our* copy moved (and thus the
-    // fixed point) exactly as before; the bitmap only decides which ports to
-    // look at. Invariant it relies on: only the child writes its output
-    // ports, it sets a bit on every write that changes one, and we clear the
-    // bitmap after copying -- so an unmarked port equals our copy.
-    const bool boundarySweep =
-        instBoundary[instIndex.lookup(ii.op)] && !parallelInstances && usePackedCache;
-    if (boundarySweep) {
-      const unsigned words = static_cast<unsigned>((inst.getNumResults() + 63) / 64);
-      os << "    #ifndef PYC_DISABLE_INSTANCE_EVAL_CACHE\n";
-      os << "    std::uint64_t _pyc_out_dirty[" << words << "];\n";
-      for (unsigned w = 0; w < words; ++w) {
-        os << "    _pyc_out_dirty[" << w << "] = " << ii.member << "->_pyc_out_dirty[" << w << "];\n";
-        os << "    " << ii.member << "->_pyc_out_dirty[" << w << "] = 0;\n";
-      }
+    // Boundary protocol: the child marks every output it changed since our
+    // last sweep, so only those ports are compared.
+    auto emitAllOutputSweeps = [&]() {
+      for (unsigned i = 0; i < inst.getNumResults(); ++i)
+        emitOneOutputSweep(i);
+    };
+    auto emitOutputBitmapSweep = [&](unsigned words) {
       for (unsigned w = 0; w < words; ++w) {
         os << "    if (_pyc_out_dirty[" << w << "] != 0) {\n";
         os << "      for (std::uint64_t _pyc_bits = _pyc_out_dirty[" << w
@@ -611,13 +600,23 @@ LogicalResult CppFuncEmitter::emitInstanceHelpers() {
         os << "      }\n";
         os << "    }\n";
       }
-      os << "    #else\n";
-      for (unsigned i = 0; i < inst.getNumResults(); ++i)
-        emitOneOutputSweep(i);
-      os << "    #endif\n";
+    };
+    const bool boundarySweep =
+        instBoundary[instIndex.lookup(ii.op)] && !parallelInstances && usePackedCache;
+    if (!boundarySweep) {
+      emitAllOutputSweeps();
     } else {
-      for (unsigned i = 0; i < inst.getNumResults(); ++i)
-        emitOneOutputSweep(i);
+      const unsigned words = static_cast<unsigned>((inst.getNumResults() + 63) / 64);
+      os << "    #ifndef PYC_DISABLE_INSTANCE_EVAL_CACHE\n";
+      os << "    std::uint64_t _pyc_out_dirty[" << words << "];\n";
+      for (unsigned w = 0; w < words; ++w) {
+        os << "    _pyc_out_dirty[" << w << "] = " << ii.member << "->_pyc_out_dirty[" << w << "];\n";
+        os << "    " << ii.member << "->_pyc_out_dirty[" << w << "] = 0;\n";
+      }
+      emitOutputBitmapSweep(words);
+      os << "    #else\n";
+      emitAllOutputSweeps();
+      os << "    #endif\n";
     }
     // The fixed-point fallback converges on semantic output changes.
     os << "    _pyc_inst_changed = _pyc_inst_output_changed;\n";

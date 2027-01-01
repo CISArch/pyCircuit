@@ -175,23 +175,10 @@ static Operation *getWireDriver(Value wire) {
   return driver;
 }
 
-// A comb input whose changes always reach the reader as a dirty mark, so the
-// reader never has to compare the input itself.
-//
-// Results of change-schedule nodes qualify directly.  A pyc.wire qualifies
-// through its single driver: the dependency graph carries the WireDriver
-// edge, so the driver's result publish marks every comb that reads the wire,
-// and the pyc.assign that copies the new value into the wire is a plain
-// top-level statement of the same pass.  Without this a partition that reads
-// a wire left over from fusion (its driver sits after the reader, so SSA
-// dominance keeps it from being eliminated) is polled on every scheduler
-// iteration, which turns the whole merged cone into unconditionally executed
-// code however rarely the wire changes.
-//
-// Only one level is followed on purpose.  A wire driven by another wire, by
-// a port, or by anything that is not a change-schedule node stays polled:
-// this predicate may only ever drop a poll when a dirty mark is guaranteed
-// to replace it.
+// A comb input whose changes always reach the reader as a dirty mark, so
+// the reader never has to compare the input itself. A pyc.wire qualifies
+// through its single change-schedule driver; only that one level is
+// followed, so a poll is dropped only where a dirty mark is guaranteed.
 bool isDirtyDrivenCombInput(Value input) {
   if (isDirtyDrivenInput(input))
     return true;
@@ -265,6 +252,18 @@ llvm::SmallVector<unsigned> polledCombInputs(pyc::CombOp comb) {
     if (isCombPolledInput(input))
       polled.push_back(inputIndex);
   return polled;
+}
+
+// A polled comb whose inputs are all module ports or constants: its result
+// cannot change between the dispatches of one eval().
+bool isPortOnlyPolledComb(pyc::CombOp comb) {
+  return comb && hasDirtyPolledBoundaryInput(comb) &&
+         llvm::all_of(comb.getInputs(), [](Value input) {
+           if (isa<BlockArgument>(input))
+             return true;
+           Operation *def = input.getDefiningOp();
+           return def && isa<pyc::ConstantOp, arith::ConstantOp>(def);
+         });
 }
 
 // Emit a call to eval_comb_<idx> guarded by the dirty bit and its boundary

@@ -139,6 +139,16 @@ bool CppFuncEmitter::topoOrderOps(bool includePrims,
     return true;
 }
 
+// Ops that emit no statement in eval_comb_pass(): constants are member
+// initialisers, taps are read ahead of it and the rest run elsewhere.
+static bool emitsNothingInCombPass(Operation *op) {
+  if (auto a = dyn_cast<pyc::AssignOp>(*op))
+    return getValueCppStorage(a.getDst()) == CppStorageKind::Alias;
+  return isa<pyc::ConstantOp, arith::ConstantOp, pyc::DelayTapOp,
+             pyc::SyncMemNMOp, pyc::CdcSyncOp, pyc::RegOp, pyc::DelayLineOp,
+             func::ReturnOp, pyc::WireOp>(op);
+}
+
 void CppFuncEmitter::assignInlinePrimDirtyBits() {
   dirtyBits = static_cast<unsigned>(combs.size());
   primsInline = !hasFullTopo;
@@ -198,20 +208,10 @@ static void insertInlinePrims(llvm::SmallVector<Operation *> &ordered,
 
 LogicalResult CppFuncEmitter::emitEvalCombPass() {
   // Port relays that eval_state_only() leaves out (see emitEvalNode).
-  if (isBoundaryChild) {
-    for (Operation &op : top) {
-      auto comb = dyn_cast<pyc::CombOp>(op);
-      if (!comb || !hasDirtyPolledBoundaryInput(comb))
-        continue;
-      if (llvm::all_of(comb.getInputs(), [](Value input) {
-            if (isa<BlockArgument>(input))
-              return true;
-            Operation *def = input.getDefiningOp();
-            return def && isa<pyc::ConstantOp, arith::ConstantOp>(def);
-          }))
+  if (isBoundaryChild)
+    for (Operation &op : top)
+      if (auto comb = dyn_cast<pyc::CombOp>(op); isPortOnlyPolledComb(comb))
         portOnlyCombs.insert(comb.getOperation());
-    }
-  }
   // Emit fused comb helpers. Indices match body order (same as placement).
   for (auto [i, comb] : llvm::enumerate(combs)) {
     if (failed(emitCombMethod(comb, os, nt, static_cast<unsigned>(i), opts,
@@ -252,41 +252,28 @@ LogicalResult CppFuncEmitter::emitEvalCombPass() {
       ordered.push_back(&op);
     }
   }
-  // Early-out gate: when every statement this pass emits is the dispatch of
-  // a dirty bit in one word, the whole body is dead whenever that word is
-  // clean and one probe replaces walking each guard.
-  int64_t gateWord = -1;
-  bool gateable = true;
-  for (Operation *op : ordered) {
-    if (auto comb = dyn_cast<pyc::CombOp>(*op)) {
-      // Polled here on every call regardless of dirty state: not gateable.
-      if (hasDirtyPolledBoundaryInput(comb)) {
-        gateable = false;
-        break;
+  // The whole pass is dead whenever this dirty word is clean; -1 when the
+  // pass has something to run regardless of dirty state.
+  auto combPassGateWord = [&]() -> int64_t {
+    int64_t word = -1;
+    for (Operation *op : ordered) {
+      if (auto comb = dyn_cast<pyc::CombOp>(*op)) {
+        if (hasDirtyPolledBoundaryInput(comb))
+          return -1;
+        int64_t w = static_cast<int64_t>(combIndex.lookup(op)) / 64;
+        if (word < 0)
+          word = w;
+        else if (w != word)
+          return -1;
+        continue;
       }
-      int64_t w = static_cast<int64_t>(combIndex.lookup(op)) / 64;
-      if (gateWord < 0)
-        gateWord = w;
-      else if (w != gateWord) {
-        gateable = false;
-        break;
-      }
-      continue;
+      if (!emitsNothingInCombPass(op))
+        return -1;
     }
-    // Anything else that emits a statement must run regardless of dirty
-    // state, so it disables the gate.
-    const bool silent =
-        isa<pyc::ConstantOp, arith::ConstantOp, pyc::DelayTapOp,
-            pyc::SyncMemNMOp, pyc::CdcSyncOp, pyc::RegOp, pyc::DelayLineOp,
-            func::ReturnOp, pyc::WireOp>(op) ||
-        (isa<pyc::AssignOp>(*op) &&
-         getValueCppStorage(cast<pyc::AssignOp>(*op).getDst()) == CppStorageKind::Alias);
-    if (!silent) {
-      gateable = false;
-      break;
-    }
-  }
-  if (gateable && gateWord >= 0)
+    return word;
+  };
+  int64_t gateWord = combPassGateWord();
+  if (gateWord >= 0)
     os << "    if (_pyc_comb_dirty.wordClean(" << gateWord << "u)) return;\n";
   // Delay taps keep their value for the whole call, so they are read once
   // ahead of the passes. (Constants are default member initialisers.)
@@ -297,9 +284,6 @@ LogicalResult CppFuncEmitter::emitEvalCombPass() {
   // A pass may wake a comb or primitive that already ran (block order, or
   // a primitive feeding an earlier consumer), so one pass can leave the
   // design stale; repeat until every wake has been consumed.
-  // Polled combs whose inputs are all module ports or constants are
-  // invariant across the dispatches of one eval(): eval() runs them once
-  // at its entry and every dispatch here leaves them out.
   os << "    for (unsigned _pyc_iter = 0; ; ++_pyc_iter) {\n";
 
   // Word-probing run dispatch. A "run member" is an op that runs from its

@@ -78,27 +78,26 @@ LogicalResult CppFuncEmitter::emitEval() {
       return success();
     }
     if (auto comb = dyn_cast<pyc::CombOp>(*op)) {
+      if (skipPortRelay && portOnlyCombs.contains(comb.getOperation()))
+        // eval_state_only(): without a changed input the relay copies identical values.
+        return success();
       unsigned index = combIndex.lookup(comb.getOperation());
-      if (!hasDirtyPolledBoundaryInput(comb)) {
-        if (runs) {
-          auto runIt = runs->find(op);
-          if (runIt != runs->end()) {
-            if (!runIt->second.empty())
-              emitCombRunDispatch(runIt->second, indent, os);
-            return success();
-          }
-        }
-        os << indent << "if (_pyc_comb_dirty.test(" << index << "u)) {\n";
-        os << indent << "  _pyc_comb_dirty.take(" << index << "u);\n";
-        os << indent << "  eval_comb_" << index << "();\n";
-        os << indent << "}\n";
-      } else {
-        // eval_state_only(): a port-only comb is the input-port relay; with no
-        // input changed it re-copies identical values, so leave it out.
-        if (skipPortRelay && portOnlyCombs.contains(comb.getOperation()))
-          return success();
+      if (hasDirtyPolledBoundaryInput(comb)) {
         emitGuardedCombCall(comb, index, indent, os, nt);
+        return success();
       }
+      if (runs) {
+        auto runIt = runs->find(op);
+        if (runIt != runs->end()) {
+          if (!runIt->second.empty())
+            emitCombRunDispatch(runIt->second, indent, os);
+          return success();
+        }
+      }
+      os << indent << "if (_pyc_comb_dirty.test(" << index << "u)) {\n";
+      os << indent << "  _pyc_comb_dirty.take(" << index << "u);\n";
+      os << indent << "  eval_comb_" << index << "();\n";
+      os << indent << "}\n";
       return success();
     }
     if (isa<arith::ConstantOp,
@@ -319,10 +318,7 @@ LogicalResult CppFuncEmitter::emitEval() {
           return failure();
     }
   } else {
-    // Primitives are inline in eval_comb_pass() on this path. Port-only
-    // polled combs cannot change between the dispatches of one eval(), so
-    // they run once here, before the first pass (which skips them, as does
-    // every SCC part).
+    // Primitives are inline in eval_comb_pass() on this path. Partial
     os << "    eval_comb_pass();\n";
   }
 
