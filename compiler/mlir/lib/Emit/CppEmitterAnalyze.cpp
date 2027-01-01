@@ -428,7 +428,7 @@ LogicalResult CppFuncEmitter::analyzeEvalGateAndInstances() {
     os << "  // Per-comb input snapshots for change-driven evaluation.\n";
     for (auto [index, comb] : llvm::enumerate(combs)) {
       for (auto [inputIndex, input] : llvm::enumerate(comb.getInputs())) {
-        if (isDirtyDrivenInput(input))
+        if (isDirtyDrivenCombInput(input))
           continue;
         if (auto port = getPortArgument(input)) {
           auto &words = portWords[port.getArgNumber()];

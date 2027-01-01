@@ -598,6 +598,22 @@ LogicalResult CppFuncEmitter::emitTick() {
   os << "    }\n";
 	  os << "  }\n\n";
 
+  if (opts.combStats && !combs.empty()) {
+    os << "  // Diagnostic (--comb-stats): one line per fused comb, \"<idx> <real "
+       << "evals> <wakes with no input change>\".  A high second number means "
+       << "the partition is woken far more often than its inputs change.\n";
+    os << "  void dumpCombStats() const {\n";
+    os << "    std::cerr << \"PYC_COMBSTAT_PASSES " << structName
+       << " \" << _pyc_comb_stat_passes << \"\\n\";\n";
+    os << "    for (std::size_t i = 0; i < " << combs.size()
+       << "; ++i)\n";
+    os << "      std::cerr << \"PYC_COMBSTAT " << structName
+       << " \" << i << \" \" "
+       << "<< _pyc_comb_stat_evals[i] << \" \" "
+       << "<< _pyc_comb_stat_wake_only[i] << \"\\n\";\n";
+    os << "  }\n\n";
+  }
+
 	  os << "};\n\n";
   return success();
 }

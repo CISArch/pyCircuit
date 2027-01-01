@@ -93,7 +93,7 @@ LogicalResult CppFuncEmitter::emitEval() {
         os << indent << "  eval_comb_" << index << "();\n";
         os << indent << "}\n";
       } else {
-        emitGuardedCombCall(comb, index, indent, os, nt);
+        emitGuardedCombCall(comb, index, indent, os, nt, opts.combStats);
       }
       return success();
     }

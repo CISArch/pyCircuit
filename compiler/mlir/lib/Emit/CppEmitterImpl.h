@@ -72,6 +72,7 @@ void computeUniqueExtPortNames(pyc::ExtModuleOp ext,
                                std::vector<std::string> &inNames,
                                std::vector<std::string> &outNames);
 bool isDirtyDrivenInput(mlir::Value input);
+bool isDirtyDrivenCombInput(mlir::Value input);
 void emitCombRunDispatch(llvm::ArrayRef<unsigned> combIndices,
                           llvm::StringRef indent, llvm::raw_ostream &os,
                           llvm::ArrayRef<unsigned> primIndices = {});
@@ -198,7 +199,7 @@ void emitGuardedMetadataCombFanout(llvm::StringRef condition, mlir::Value value,
                                    bool deferredWake = false,
                                    llvm::StringRef guard = {});
 void emitGuardedCombCall(pyc::CombOp comb, unsigned idx, llvm::StringRef indent,
-                         llvm::raw_ostream &os, NameTable &nt);
+                         llvm::raw_ostream &os, NameTable &nt, bool combStats);
 mlir::LogicalResult emitCombMethod(pyc::CombOp comb, llvm::raw_ostream &os,
                                    NameTable &nt, unsigned idx,
                                    const CppEmitterOptions &opts,

@@ -159,6 +159,49 @@ void emitCombRunDispatch(llvm::ArrayRef<unsigned> combIndices,
   os << indent << "}\n";
 }
 
+// The single pyc.assign driver of a pyc.wire, or nullptr when the wire has no
+// driver or more than one (the scheduler cannot order a multiply-driven wire
+// either, so such an input stays polled).
+static Operation *getWireDriver(Value wire) {
+  Operation *driver = nullptr;
+  for (OpOperand &use : wire.getUses()) {
+    auto assign = dyn_cast<pyc::AssignOp>(use.getOwner());
+    if (!assign || use.getOperandNumber() != 0)
+      continue;
+    if (driver)
+      return nullptr;
+    driver = assign.getSrc().getDefiningOp();
+  }
+  return driver;
+}
+
+// A comb input whose changes always reach the reader as a dirty mark, so the
+// reader never has to compare the input itself.
+//
+// Results of change-schedule nodes qualify directly.  A pyc.wire qualifies
+// through its single driver: the dependency graph carries the WireDriver
+// edge, so the driver's result publish marks every comb that reads the wire,
+// and the pyc.assign that copies the new value into the wire is a plain
+// top-level statement of the same pass.  Without this a partition that reads
+// a wire left over from fusion (its driver sits after the reader, so SSA
+// dominance keeps it from being eliminated) is polled on every scheduler
+// iteration, which turns the whole merged cone into unconditionally executed
+// code however rarely the wire changes.
+//
+// Only one level is followed on purpose.  A wire driven by another wire, by
+// a port, or by anything that is not a change-schedule node stays polled:
+// this predicate may only ever drop a poll when a dirty mark is guaranteed
+// to replace it.
+bool isDirtyDrivenCombInput(Value input) {
+  if (isDirtyDrivenInput(input))
+    return true;
+  Operation *def = input.getDefiningOp();
+  if (!def || !isa<pyc::WireOp>(def))
+    return false;
+  Operation *driver = getWireDriver(input);
+  return driver && isChangeScheduleNode(driver);
+}
+
 // The module input port behind an alias chain, if the value is one. A port
 // is fixed for the whole eval(), so eval() compares it once at entry and
 // marks the combs that read it (see CppFuncEmitter::portScans).
@@ -168,13 +211,16 @@ mlir::BlockArgument getPortArgument(mlir::Value input) {
   return mlir::dyn_cast<mlir::BlockArgument>(input);
 }
 
+// An input the comb must compare itself: neither dirty-driven nor covered by
+// the eval() entry scan.
 bool isCombPolledInput(mlir::Value input) {
-  return !isDirtyDrivenInput(input) && !getPortArgument(input);
+  return !isDirtyDrivenCombInput(input) && !getPortArgument(input);
 }
 
 bool hasDirtyPolledBoundaryInput(pyc::CombOp comb) {
   return llvm::any_of(comb.getInputs(), isCombPolledInput);
 }
+
 
 // Branchless polls may only assign a plain emitted name (a Wire member or a
 // local); dereferences, calls and other side-effecting lvalues stay guarded.
@@ -190,7 +236,7 @@ bool isPlainEmittedName(llvm::StringRef name) {
 // input snapshots, so an unchanged comb never enters the body.
 void emitGuardedCombCall(pyc::CombOp comb, unsigned idx,
                                 llvm::StringRef indent, llvm::raw_ostream &os,
-                                NameTable &nt) {
+                                NameTable &nt, bool combStats) {
   llvm::SmallVector<std::pair<unsigned, Value>> boundary;
   bool allPlain = true;
   for (auto [inputIndex, input] : llvm::enumerate(comb.getInputs())) {
@@ -218,6 +264,14 @@ void emitGuardedCombCall(pyc::CombOp comb, unsigned idx,
          << nt.get(input) << ";\n";
     os << indent << "    eval_comb_" << idx << "();\n";
     os << indent << "  }\n";
+    if (combStats) {
+      // Diagnostic builds only (--comb-stats): a call that changed
+      // nothing is a wasted wake.
+      os << indent << "  _pyc_comb_stat_evals[" << idx
+         << "] += _pyc_comb_guard != 0;\n";
+      os << indent << "  _pyc_comb_stat_wake_only[" << idx
+         << "] += _pyc_comb_guard == 0;\n";
+    }
     os << indent << "}\n";
     return;
   }
@@ -239,8 +293,14 @@ void emitGuardedCombCall(pyc::CombOp comb, unsigned idx,
     os << indent << "  }\n";
   }
   os << indent << "  if (_pyc_comb_inputs_changed) {\n";
+  if (combStats)
+    os << indent << "    ++_pyc_comb_stat_evals[" << idx << "];\n";
   os << indent << "    eval_comb_" << idx << "();\n";
-  os << indent << "  }\n";
+  os << indent << "  }";
+  if (combStats)
+    os << " else\n"
+       << indent << "    ++_pyc_comb_stat_wake_only[" << idx << "];";
+  os << "\n";
   os << indent << "}\n";
 }
 
