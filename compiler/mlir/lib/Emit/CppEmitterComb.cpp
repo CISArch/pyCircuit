@@ -260,7 +260,7 @@ static void emitCombResultPublish(
     os << "    " << resultName << " = " << candName << ";\n";
     return;
   }
-  if (markCount == 1) {
+  if (markCount == 1 && branchThreshold != 1) {
     // One mark: the comparison selects the mask itself, so there is no change
     // mask for the scheduler to defer and spill behind other publishes.
     os << "    ";

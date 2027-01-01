@@ -165,8 +165,8 @@ static llvm::cl::opt<unsigned> cppParallelInstances(
 
 static llvm::cl::opt<unsigned> cppPublishBranchThreshold(
     "cpp-publish-branch-threshold",
-    llvm::cl::desc("Emit a conditional-branch comb result publish when the result has at least this many marks (0 = always branchless; default 2)"),
-    llvm::cl::init(2));
+    llvm::cl::desc("Emit a conditional-branch comb result publish when the result has at least this many marks (0 = always branchless; default 1)"),
+    llvm::cl::init(1));
 
 static llvm::cl::opt<std::string> cppManifestPath(
     "cpp-manifest",

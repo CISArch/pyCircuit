@@ -31,7 +31,7 @@ require() { grep -qF -- "$1" "$2" || fail "$3"; }
 reject() { ! grep -qF -- "$1" "$2" || fail "$3"; }
 
 # A >64-comb fanout crosses one dirty word: the default threshold selects the
-# branch form for the multi-word mark table while single-mark stays ternary.
+# branch form for the multi-word mark table and for single-mark publishes.
 python3 "${FANOUT}" > "${OUT}/fanout.mlir"
 mkdir -p "${OUT}/fanout"
 "${PYCC}" "${OUT}/fanout.mlir" --emit=cpp --cpp-parallel-instances=2 \

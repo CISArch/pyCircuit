@@ -91,10 +91,11 @@ grep -q 'DirtyBitset<' "${dirty_cpp}"
 # Fanout wakes emit as (word, mask) pairs ORed through DirtyBitset::markWordUnchecked;
 # comb_1 fans out to combs {1, 2} = word 0, mask 0x6.
 # Single-word comb->comb fanouts emit as direct markWordUnchecked calls;
-# multi-word fanouts keep the constexpr (word, mask) table form. A result with
-# a single mark selects its mask from the comparison directly. The main
-# fixture's comb_1 fans out to combs {1, 2} = word 0, mask 0x6.
-grep -q 'markWordUnchecked(0u, (pyc_comb_1 != pyc_and_6) ? 0x6ull : 0ull);' "${dirty_cpp}"
+# multi-word fanouts keep the constexpr (word, mask) table form. The default
+# threshold takes the branch form for a single mark too. The main fixture's
+# comb_1 fans out to combs {1, 2} = word 0, mask 0x6.
+grep -q 'if (PYC_UNLIKELY(pyc_comb_1 != pyc_and_6)) {' "${dirty_cpp}"
+grep -q 'markWordUnchecked(0u, 0x6ull);' "${dirty_cpp}"
 test "$(grep -c '_pyc_comb_dirty.markWordUnchecked' "${dirty_cpp}")" -eq 3
 grep -q 'const std::uint64_t _pyc_comb_guard = (_pyc_comb_dirty.word(' "${dirty_cpp}"
 grep -q '_pyc_comb_guard != 0' "${dirty_cpp}"
