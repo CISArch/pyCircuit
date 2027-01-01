@@ -349,6 +349,7 @@ private:
   std::vector<InstInfo> instInfos;
   llvm::DenseMap<mlir::Operation *, unsigned> instIndex;
   std::vector<bool> instHasSequentialCallee;
+  std::vector<bool> instBoundary;
   llvm::DenseMap<mlir::Operation *, std::string> asyncMemNMInstName;
   // Medium fanout glue modules still explode into large TUs if they keep the
   // per-port versioned cache form. Prefer the exact packed-word cache once an
@@ -363,7 +364,6 @@ private:
   llvm::SmallVector<std::string> instanceEvalHelperNames;
   llvm::SmallVector<mlir::Operation *> fullOrdered;
   bool hasFullTopo = false;
-  std::vector<bool> instBoundary;
   // Boundary protocol between a parent and an instantiated stateful child.
   bool isBoundaryChild = false;
   unsigned outDirtyWords = 0;
