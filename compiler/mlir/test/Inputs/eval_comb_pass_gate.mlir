@@ -43,7 +43,7 @@ module attributes {pyc.frontend.contract = "pycircuit", pyc.top = @CombPassGate}
     // A second top-level constant: read by a local reg as its init value.
     %five = pyc.constant 5 : i8
     %en = pyc.constant 1 : i1
-    %y = pyc.reg %clk, %rst, %en, %a, %five : i8
+    %y = pyc.reg %clk, %rst, %a, %five : i8
     return %relay, %y, %b, %seven : i8, i8, i8, i8
   }
 
@@ -58,7 +58,7 @@ module attributes {pyc.frontend.contract = "pycircuit", pyc.top = @CombPassGate}
     %d = pyc.add %i, %seven : i8, i8 -> i8
     %en = pyc.constant 1 : i1
     %zero = pyc.constant 0 : i8
-    %y = pyc.reg %clk, %rst, %en, %d, %zero : i8
+    %y = pyc.reg %clk, %rst, %d, %zero : i8
     return %y : i8
   }
 }

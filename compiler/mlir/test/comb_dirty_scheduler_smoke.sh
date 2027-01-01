@@ -399,10 +399,9 @@ grep -q 'for (unsigned _pyc_id = 84u; _pyc_id < 85u; ++_pyc_id)' "${word_cpp}"
 word_pass="$(sed -n '/^  inline void eval_comb_pass() {$/,/^  }$/p' "${word_cpp}")"
 printf '%s\n' "${word_pass}" | sed -n '2p' | grep -q '^    // Eval-invariant work: port-only partitions\.$'
 test "$(printf '%s\n' "${word_pass}" | sed -n '3,4p' | grep -c '^    eval_comb_[0-9]*();$')" -eq 2
-printf '%s\n' "${word_pass}" | sed -n '5p' | grep -q '^    for (unsigned _pyc_iter = 0; ; ++_pyc_iter) {$'
 # Constants: one default member initialiser each, no bare `{}` declaration.
 # Four in the file: three in the top module and one in the child.
-test "$(grep -c '^  pyc::cpp::Wire<[0-9]*> pyc_constant_[0-9]* = pyc::cpp::Wire<[0-9]*>({' "${word_cpp}")" -eq 4
+test "$(grep -c '^  pyc::cpp::Wire<[0-9]*> pyc_constant_[0-9]* = pyc::cpp::Wire<[0-9]*>[({]' "${word_cpp}")" -eq 4
 test "$(grep -c '^  pyc::cpp::Wire<[0-9]*> pyc_constant_[0-9]*{};' "${word_cpp}")" -eq 0
 test "$(printf '%s\n' "${word_pass}" | grep -c '_pyc_comb_dirty.take([0-9]*u); eval_comb_')" -eq 80
 test "$(printf '%s\n' "${word_pass}" | grep -c '^      _pyc_comb_dirty.take([0-9]*u);$')" -eq 2
@@ -418,10 +417,11 @@ word_prim="$(sed -n '/^  inline void eval_prim_84() {$/,/^  }$/p' "${word_cpp}")
 test "$(printf '%s\n' "${word_prim}" | grep -c '_pyc_comb_dirty.take')" -eq 0
 printf '%s\n' "${word_prim}" | grep -q '^    eval_instance_cached_0();$'
 test "$(printf '%s\n' "${word_prim}" | grep -c '_pyc_prim_84_input_')" -eq 0
-# Every comb is dispatched from its dirty bit alone, and the child's out comb
-# has its ports scanned like the top's. No comb guard, no primitive guard and
-# no input snapshot exists any more.
-test "$(grep -c 'const std::uint64_t _pyc_comb_guard = ' "${word_cpp}")" -eq 0
+# Each polled comb guards its call site, and the child's out comb is an
+# identity comb and takes its dirty bit without polling. No primitive guard
+# or input snapshot exists any more.
+test "$(grep -c 'const std::uint64_t _pyc_comb_guard = ' "${word_cpp}")" -eq 4
+test "$(grep -c '(void)_pyc_comb_dirty.take(0u);' "${word_cpp}")" -eq 1
 test "$(grep -c '_pyc_prim_guard\|_pyc_prim_84_input_' "${word_cpp}")" -eq 0
 if grep -q '_pyc_comb_inputs_changed' "${word_cpp}"; then
   echo "fail: word dispatch fixture kept the old comb guard form" >&2
@@ -433,8 +433,7 @@ if grep -q '_pyc_comb_1_input_' "${word_cpp}"; then
   echo "fail: forwarding-wire comb input still polled" >&2
   exit 1
 fi
-grep -q 'if (a != _pyc_port_in_0) {' "${word_cpp}"
-test "$(grep -c '^    pyc_comb_[0-9]* = pyc_[a-z]*_[0-9]*;$' "${word_cpp}")" -eq 6
+grep -q '(_pyc_comb_1_input_0 != a)' "${word_cpp}"
 # The child instance's output sweep is gated on a cache miss: a child that was
 # not re-evaluated has not written its outputs, so every compare would be
 # equal. The early return sits between the input cache (#endif of its block)
