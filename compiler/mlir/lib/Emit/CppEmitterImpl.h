@@ -201,7 +201,7 @@ void emitGuardedMetadataCombFanout(llvm::StringRef condition, mlir::Value value,
                                    bool deferredWake = false,
                                    llvm::StringRef guard = {});
 void emitGuardedCombCall(pyc::CombOp comb, unsigned idx, llvm::StringRef indent,
-                         llvm::raw_ostream &os, NameTable &nt, bool combStats);
+                         llvm::raw_ostream &os, NameTable &nt);
 mlir::LogicalResult emitCombMethod(pyc::CombOp comb, llvm::raw_ostream &os,
                                    NameTable &nt, unsigned idx,
                                    const CppEmitterOptions &opts,

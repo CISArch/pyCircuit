@@ -271,13 +271,11 @@ llvm::SmallVector<unsigned> polledCombInputs(pyc::CombOp comb) {
 // input snapshots, so an unchanged comb never enters the body.
 void emitGuardedCombCall(pyc::CombOp comb, unsigned idx,
                                 llvm::StringRef indent, llvm::raw_ostream &os,
-                                NameTable &nt, bool combStats) {
+                                NameTable &nt) {
   if (isIdentityComb(comb)) {
     // Identity comb: the publishes are the change detector, so an input
     // guard would only repeat their compares. Still consume the dirty bit.
     os << indent << "(void)_pyc_comb_dirty.take(" << idx << "u);\n";
-    if (combStats)
-      os << indent << "(void)++_pyc_comb_stat_evals[" << idx << "];\n";
     os << indent << "eval_comb_" << idx << "();\n";
     return;
   }
@@ -307,14 +305,6 @@ void emitGuardedCombCall(pyc::CombOp comb, unsigned idx,
          << nt.get(input) << ";\n";
     os << indent << "    eval_comb_" << idx << "();\n";
     os << indent << "  }\n";
-    if (combStats) {
-      // Diagnostic builds only (--comb-stats): a call that changed
-      // nothing is a wasted wake.
-      os << indent << "  _pyc_comb_stat_evals[" << idx
-         << "] += _pyc_comb_guard != 0;\n";
-      os << indent << "  _pyc_comb_stat_wake_only[" << idx
-         << "] += _pyc_comb_guard == 0;\n";
-    }
     os << indent << "}\n";
     return;
   }
@@ -336,14 +326,8 @@ void emitGuardedCombCall(pyc::CombOp comb, unsigned idx,
     os << indent << "  }\n";
   }
   os << indent << "  if (_pyc_comb_inputs_changed) {\n";
-  if (combStats)
-    os << indent << "    ++_pyc_comb_stat_evals[" << idx << "];\n";
   os << indent << "    eval_comb_" << idx << "();\n";
-  os << indent << "  }";
-  if (combStats)
-    os << " else\n"
-       << indent << "    ++_pyc_comb_stat_wake_only[" << idx << "];";
-  os << "\n";
+  os << indent << "  }\n";
   os << indent << "}\n";
 }
 

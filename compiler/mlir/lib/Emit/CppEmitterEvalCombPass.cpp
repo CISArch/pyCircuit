@@ -71,11 +71,6 @@ bool CppFuncEmitter::topoOrderOps(bool includePrims,
     // (imperative evaluation becomes ambiguous); fall back to bounded fixpoint.
     for (auto &it : wireAssignCount) {
       if (it.second > 1) {
-        if (opts.combStats)
-          llvm::errs() << "[comb-stats] " << structName << ": no full topo "
-                          "order, wire '"
-                       << nt.get(it.first) << "' has " << it.second
-                       << " assigns\n";
         return false;
       }
     }
@@ -136,106 +131,6 @@ bool CppFuncEmitter::topoOrderOps(bool includePrims,
     }
 
     if (out.size() != nodes.size()) {
-      if (opts.combStats) {
-        // Find one concrete cycle among the unordered ops: in the residual
-        // graph every node still has an unordered predecessor, so a walk
-        // that always follows such a predecessor must revisit a node.
-        llvm::DenseSet<unsigned> done;
-        for (unsigned n : out)
-          done.insert(n);
-        llvm::SmallVector<unsigned> predOf(nodes.size(), ~0u);
-        for (auto [p, s] : llvm::enumerate(succ))
-          for (unsigned t : s)
-            if (!done.contains(p) && !done.contains(t))
-              predOf[t] = p;
-        llvm::SmallVector<unsigned> walk;
-        llvm::DenseSet<unsigned> onWalk;
-        unsigned cur = ~0u;
-        for (auto [n, op] : llvm::enumerate(nodes))
-          if (!done.contains(n) && predOf[n] != ~0u) {
-            cur = n;
-            break;
-          }
-        while (cur != ~0u && !onWalk.contains(cur)) {
-          walk.push_back(cur);
-          onWalk.insert(cur);
-          cur = predOf[cur];
-        }
-        if (cur != ~0u) {
-          // The predecessor walk above may splice edges into a "cycle" that
-          // is not closed in the real graph (predOf keeps only one edge per
-          // node).  Verify by collecting the strongly connected component
-          // that contains the closing node; that is the real cycle set.
-          llvm::BitVector inComp(nodes.size());
-          llvm::SmallVector<unsigned> stackF, stackB;
-          llvm::DenseSet<unsigned> seenF, seenB;
-          stackF.push_back(cur);
-          stackB.push_back(cur);
-          seenF.insert(cur);
-          seenB.insert(cur);
-          auto predsOf = [&](unsigned t) {
-            llvm::SmallVector<unsigned, 4> ps;
-            for (auto [p, ss] : llvm::enumerate(succ))
-              if (llvm::is_contained(ss, t))
-                ps.push_back(p);
-            return ps;
-          };
-          while (!stackF.empty()) {
-            unsigned u = stackF.back();
-            stackF.pop_back();
-            for (unsigned v : succ[u])
-              if (seenF.insert(v).second)
-                stackF.push_back(v);
-          }
-          while (!stackB.empty()) {
-            unsigned u = stackB.back();
-            stackB.pop_back();
-            for (unsigned v : predsOf(u))
-              if (seenB.insert(v).second)
-                stackB.push_back(v);
-          }
-          for (unsigned n = 0, e = static_cast<unsigned>(nodes.size()); n != e; ++n)
-            if (seenF.contains(n) && seenB.contains(n))
-              inComp.set(n);
-          unsigned compSize = inComp.count();
-          llvm::errs() << "[comb-stats] " << structName
-                       << ": strongly connected component of " << compSize
-                       << " ops (real combinational cycle). First 12 by "
-                          "block order, with inputs:\n";
-          unsigned shown = 0;
-          for (auto [n, op] : llvm::enumerate(nodes)) {
-            if (!inComp.test(n) || shown++ == 12)
-              continue;
-            Operation *m = nodes[n];
-            std::string res = m->getNumResults() ? nt.get(m->getResult(0)) : std::string("-");
-            std::string callee;
-            if (auto inst = dyn_cast<pyc::InstanceOp>(m))
-              callee = inst.getCallee().str();
-            llvm::errs() << "    " << m->getName() << " " << res
-                         << (callee.empty() ? "" : " @" + callee);
-            if (auto a = dyn_cast<pyc::AssignOp>(m))
-              llvm::errs() << " dst=" << nt.get(a.getDst()) << " src=" << nt.get(a.getSrc());
-            else if (auto c = dyn_cast<pyc::CombOp>(m)) {
-              llvm::errs() << " in=[";
-              unsigned k = 0;
-              llvm::interleaveComma(c.getInputs(), llvm::errs(), [&](Value v) {
-                if (k++ == 10) {
-                  llvm::errs() << "...";
-                  return;
-                }
-                if (k > 11)
-                  return;
-                llvm::errs() << nt.get(v) << "<-"
-                             << (v.getDefiningOp()
-                                     ? std::string(v.getDefiningOp()->getName().stripDialect())
-                                     : std::string("arg"));
-              });
-              llvm::errs() << "] nops=" << std::distance(c.getBody().begin(), c.getBody().end());
-            }
-            llvm::errs() << "\n";
-          }
-        }
-      }
       return false;
     }
 
@@ -491,8 +386,7 @@ LogicalResult CppFuncEmitter::emitEvalCombPass() {
       if (memberBit[opIdx] >= 0)
         dispatchRunMember(opIdx);
       else
-        emitGuardedCombCall(comb, combIndex.lookup(comb.getOperation()), "    ", os, nt,
-                          opts.combStats);
+        emitGuardedCombCall(comb, combIndex.lookup(comb.getOperation()), "    ", os, nt);
       ++opIdx;
       continue;
     }

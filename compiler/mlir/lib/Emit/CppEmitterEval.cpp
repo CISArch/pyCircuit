@@ -97,7 +97,7 @@ LogicalResult CppFuncEmitter::emitEval() {
         // input changed it re-copies identical values, so leave it out.
         if (skipPortRelay && portOnlyCombs.contains(comb.getOperation()))
           return success();
-        emitGuardedCombCall(comb, index, indent, os, nt, opts.combStats);
+        emitGuardedCombCall(comb, index, indent, os, nt);
       }
       return success();
     }
