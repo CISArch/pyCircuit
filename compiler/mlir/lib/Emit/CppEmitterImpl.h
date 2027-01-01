@@ -73,6 +73,7 @@ void computeUniqueExtPortNames(pyc::ExtModuleOp ext,
                                std::vector<std::string> &outNames);
 bool isDirtyDrivenInput(mlir::Value input);
 void emitCombRunDispatch(llvm::ArrayRef<unsigned> combIndices,
+                           llvm::StringRef structName,
                           llvm::StringRef indent, llvm::raw_ostream &os,
                           llvm::ArrayRef<unsigned> primIndices = {});
 bool hasDirtyPolledBoundaryInput(pyc::CombOp comb);

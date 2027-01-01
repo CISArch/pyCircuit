@@ -84,7 +84,7 @@ LogicalResult CppFuncEmitter::emitEval() {
           auto runIt = runs->find(op);
           if (runIt != runs->end()) {
             if (!runIt->second.empty())
-              emitCombRunDispatch(runIt->second, indent, os);
+              emitCombRunDispatch(runIt->second, structName, indent, os);
             return success();
           }
         }

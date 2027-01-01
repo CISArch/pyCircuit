@@ -300,7 +300,7 @@ LogicalResult CppFuncEmitter::emitEvalCombPass() {
       if (isPrim(ordered[k]))
         primBits.push_back(static_cast<unsigned>(memberBit[k]));
     }
-    emitCombRunDispatch(bits, "    ", os, primBits);
+    emitCombRunDispatch(bits, structName, "    ", os, primBits);
   };
   // Dispatch one run member at opIdx: the whole run if it starts here,
   // nothing if its run was already emitted, else its own one-line guard.
