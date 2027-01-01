@@ -70,8 +70,9 @@ bool CppFuncEmitter::topoOrderOps(bool includePrims,
     // Multiple drivers to the same wire are not supported by the topo scheduler
     // (imperative evaluation becomes ambiguous); fall back to bounded fixpoint.
     for (auto &it : wireAssignCount) {
-      if (it.second > 1)
+      if (it.second > 1) {
         return false;
+      }
     }
     for (auto &it : wireAssign)
       valueProducer[it.first] = it.second;
@@ -129,12 +130,23 @@ bool CppFuncEmitter::topoOrderOps(bool includePrims,
       }
     }
 
-    if (out.size() != nodes.size())
+    if (out.size() != nodes.size()) {
       return false;
+    }
 
     for (unsigned idx : out)
       ordered.push_back(nodes[idx]);
     return true;
+}
+
+// Ops that emit no statement in eval_comb_pass(): constants are member
+// initialisers, taps are read ahead of it and the rest run elsewhere.
+static bool emitsNothingInCombPass(Operation *op) {
+  if (auto a = dyn_cast<pyc::AssignOp>(*op))
+    return getValueCppStorage(a.getDst()) == CppStorageKind::Alias;
+  return isa<pyc::ConstantOp, arith::ConstantOp, pyc::DelayTapOp,
+             pyc::SyncMemNMOp, pyc::CdcSyncOp, pyc::RegOp, pyc::DelayLineOp,
+             func::ReturnOp, pyc::WireOp>(op);
 }
 
 void CppFuncEmitter::assignInlinePrimDirtyBits() {
@@ -194,7 +206,7 @@ static void insertInlinePrims(llvm::SmallVector<Operation *> &ordered,
   }
 }
 
-LogicalResult CppFuncEmitter::emitEvalCombPass() {
+LogicalResult CppFuncEmitter::emitCombMethods() {
   // Emit fused comb helpers. Indices match body order (same as placement).
   for (auto [i, comb] : llvm::enumerate(combs)) {
     if (failed(emitCombMethod(comb, os, nt, static_cast<unsigned>(i), opts,
@@ -223,28 +235,83 @@ LogicalResult CppFuncEmitter::emitEvalCombPass() {
   // probe skips a clean word with one load+branch.
   // With a full topo order eval() interleaves prims itself and never calls
   // eval_comb_pass, so only emit it in the no-topo fallback case.
+  // Without a full order eval() dispatches the combs and the eval
+  // primitives itself, in this order: topological over the ops with the
+  // primitives inserted, or in block order when that graph is cyclic.
   if (!hasFullTopo) {
-  os << "  inline void eval_comb_pass() {\n";
-  llvm::SmallVector<Operation *> ordered;
-  if (topoOrderOps(/*includePrims=*/false, ordered)) {
-    insertInlinePrims(ordered, inlinePrims);
-  } else {
-    for (Operation &op : top) {
-      if (isa<func::ReturnOp>(op) || isa<pyc::WireOp>(op))
-        continue;
-      ordered.push_back(&op);
-    }
+    combPassBlockOrder = !topoOrderOps(/*includePrims=*/false, combPassOrder);
+    if (!combPassBlockOrder)
+      insertInlinePrims(combPassOrder, inlinePrims);
+    else
+      for (Operation &op : top) {
+        if (isa<func::ReturnOp>(op) || isa<pyc::WireOp>(op))
+          continue;
+        combPassOrder.push_back(&op);
+      }
   }
-  // Constants and delay taps keep their value for the whole call, so they
-  // are assigned once ahead of the passes.
+  return success();
+}
+
+// One dispatch pass at the given indent inside eval(): the statements of the
+// order, repeated until no wake is left, behind one probe when they all
+// live in a single dirty word.
+LogicalResult CppFuncEmitter::emitCombPassBody(llvm::StringRef indent) {
+  const auto &ordered = combPassOrder;
+
+  // The whole pass is dead whenever this dirty word is clean; -1 when the
+  // pass has something to run regardless of dirty state.
+  auto combPassGateWord = [&]() -> int64_t {
+    int64_t word = -1;
+    for (Operation *op : ordered) {
+      if (auto comb = dyn_cast<pyc::CombOp>(*op)) {
+        if (hasDirtyPolledBoundaryInput(comb))
+          return -1;
+        int64_t w = static_cast<int64_t>(combIndex.lookup(op)) / 64;
+        if (word < 0)
+          word = w;
+        else if (w != word)
+          return -1;
+        continue;
+      }
+      if (isa<pyc::FifoOp, pyc::AsyncFifoOp, pyc::AsyncMemNMOp, pyc::InstanceOp>(*op)) {
+        // An inline primitive runs from its dirty bit like a comb, unless it
+        // polls a module input.
+        if (!primBoundaryInputs(primEvalInputs(op)).empty())
+          return -1;
+        int64_t w = static_cast<int64_t>(combIndex.lookup(op)) / 64;
+        if (word < 0)
+          word = w;
+        else if (w != word)
+          return -1;
+        continue;
+      }
+      if (!emitsNothingInCombPass(op))
+        return -1;
+    }
+    return word;
+  };
+  const std::string inner = indent.str() + "  ";
+  llvm::StringRef disp = indent;
+  int64_t gateWord = combPassBlockOrder ? -1 : combPassGateWord();
+  if (gateWord >= 0) {
+    os << indent << "if (!_pyc_comb_dirty.wordClean(" << gateWord << "u)) {\n";
+    disp = inner;
+  }
+  const std::string bodyStr = disp.str() + "    ";
+  llvm::StringRef body = bodyStr;
+  const std::string loopStr = disp.str() + "  ";
+  llvm::StringRef loopIndent = loopStr;
+
+  // Delay taps keep their value for the whole call, so they are read once
+  // ahead of the passes. (Constants are default member initialisers.)
   for (Operation *op : ordered)
-    if (isa<arith::ConstantOp, pyc::ConstantOp, pyc::DelayTapOp>(*op))
-      if (failed(emitCombAssign(*op, os, nt, /*ps=*/nullptr, &delayLoopLines)))
+    if (isa<pyc::DelayTapOp>(*op))
+      if (failed(emitCombAssign(*op, os, nt, /*ps=*/nullptr, &delayLoopLines, {}, disp)))
         return failure();
   // A pass may wake a comb or primitive that already ran (block order, or
   // a primitive feeding an earlier consumer), so one pass can leave the
   // design stale; repeat until every wake has been consumed.
-  os << "    for (unsigned _pyc_iter = 0; ; ++_pyc_iter) {\n";
+  os << loopIndent << "for (unsigned _pyc_iter = 0; ; ++_pyc_iter) {\n";
 
   // Word-probing run dispatch. A "run member" is an op that runs from its
   // dirty bit alone: a comb without polled boundary inputs, or an inline
@@ -300,7 +367,7 @@ LogicalResult CppFuncEmitter::emitEvalCombPass() {
       if (isPrim(ordered[k]))
         primBits.push_back(static_cast<unsigned>(memberBit[k]));
     }
-    emitCombRunDispatch(bits, "    ", os, primBits);
+    emitCombRunDispatch(bits, body, os, primBits);
   };
   // Dispatch one run member at opIdx: the whole run if it starts here,
   // nothing if its run was already emitted, else its own one-line guard.
@@ -312,17 +379,17 @@ LogicalResult CppFuncEmitter::emitEvalCombPass() {
     }
     unsigned bit = static_cast<unsigned>(memberBit[opIdx]);
     const char *callee = isPrim(ordered[opIdx]) ? "eval_prim_" : "eval_comb_";
-    os << "    if (PYC_UNLIKELY(_pyc_comb_dirty.test(" << bit << "u))) {\n"
-       << "      _pyc_comb_dirty.take(" << bit << "u);\n"
-       << "      " << callee << bit << "();\n"
-       << "    }\n";
+    os << body << "if (PYC_UNLIKELY(_pyc_comb_dirty.test(" << bit << "u))) {\n"
+       << body << "  _pyc_comb_dirty.take(" << bit << "u);\n"
+       << body << "  " << callee << bit << "();\n"
+       << body << "}\n";
   };
 
   unsigned opIdx = 0;
   for (Operation *op : ordered) {
     if (auto a = dyn_cast<pyc::AssignOp>(*op)) {
       if (getValueCppStorage(a.getDst()) != CppStorageKind::Alias)
-        os << "    " << nt.get(a.getDst()) << " = " << nt.get(a.getSrc()) << ";\n";
+        os << body << "" << nt.get(a.getDst()) << " = " << nt.get(a.getSrc()) << ";\n";
       ++opIdx;
       continue;
     }
@@ -330,7 +397,7 @@ LogicalResult CppFuncEmitter::emitEvalCombPass() {
       if (memberBit[opIdx] >= 0)
         dispatchRunMember(opIdx);
       else
-        emitGuardedCombCall(comb, combIndex.lookup(comb.getOperation()), "    ", os, nt);
+        emitGuardedCombCall(comb, combIndex.lookup(comb.getOperation()), body, os, nt);
       ++opIdx;
       continue;
     }
@@ -338,7 +405,7 @@ LogicalResult CppFuncEmitter::emitEvalCombPass() {
       std::string msg = "pyc.assert failed";
       if (auto m = a.getMsgAttr())
         msg = m.getValue().str();
-      os << "    if (!" << nt.get(a.getCond()) << ".toBool()) { std::cerr << " << cppStringLiteral(msg)
+      os << body << "if (!" << nt.get(a.getCond()) << ".toBool()) { std::cerr << " << cppStringLiteral(msg)
          << " << \"\\n\"; std::abort(); }\n";
       ++opIdx;
       continue;
@@ -376,13 +443,19 @@ LogicalResult CppFuncEmitter::emitEvalCombPass() {
             pyc::AshrOp,
             arith::SelectOp>(*op)) {
       // Plain wire computation must run every pass: it feeds outputs, polled
-      // combs, and downstream combs regardless of dirty state, so it must
-      // never sit inside a wordClean guard group.
-      if (isa<arith::ConstantOp, pyc::ConstantOp, pyc::DelayTapOp>(*op)) {
+      // combs, and downstream combs regardless of dirty state. It is never
+      // part of a dispatch run, so it is already outside every guard.
+      if (isa<arith::ConstantOp, pyc::ConstantOp>(*op)) {
+        // A default member initialiser: never assigned in eval code.
         ++opIdx;
         continue;
       }
-      if (failed(emitCombAssign(*op, os, nt, /*ps=*/nullptr, &delayLoopLines)))
+      if (isa<pyc::DelayTapOp>(*op)) {
+        // Read once before the fixpoint loop (see above).
+        ++opIdx;
+        continue;
+      }
+      if (failed(emitCombAssign(*op, os, nt, /*ps=*/nullptr, &delayLoopLines, {}, disp)))
         return failure();
       ++opIdx;
       continue;
@@ -393,7 +466,7 @@ LogicalResult CppFuncEmitter::emitEvalCombPass() {
       if (memberBit[opIdx] >= 0)
         dispatchRunMember(opIdx);
       else
-        emitPrimDirtyEval(op, "    ");
+        emitPrimDirtyEval(op, body);
       ++opIdx;
       continue;
     }
@@ -409,14 +482,14 @@ LogicalResult CppFuncEmitter::emitEvalCombPass() {
     ++opIdx;
     return op->emitError("unsupported op for C++ emission: ") << op->getName();
   }
-  os << "    if (_pyc_comb_dirty.empty()) break;\n";
-  os << "    if (_pyc_iter >= " << (dirtyBits + 2) << "u) {\n";
-  os << "      std::cerr << \"pyc eval_comb_pass failed to converge\" << \"\\n\";\n";
-  os << "      std::abort();\n";
-  os << "    }\n";
-  os << "    }\n";
-  os << "  }\n\n";
-  } // !hasFullTopo
+  os << body << "if (_pyc_comb_dirty.empty()) break;\n";
+  os << body << "if (_pyc_iter >= " << (dirtyBits + 2) << "u) {\n";
+  os << "  std::cerr << \"pyc eval_comb_pass failed to converge\" << \"\\n\";\n";
+  os << "  std::abort();\n";
+  os << body << "}\n";
+  os << disp << "}\n";
+  if (gateWord >= 0)
+    os << indent << "}\n";
   return success();
 }
 

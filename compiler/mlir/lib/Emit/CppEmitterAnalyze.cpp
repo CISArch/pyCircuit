@@ -380,6 +380,26 @@ bool CppFuncEmitter::isClockedExt(const InstInfo &ii) {
          });
 }
 
+// True when a module of mod other than f instantiates f.
+static bool isInstantiatedModule(ModuleOp mod, func::FuncOp f) {
+  for (func::FuncOp g : mod.getOps<func::FuncOp>()) {
+    if (g.isDeclaration())
+      continue;
+    bool found = false;
+    g.walk([&](pyc::InstanceOp inst) {
+      auto calleeAttr = inst->getAttrOfType<FlatSymbolRefAttr>("callee");
+      if (calleeAttr && calleeAttr.getValue() == f.getSymName()) {
+        found = true;
+        return WalkResult::interrupt();
+      }
+      return WalkResult::advance();
+    });
+    if (found)
+      return true;
+  }
+  return false;
+}
+
 LogicalResult CppFuncEmitter::analyzeEvalGateAndInstances() {
   // Model-level eval gate: skip eval() when no comb is dirty and no input
   // that can reach an evaluated node changed. Primitives that read state
@@ -428,7 +448,7 @@ LogicalResult CppFuncEmitter::analyzeEvalGateAndInstances() {
     os << "  // Per-comb input snapshots for change-driven evaluation.\n";
     for (auto [index, comb] : llvm::enumerate(combs)) {
       for (auto [inputIndex, input] : llvm::enumerate(comb.getInputs())) {
-        if (isDirtyDrivenInput(input))
+        if (isDirtyDrivenCombInput(input))
           continue;
         if (auto port = getPortArgument(input)) {
           auto &words = portWords[port.getArgNumber()];
@@ -541,7 +561,20 @@ LogicalResult CppFuncEmitter::analyzeEvalGateAndInstances() {
     for (const auto &ii : instInfos) {
       instHasSequentialCallee.push_back(functionHasSequentialState(ii.callee, mod, seqMemo));
     }
+    // Parent side of the boundary protocol: a stateful generated callee emits
+    // the output bitmap (see isBoundaryChild).
+    for (const auto &ii : instInfos)
+      instBoundary.push_back(!ii.ext && functionHasSequentialState(ii.callee, mod, seqMemo));
   }
+
+  // Child side, only for an instantiated module (the top module has no parent
+  // to read its bitmap): the child marks the outputs it changed.
+  llvm::DenseMap<Operation *, SeqStateKind> boundarySeqMemo{};
+  isBoundaryChild = isInstantiatedModule(mod, f) &&
+                    functionHasSequentialState(f, mod, boundarySeqMemo);
+  outDirtyWords = isBoundaryChild
+                      ? static_cast<unsigned>((f.getNumResults() + 63) / 64)
+                      : 0u;
 
   // Medium fanout glue modules still explode into large TUs if they keep the
   // per-port versioned cache form. Prefer the exact packed-word cache once an

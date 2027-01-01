@@ -18,7 +18,7 @@ class pycDelayLine : public ClockedElement<pycDelayLine<Width, Depth>> {
   static_assert(Depth > 1, "pycDelayLine requires Depth > 1");
 
 public:
-  pycDelayLine(Wire<1> &clk, Wire<1> &rst, Wire<Width> &d, Wire<Width> &init,
+  pycDelayLine(Wire<1> &clk, Wire<1> &rst, const Wire<Width> &d, const Wire<Width> &init,
                Wire<Width> &q)
       : Base(clk), rst(rst), d(d), init(init), q(q) {}
 
@@ -64,8 +64,8 @@ public:
   }
 
   Wire<1> &rst;
-  Wire<Width> &d;
-  Wire<Width> &init;
+  const Wire<Width> &d;
+  const Wire<Width> &init;
   Wire<Width> &q;
   bool pendingReset = false;
   Wire<Width> qNext{};

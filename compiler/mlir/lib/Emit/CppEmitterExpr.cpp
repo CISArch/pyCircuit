@@ -5,16 +5,16 @@ using namespace mlir;
 namespace pyc {
 namespace cpp_emit {
 
-static void assignExpr(Value result, Type ty, llvm::raw_ostream &os, NameTable &nt,
-                       llvm::function_ref<void(llvm::raw_ostream &)> buildExpr,
-                       CppEmitterPlacementState *ps) {
+static void assignExprAt(Value result, Type ty, llvm::raw_ostream &os, NameTable &nt,
+                         llvm::function_ref<void(llvm::raw_ostream &)> buildExpr,
+                         CppEmitterPlacementState *ps, llvm::StringRef indent) {
   std::string expr;
   llvm::raw_string_ostream ess(expr);
   buildExpr(ess);
   if (ps)
     ps->emitValueAssign(result, ty, nt.get(result), ess.str(), os);
   else
-    os << "    " << nt.get(result) << " = " << ess.str() << ";\n";
+    os << indent << nt.get(result) << " = " << ess.str() << ";\n";
 }
 
 // Loop-aware delay tap read. Empty delayLoopLines = per-object expression.
@@ -44,67 +44,92 @@ std::string delayTapReadExpr(
   return inst + "->tap(" + std::to_string(depth) + "u)";
 }
 
+// Initialiser expression for an integer constant op: a Wire<N> constructed
+// from its little-endian 64-bit words, e.g. pyc::cpp::Wire<8>({0x7ull}).
+// Empty if op is not a supported integer constant. The same text serves as
+// the right-hand side of a constant assignment inside a comb and, in brace
+// form, as the initialiser of a top-level constant.
+std::string constantInitExpr(Operation &op, bool braces) {
+  std::string expr;
+  llvm::raw_string_ostream e(expr);
+  if (auto c = dyn_cast<arith::ConstantOp>(op)) {
+    auto value = dyn_cast<IntegerAttr>(c.getValue());
+    unsigned w = bitWidth(c.getType());
+    if (!value || w == 0)
+      return {};
+    const llvm::APInt &bits = value.getValue();
+    unsigned words = (w + 63u) / 64u;
+    if (words == 1) {
+      e << "pyc::cpp::Wire<" << w << (braces ? ">{0x" : ">(0x")
+        << llvm::utohexstr(bits.extractBitsAsZExtValue(w, 0u))
+        << (braces ? "ull}" : "ull)");
+      return expr;
+    }
+    e << "pyc::cpp::Wire<" << w << ">" << (braces ? "{" : "({");
+    for (unsigned i = 0; i < words; ++i) {
+      if (i)
+        e << ", ";
+      e << "0x"
+        << llvm::utohexstr(bits.extractBitsAsZExtValue(
+               std::min(64u, w - i * 64u), i * 64u))
+        << "ull";
+    }
+    e << (braces ? "}" : "})");
+    return expr;
+  }
+  if (auto c = dyn_cast<pyc::ConstantOp>(op)) {
+    unsigned w = bitWidth(c.getType());
+    if (w == 0)
+      return {};
+    auto v = c.getValueAttr().getValue();
+    unsigned words = (w + 63u) / 64u;
+    if (words == 1) {
+      e << "pyc::cpp::Wire<" << w << (braces ? ">{0x" : ">(0x")
+        << llvm::utohexstr(v.getRawData()[0]) << (braces ? "ull}" : "ull)");
+      return expr;
+    }
+    e << "pyc::cpp::Wire<" << w << ">" << (braces ? "{" : "({");
+    for (unsigned i = 0; i < words; i++) {
+      if (i)
+        e << ", ";
+      std::uint64_t word = v.getRawData()[i];
+      e << "0x" << llvm::utohexstr(word) << "ull";
+    }
+    e << (braces ? "}" : "})");
+    return expr;
+  }
+  return {};
+}
+
 LogicalResult emitCombAssign(Operation &op, llvm::raw_ostream &os, NameTable &nt,
                              CppEmitterPlacementState *ps,
                              const llvm::DenseMap<int64_t, llvm::SmallVector<pyc::DelayLineOp>> *delayLoopLines,
-                             llvm::StringRef structName) {
+                             llvm::StringRef structName, llvm::StringRef indent) {
+  // Statements at eval level start at `indent`.
+  auto assignExpr = [&](Value result, Type ty, llvm::raw_ostream &s, NameTable &n,
+                        llvm::function_ref<void(llvm::raw_ostream &)> buildExpr,
+                        CppEmitterPlacementState *p) {
+    return assignExprAt(result, ty, s, n, buildExpr, p, indent);
+  };
   if (ps) {
     for (Value v : op.getOperands())
       (void)ps->emitLocalDeclIfNeeded(v, v.getType(), nt.get(v), os);
   }
   if (auto c = dyn_cast<arith::ConstantOp>(op)) {
-    auto value = dyn_cast<IntegerAttr>(c.getValue());
-    unsigned w = bitWidth(c.getType());
-    if (!value || w == 0)
+    std::string init = constantInitExpr(op);
+    if (init.empty())
       return c.emitError(
           "C++ emitter only supports integer arith.constant values");
-    const llvm::APInt &bits = value.getValue();
-    unsigned words = (w + 63u) / 64u;
     assignExpr(c.getResult(), c.getType(), os, nt,
-               [&](llvm::raw_ostream &e) {
-                 if (words == 1) {
-                   e << "pyc::cpp::Wire<" << w << ">(0x"
-                     << llvm::utohexstr(bits.extractBitsAsZExtValue(w, 0u))
-                     << "ull)";
-                   return;
-                 }
-                 e << "pyc::cpp::Wire<" << w << ">({";
-                 for (unsigned i = 0; i < words; ++i) {
-                   if (i)
-                     e << ", ";
-                   e << "0x"
-                     << llvm::utohexstr(bits.extractBitsAsZExtValue(
-                            std::min(64u, w - i * 64u), i * 64u))
-                     << "ull";
-                 }
-                 e << "})";
-               },
-               ps);
+               [&](llvm::raw_ostream &e) { e << init; }, ps);
     return success();
   }
   if (auto c = dyn_cast<pyc::ConstantOp>(op)) {
-    unsigned w = bitWidth(c.getType());
-    if (w == 0)
+    std::string init = constantInitExpr(op);
+    if (init.empty())
       return c.emitError("invalid constant width");
-    auto v = c.getValueAttr().getValue();
-    unsigned words = (w + 63u) / 64u;
     assignExpr(c.getResult(), c.getType(), os, nt,
-               [&](llvm::raw_ostream &e) {
-                 if (words == 1) {
-                   e << "pyc::cpp::Wire<" << w << ">(0x"
-                     << llvm::utohexstr(v.getRawData()[0]) << "ull)";
-                   return;
-                 }
-                 e << "pyc::cpp::Wire<" << w << ">({";
-                 for (unsigned i = 0; i < words; i++) {
-                   if (i)
-                     e << ", ";
-                   std::uint64_t word = v.getRawData()[i];
-                   e << "0x" << llvm::utohexstr(word) << "ull";
-                 }
-                 e << "})";
-               },
-               ps);
+               [&](llvm::raw_ostream &e) { e << init; }, ps);
     return success();
   }
   if (auto a = dyn_cast<pyc::AliasOp>(op)) {

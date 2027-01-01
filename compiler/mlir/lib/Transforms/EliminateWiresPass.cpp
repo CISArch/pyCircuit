@@ -42,7 +42,7 @@ static bool dependsOn(Value root, Value target) {
   return false;
 }
 
-// Ops whose wire inputs are not read combinationally within eval_comb_pass.
+// Ops whose wire inputs are not read combinationally in the comb pass.
 static bool isWireReadCut(Operation *op) {
   return isa<pyc::AssignOp, pyc::RegOp, pyc::DelayLineOp, pyc::SyncMemNMOp, pyc::CdcSyncOp>(op);
 }

@@ -13,7 +13,7 @@ class pycReg : public ClockedElement<pycReg<Width>> {
   using change_mask_t = typename Base::change_mask_t;
 
 public:
-  pycReg(Wire<1> &clk, Wire<1> &rst, Wire<Width> &d, Wire<Width> &init,
+  pycReg(Wire<1> &clk, Wire<1> &rst, const Wire<Width> &d, const Wire<Width> &init,
          Wire<Width> &q)
       : Base(clk), rst(rst), d(d), init(init), q(q) {}
 
@@ -34,8 +34,8 @@ public:
   }
 
   Wire<1> &rst;
-  Wire<Width> &d;
-  Wire<Width> &init;
+  const Wire<Width> &d;
+  const Wire<Width> &init;
   Wire<Width> &q;
 
   Wire<Width> qNext{};

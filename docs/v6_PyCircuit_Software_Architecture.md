@@ -320,7 +320,6 @@ endmodule
 
 | 函数 | 语义 |
 |------|------|
-| `eval_comb_pass()` | 拓扑序执行一遍组合逻辑（assign / 融合的 `eval_comb_N()` 分块 / assert） |
 | `eval()` | **固定点迭代**：组合 ↔ 子模块/原语交替求值直至收敛（输入指纹缓存避免重复算），最后写输出端口 |
 | `step()` | 单一周期入口：`eval()` → 私有 `tick_sample()`/`tick_commit()` 扫（所有寄存器/FIFO/mem 的 next 先算后统一提交，含子模块）→ `eval()`；时钟 ext 的下降半沿由私有 `tick_fall()` 处理 |
 

@@ -72,12 +72,14 @@ void computeUniqueExtPortNames(pyc::ExtModuleOp ext,
                                std::vector<std::string> &inNames,
                                std::vector<std::string> &outNames);
 bool isDirtyDrivenInput(mlir::Value input);
+bool isDirtyDrivenCombInput(mlir::Value input);
 void emitCombRunDispatch(llvm::ArrayRef<unsigned> combIndices,
                           llvm::StringRef indent, llvm::raw_ostream &os,
                           llvm::ArrayRef<unsigned> primIndices = {});
 bool hasDirtyPolledBoundaryInput(pyc::CombOp comb);
 mlir::BlockArgument getPortArgument(mlir::Value input);
 bool isCombPolledInput(mlir::Value input);
+llvm::SmallVector<unsigned> polledCombInputs(pyc::CombOp comb);
 bool isPlainEmittedName(llvm::StringRef name);
 
 struct NameTable {
@@ -174,11 +176,13 @@ bool functionHasSequentialState(mlir::func::FuncOp f, mlir::ModuleOp mod,
 std::string delayTapReadExpr(pyc::DelayLineOp delay, unsigned depth,
                              NameTable &nt,
                              const llvm::DenseMap<int64_t, llvm::SmallVector<pyc::DelayLineOp>> &delayLoopLines);
+std::string constantInitExpr(mlir::Operation &op, bool braces = false);
 mlir::LogicalResult emitCombAssign(mlir::Operation &op, llvm::raw_ostream &os,
                                    NameTable &nt,
                                    CppEmitterPlacementState *ps = nullptr,
                                    const llvm::DenseMap<int64_t, llvm::SmallVector<pyc::DelayLineOp>> *delayLoopLines = nullptr,
-                                   llvm::StringRef structName = llvm::StringRef());
+                                    llvm::StringRef structName = llvm::StringRef(),
+                                   llvm::StringRef indent = "    ");
 void collectFanoutWordMasks(mlir::Value value, const EmissionSchedule &schedule,
                             const llvm::DenseMap<mlir::Operation *, unsigned> &combIndices,
                             llvm::SmallVectorImpl<std::pair<unsigned, uint64_t>> &out);
@@ -236,7 +240,9 @@ public:
   mlir::LogicalResult emitBindings();
   mlir::LogicalResult emitConstructor();
   mlir::LogicalResult buildLaneMarkTable();
-  mlir::LogicalResult emitEvalCombPass();
+  mlir::LogicalResult emitCombMethods();
+  // One dispatch pass over combPassOrder, inside eval() at the given indent.
+  mlir::LogicalResult emitCombPassBody(llvm::StringRef indent);
   mlir::LogicalResult planParallelStages();
   mlir::LogicalResult emitInstanceHelpers();
   mlir::LogicalResult emitEval();
@@ -346,6 +352,7 @@ private:
   std::vector<InstInfo> instInfos;
   llvm::DenseMap<mlir::Operation *, unsigned> instIndex;
   std::vector<bool> instHasSequentialCallee;
+  std::vector<bool> instBoundary;
   llvm::DenseMap<mlir::Operation *, std::string> asyncMemNMInstName;
   // Medium fanout glue modules still explode into large TUs if they keep the
   // per-port versioned cache form. Prefer the exact packed-word cache once an
@@ -360,6 +367,14 @@ private:
   llvm::SmallVector<std::string> instanceEvalHelperNames;
   llvm::SmallVector<mlir::Operation *> fullOrdered;
   bool hasFullTopo = false;
+  // Comb order of the partial schedule: topological, or in block order when
+  // the combs alone are cyclic.
+  llvm::SmallVector<mlir::Operation *> combPassOrder;
+  // True when that order is the block order (the op graph is cyclic).
+  bool combPassBlockOrder = false;
+  // Boundary protocol between a parent and an instantiated stateful child.
+  bool isBoundaryChild = false;
+  unsigned outDirtyWords = 0;
   bool parallelInstances = false;
   unsigned parallelThreads = 0;
   unsigned wakeWords = 0;

@@ -96,21 +96,21 @@ class RegLoop : public BaseLoop {
 public:
   struct Lane {
     std::uint64_t *q;
-    std::uint64_t *d;
+    const std::uint64_t *d;
     Wire<1> *rst;
     const std::uint64_t *init;
     unsigned words;  // ceil(width / 64), from the emitting reg
     bool narrow;     // one-byte storage (width <= 8): pointers address bytes
 
     Lane() : q(nullptr), d(nullptr), rst(nullptr), init(nullptr), words(0), narrow(false) {}
-    Lane(std::uint64_t *q_, std::uint64_t *d_, Wire<1> *rst_,
+    Lane(std::uint64_t *q_, const std::uint64_t *d_, Wire<1> *rst_,
          const std::uint64_t *init_, unsigned words_)
         : q(q_), d(d_), rst(rst_), init(init_), words(words_),
           narrow(false) {}
-    Lane(std::uint8_t *q_, std::uint8_t *d_, Wire<1> *rst_,
+    Lane(std::uint8_t *q_, const std::uint8_t *d_, Wire<1> *rst_,
          const std::uint8_t *init_, unsigned words_)
         : q(reinterpret_cast<std::uint64_t *>(q_)),
-          d(reinterpret_cast<std::uint64_t *>(d_)), rst(rst_),
+          d(reinterpret_cast<const std::uint64_t *>(d_)), rst(rst_),
           init(reinterpret_cast<const std::uint64_t *>(init_)), words(words_),
           narrow(true) {
       assert(words_ == 1 && "narrow lanes are one word wide");
@@ -641,7 +641,7 @@ private:
   }
 
   std::vector<std::uint64_t *> q_;
-  std::vector<std::uint64_t *> d_;
+  std::vector<const std::uint64_t *> d_;
   std::vector<const std::uint64_t *> init_;
   std::vector<unsigned> words_;
   std::vector<char> narrow_;  // lane storage is one byte (width <= 8)
@@ -672,7 +672,7 @@ class DelayLoop : public BaseLoop {
 public:
   struct Lane {
     std::uint64_t *q;
-    std::uint64_t *d;
+    const std::uint64_t *d;
     Wire<1> *rst;
     const std::uint64_t *init;
     unsigned depth;  // verifier-guaranteed > 1
@@ -680,14 +680,14 @@ public:
     bool narrow;     // one-byte storage (width <= 8): pointers address bytes
 
     Lane() : q(nullptr), d(nullptr), rst(nullptr), init(nullptr), depth(0), words(0), narrow(false) {}
-    Lane(std::uint64_t *q_, std::uint64_t *d_, Wire<1> *rst_,
+    Lane(std::uint64_t *q_, const std::uint64_t *d_, Wire<1> *rst_,
          const std::uint64_t *init_, unsigned depth_, unsigned words_)
         : q(q_), d(d_), rst(rst_), init(init_), depth(depth_),
           words(words_), narrow(false) {}
-    Lane(std::uint8_t *q_, std::uint8_t *d_, Wire<1> *rst_,
+    Lane(std::uint8_t *q_, const std::uint8_t *d_, Wire<1> *rst_,
          const std::uint8_t *init_, unsigned depth_, unsigned words_)
         : q(reinterpret_cast<std::uint64_t *>(q_)),
-          d(reinterpret_cast<std::uint64_t *>(d_)), rst(rst_),
+          d(reinterpret_cast<const std::uint64_t *>(d_)), rst(rst_),
           init(reinterpret_cast<const std::uint64_t *>(init_)), depth(depth_),
           words(words_), narrow(true) {
       assert(words_ == 1 && "narrow lanes are one word wide");

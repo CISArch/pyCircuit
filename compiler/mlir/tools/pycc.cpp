@@ -1732,7 +1732,7 @@ static std::pair<size_t, size_t> findMethodNameRange(llvm::StringRef sig) {
 static std::string methodKindForName(llvm::StringRef shortName) {
   if (shortName.starts_with("eval_comb_"))
     return "comb";
-  if (shortName == "eval" || shortName == "eval_comb_pass" || shortName.starts_with("eval_"))
+  if (shortName == "eval" || shortName.starts_with("eval_"))
     return "eval";
   if (shortName.starts_with("tick") || shortName.starts_with("transfer"))
     return "tick";

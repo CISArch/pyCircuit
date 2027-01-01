@@ -59,7 +59,7 @@ LogicalResult CppFuncEmitter::run() {
     return failure();
   if (failed(buildLaneMarkTable()))
     return failure();
-  if (failed(emitEvalCombPass()))
+  if (failed(emitCombMethods()))
     return failure();
   if (failed(planParallelStages()))
     return failure();

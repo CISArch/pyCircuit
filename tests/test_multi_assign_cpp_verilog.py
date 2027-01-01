@@ -213,7 +213,7 @@ def test_multi_assign_emit_has_single_next_driver(tmp_path: Path) -> None:
     cpp = "\n".join(p.read_text(encoding="utf-8") for p in cpp_files)
     # The emitter splits comb evaluation into `eval_comb_<n>()` plus
     # `eval_comb_<n>_part_<k>()` helpers (per-module comb + partitioning), and
-    # `eval_comb_pass()` only dispatches to them. Collect the bodies of every
+    # `eval()` only dispatches to them. Collect the bodies of every
     # comb method so the driver count is measured where the writes land.
     comb_sigs = list(re.finditer(r"void\s+\w+::(eval_comb[\w]*)\(\)", cpp))
     assert comb_sigs, "expected eval_comb* methods in generated C++"

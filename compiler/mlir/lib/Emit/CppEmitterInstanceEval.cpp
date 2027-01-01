@@ -511,7 +511,22 @@ LogicalResult CppFuncEmitter::emitInstanceHelpers() {
     // summary. Keep the conservative child input cache/eval, then publish each
     // output independently and wake only its local direct-comb users.
     os << "    bool _pyc_inst_output_changed = false;\n";
-    for (unsigned i = 0; i < inst.getNumResults(); ++i) {
+    // With the cache on, a child that was not re-evaluated has not written
+    // its output ports since the last sweep: a parent writes only a child's
+    // inputs, and only the child's eval() writes its outputs. Every compare
+    // below would come out equal, so return before the sweep. The parallel
+    // build's helper is safe to leave early as well: its caller zero-initialises
+    // _pyc_wake and merges only nonzero words. The no-cache build always
+    // re-evaluates and has no changedFlag, so it keeps the sweep.
+    os << "    #ifndef PYC_DISABLE_INSTANCE_EVAL_CACHE\n";
+    os << "    if (!" << changedFlag << ") {\n";
+    os << "      _pyc_inst_changed = false;\n";
+    os << "      return false;\n";
+    os << "    }\n";
+    os << "    #endif\n";
+    // Publish one child output into our copy and wake its direct-comb users.
+    // Used verbatim by the scalar sweep and, per set bit, by the bitmap sweep.
+    auto emitOneOutputSweep = [&](unsigned i) {
       Value result = inst.getResult(i);
       std::string resultName = nt.get(result);
       std::string childOutput = ii.member + "->" + ii.outPorts[i];
@@ -525,7 +540,7 @@ LogicalResult CppFuncEmitter::emitInstanceHelpers() {
         emitMetadataCombFanout(result, os, *schedule, combIndex, nt, "      ",
                                parallelInstances, "_pyc_inst_ch");
         os << "    }\n";
-        continue;
+        return;
       }
       os << "    if (" << resultName << " != " << childOutput << ") {\n";
       os << "      " << resultName << " = " << childOutput << ";\n";
@@ -533,6 +548,45 @@ LogicalResult CppFuncEmitter::emitInstanceHelpers() {
       emitMetadataCombFanout(result, os, *schedule, combIndex, nt, "      ",
                              parallelInstances);
       os << "    }\n";
+    };
+    // Boundary protocol: the child marks every output it changed since our
+    // last sweep, so only those ports are compared.
+    auto emitAllOutputSweeps = [&]() {
+      for (unsigned i = 0; i < inst.getNumResults(); ++i)
+        emitOneOutputSweep(i);
+    };
+    auto emitOutputBitmapSweep = [&](unsigned words) {
+      for (unsigned w = 0; w < words; ++w) {
+        os << "    if (_pyc_out_dirty[" << w << "] != 0) {\n";
+        os << "      for (std::uint64_t _pyc_bits = _pyc_out_dirty[" << w
+           << "]; _pyc_bits != 0; _pyc_bits &= _pyc_bits - 1) {\n";
+        os << "        switch (__builtin_ctzll(_pyc_bits)) {\n";
+        for (unsigned i = w * 64; i < std::min<unsigned>(inst.getNumResults(), (w + 1) * 64); ++i) {
+          os << "        case " << (i % 64) << ": {\n";
+          emitOneOutputSweep(i);
+          os << "        } break;\n";
+        }
+        os << "        }\n";
+        os << "      }\n";
+        os << "    }\n";
+      }
+    };
+    const bool boundarySweep =
+        instBoundary[instIndex.lookup(ii.op)] && !parallelInstances && usePackedCache;
+    if (!boundarySweep) {
+      emitAllOutputSweeps();
+    } else {
+      const unsigned words = static_cast<unsigned>((inst.getNumResults() + 63) / 64);
+      os << "    #ifndef PYC_DISABLE_INSTANCE_EVAL_CACHE\n";
+      os << "    std::uint64_t _pyc_out_dirty[" << words << "];\n";
+      for (unsigned w = 0; w < words; ++w) {
+        os << "    _pyc_out_dirty[" << w << "] = " << ii.member << "->_pyc_out_dirty[" << w << "];\n";
+        os << "    " << ii.member << "->_pyc_out_dirty[" << w << "] = 0;\n";
+      }
+      emitOutputBitmapSweep(words);
+      os << "    #else\n";
+      emitAllOutputSweeps();
+      os << "    #endif\n";
     }
     // The fixed-point fallback converges on semantic output changes.
     os << "    _pyc_inst_changed = _pyc_inst_output_changed;\n";

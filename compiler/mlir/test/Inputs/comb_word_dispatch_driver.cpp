@@ -5,7 +5,7 @@
 
 // FIXED_POINT=1: the module carries two comb-granularity cycles (a1 <- wb <-
 // b1 <- a2, and inst.out -> s1 -> inst.fb), so eval() runs the fixed-point
-// path whose eval_comb_pass() can be driven directly. FIXED_POINT=0: the plain
+// path. FIXED_POINT=0: the plain
 // interleaved x/y chains take the single-pass topological schedule.
 #ifndef FIXED_POINT
 #define FIXED_POINT 1
@@ -84,7 +84,7 @@ int main() {
     dut.p = pyc::cpp::Wire<8>(in[0]);
     dut.q = pyc::cpp::Wire<8>(in[1]);
 #if FIXED_POINT
-    dut.eval_comb_pass();
+    dut.eval();
     if (!dut._pyc_comb_dirty.empty())
       return fail("run wake needed a second comb pass");
 #endif

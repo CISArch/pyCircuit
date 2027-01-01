@@ -238,9 +238,9 @@ echo "ok ungated primitive ticks"
 # dirty word is dispatched by its lowest set bit instead of one test per
 # comb, and each member runs at most once per pass. The fixed-point module
 # spans two dirty words and carries two comb-granularity cycles (a1 <- wb <-
-# b1 <- a2, inst.out -> s1 -> inst.fb), covering eval_comb_pass(), the SCC
-# worklist path and its disabled form; the plain module takes the
-# single-pass topological eval().
+# b1 <- a2, inst.out -> s1 -> inst.fb), covering the dispatch loop of
+# eval(), the SCC worklist path and its disabled form; the plain module takes
+# the single-pass topological eval().
 word_src="${ROOT}/compiler/mlir/test/Inputs"
 word_driver="${word_src}/comb_word_dispatch_driver.cpp"
 word_dir="${OUT}/word_dispatch"
@@ -387,40 +387,45 @@ test "$(grep -c 'if (PYC_UNLIKELY(_pyc_comb_dirty.test(1u)))' "${word_cpp}")" -e
 word_ctor="$(sed -n '/^  comb_word_dispatch() {$/,/^  }$/p' "${word_cpp}")"
 test "$(printf '%s\n' "${word_ctor}" | grep -c '_pyc_comb_dirty.mark(_pyc_id)')" -eq 2
 grep -q 'for (unsigned _pyc_id = 84u; _pyc_id < 85u; ++_pyc_id)' "${word_cpp}"
-# eval() compares each input port with its snapshot once and marks the combs
-# that read it (a -> a1, p -> x0, q -> y0, and the child's i); no comb keeps
-# an input snapshot.
-test "$(grep -c 'if ([a-z] != _pyc_port_in_[0-9]*) {$' "${word_cpp}")" -eq 4
-grep -q 'markWordUnchecked(0u, 0x2ull);' "${word_cpp}"
-grep -q 'markWordUnchecked(0u, 0x10ull);' "${word_cpp}"
-grep -q 'markWordUnchecked(0u, 0x20ull);' "${word_cpp}"
-test "$(grep -c '_pyc_comb_[0-9]*_input_[0-9]*' "${word_cpp}")" -eq 0
-# eval_comb_pass() assigns the three constants once ahead of the passes; the
-# run members and the singletons take their dirty bit in the dispatcher.
-word_pass="$(sed -n '/^  inline void eval_comb_pass() {$/,/^  }$/p' "${word_cpp}")"
-test "$(printf '%s\n' "${word_pass}" | sed -n '2,4p' | grep -c 'pyc_constant_[0-9]* = pyc::cpp::Wire<')" -eq 3
-printf '%s\n' "${word_pass}" | sed -n '5p' | grep -q '^    for (unsigned _pyc_iter = 0; ; ++_pyc_iter) {$'
-# Three constants are rebuilt once per pass and nothing else in the pass
-# reads a constant: the instance's constant input is not polled.
-test "$(printf '%s\n' "${word_pass}" | grep -c 'pyc_constant_')" -eq 3
+# The dispatch loop is inlined in the top module's eval(), after the entry
+# scan of the input ports: a, p and q mark the combs that read them and no
+# comb keeps an input snapshot. The three constants are default member
+# initialisers (see the struct declaration), so nothing in the loop assigns
+# them.
+word_pass="$(awk '/^  void eval\(\) \{$/{buf=""; on=1; next} on && /^  }$/{
+  if (buf ~ /_pyc_iter/) printf "%s", buf; on=0; next} on{buf=buf $0 "\n"}' "${word_cpp}")"
+test -n "${word_pass}"
+# Every comb takes its dirty bit in the dispatcher: run members through the
+# word runs, a1 as a singleton.
+test "$(printf '%s\n' "${word_pass}" | grep -c '^      for (unsigned _pyc_iter = 0; ; ++_pyc_iter) {$')" -eq 1
+# Constants: one default member initialiser each, no bare `{}` declaration.
+# Four in the file: three in the top module and one in the child.
+test "$(grep -c '^  static constexpr pyc::cpp::Wire<[0-9]*> pyc_constant_[0-9]* = pyc::cpp::Wire<[0-9]*>{' "${word_cpp}")" -eq 4
+test "$(grep -c '^  pyc::cpp::Wire<[0-9]*> pyc_constant_[0-9]*{};' "${word_cpp}")" -eq 0
 test "$(printf '%s\n' "${word_pass}" | grep -c '_pyc_comb_dirty.take([0-9]*u); eval_comb_')" -eq 83
-test "$(printf '%s\n' "${word_pass}" | grep -c '^      _pyc_comb_dirty.take([0-9]*u);$')" -eq 2
+test "$(printf '%s\n' "${word_pass}" | grep -c '^          _pyc_comb_dirty.take([0-9]*u);$')" -eq 2
+test "$(printf '%s\n' "${word_pass}" | grep -c '^          eval_comb_[0-9]*();$')" -eq 1
 # The inline instance: one guarded call in the scan, its body in
 # eval_prim_84() with no input snapshot (its only non-driven input is a
 # constant); the guard takes the bit, the body does not.
-printf '%s\n' "${word_pass}" | grep -q '^    if (PYC_UNLIKELY(_pyc_comb_dirty.test(84u))) {$'
-printf '%s\n' "${word_pass}" | grep -q '^      _pyc_comb_dirty.take(84u);$'
-printf '%s\n' "${word_pass}" | grep -q '^      eval_prim_84();$'
+printf '%s\n' "${word_pass}" | grep -q '^        if (PYC_UNLIKELY(_pyc_comb_dirty.test(84u))) {$'
+printf '%s\n' "${word_pass}" | grep -q '^          _pyc_comb_dirty.take(84u);$'
+printf '%s\n' "${word_pass}" | grep -q '^          eval_prim_84();$'
 test "$(printf '%s\n' "${word_pass}" | grep -c 'eval_prim_84()')" -eq 1
 test "$(printf '%s\n' "${word_pass}" | grep -c 'eval_instance_cached_0')" -eq 0
 word_prim="$(sed -n '/^  inline void eval_prim_84() {$/,/^  }$/p' "${word_cpp}")"
 test "$(printf '%s\n' "${word_prim}" | grep -c '_pyc_comb_dirty.take')" -eq 0
 printf '%s\n' "${word_prim}" | grep -q '^    eval_instance_cached_0();$'
 test "$(printf '%s\n' "${word_prim}" | grep -c '_pyc_prim_84_input_')" -eq 0
-# Every comb is dispatched from its dirty bit alone, and the child's out comb
-# has its ports scanned like the top's. No comb guard, no primitive guard and
-# no input snapshot exists any more.
+# The input ports are compared once per eval() and mark the combs that read
+# them (a -> a1, p -> x0, q -> y0, the child's i); no comb guard, no input
+# snapshot and no primitive guard exists any more.
 test "$(grep -c 'const std::uint64_t _pyc_comb_guard = ' "${word_cpp}")" -eq 0
+test "$(grep -c '_pyc_comb_[0-9]*_input_[0-9]*' "${word_cpp}")" -eq 0
+test "$(grep -c 'if ([a-z] != _pyc_port_in_[0-9]*) {$' "${word_cpp}")" -eq 4
+grep -q 'markWordUnchecked(0u, 0x2ull);' "${word_cpp}"
+grep -q 'markWordUnchecked(0u, 0x10ull);' "${word_cpp}"
+grep -q 'markWordUnchecked(0u, 0x20ull);' "${word_cpp}"
 test "$(grep -c '_pyc_prim_guard\|_pyc_prim_84_input_' "${word_cpp}")" -eq 0
 if grep -q '_pyc_comb_inputs_changed' "${word_cpp}"; then
   echo "fail: word dispatch fixture kept the old comb guard form" >&2
@@ -432,7 +437,18 @@ if grep -q '_pyc_comb_1_input_' "${word_cpp}"; then
   echo "fail: forwarding-wire comb input still polled" >&2
   exit 1
 fi
-grep -q 'if (a != _pyc_port_in_0) {' "${word_cpp}"
+# The child instance's output sweep is gated on a cache miss: a child that was
+# not re-evaluated has not written its outputs, so every compare would be
+# equal. The early return sits between the input cache (#endif of its block)
+# and the first output compare, and is compiled out in the no-cache build.
+child_helper="$(sed -n '/^  inline bool eval_instance_cached_0() {$/,/^  }$/p' "${word_cpp}" | head -n 80)"
+printf '%s\n' "${child_helper}" | grep -q '^    #ifndef PYC_DISABLE_INSTANCE_EVAL_CACHE$'
+printf '%s\n' "${child_helper}" | grep -q '^    if (!u_child__inst_eval_cache_changed) {$'
+printf '%s\n' "${child_helper}" | grep -A2 '^    if (!u_child__inst_eval_cache_changed) {$' | grep -q '^      return false;$'
+# The gate must precede the sweep, not sit inside it.
+gate_line="$(printf '%s\n' "${child_helper}" | grep -n '^    if (!u_child__inst_eval_cache_changed) {$' | cut -d: -f1)"
+sweep_line="$(printf '%s\n' "${child_helper}" | grep -n 'pyc_instance_[0-9]* != u_child__inst->' | head -n 1 | cut -d: -f1)"
+test -n "${gate_line}" && test -n "${sweep_line}" && test "${gate_line}" -lt "${sweep_line}"
 if grep -q '_pyc_comb_should_eval' "${word_cpp}"; then
   echo "fail: a dispatched comb still takes its own dirty bit at entry" >&2
   exit 1
@@ -444,8 +460,10 @@ if grep -q 'eval_prim_group_\|eval_fixpoint_fallback_path\|eval_fast_scc_path\|e
   echo "fail: generated C++ still carries the separate primitive phase" >&2
   exit 1
 fi
-word_eval="$(sed -n '/^  void eval() {$/,/^  }$/p' "${word_cpp}" | sed -n '/eval_comb_pass();/,$p')"
-test "$(printf '%s\n' "${word_eval}" | grep -c 'eval_comb_pass();')" -eq 1
+# The separate primitive phase is gone and the dispatch loop lives in eval():
+# no eval_comb_pass() call and no fixpoint helper is emitted any more.
+test "$(grep -c 'eval_comb_pass();' "${word_cpp}")" -eq 0
+test "$(printf '%s\n' "${word_pass}" | grep -c 'if (_pyc_comb_dirty.empty()) break;')" -eq 1
 # The instance is inline like a comb: it must wake the combs that read its
 # output. Without that wake s1 (inst.out ^ 51) stays stale after the
 # instance fires, exactly like a comb whose producer never marked it.

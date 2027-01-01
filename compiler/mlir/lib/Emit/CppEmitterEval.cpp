@@ -6,7 +6,7 @@ namespace pyc {
 namespace cpp_emit {
 
 LogicalResult CppFuncEmitter::emitEval() {
-  // Runs of guarded combs (see eval_comb_pass above) are computed on the exact
+  // Runs of guarded combs (see emitCombPassBody) are computed on the exact
   // emitted sequence so a run never degenerates to a single member: the first
   // comb of a run maps to the comb indices of the whole run, every later
   // member to an empty list because its run already dispatched it.
@@ -79,22 +79,22 @@ LogicalResult CppFuncEmitter::emitEval() {
     }
     if (auto comb = dyn_cast<pyc::CombOp>(*op)) {
       unsigned index = combIndex.lookup(comb.getOperation());
-      if (!hasDirtyPolledBoundaryInput(comb)) {
-        if (runs) {
-          auto runIt = runs->find(op);
-          if (runIt != runs->end()) {
-            if (!runIt->second.empty())
-              emitCombRunDispatch(runIt->second, indent, os);
-            return success();
-          }
-        }
-        os << indent << "if (_pyc_comb_dirty.test(" << index << "u)) {\n";
-        os << indent << "  _pyc_comb_dirty.take(" << index << "u);\n";
-        os << indent << "  eval_comb_" << index << "();\n";
-        os << indent << "}\n";
-      } else {
+      if (hasDirtyPolledBoundaryInput(comb)) {
         emitGuardedCombCall(comb, index, indent, os, nt);
+        return success();
       }
+      if (runs) {
+        auto runIt = runs->find(op);
+        if (runIt != runs->end()) {
+          if (!runIt->second.empty())
+            emitCombRunDispatch(runIt->second, indent, os);
+          return success();
+        }
+      }
+      os << indent << "if (_pyc_comb_dirty.test(" << index << "u)) {\n";
+      os << indent << "  _pyc_comb_dirty.take(" << index << "u);\n";
+      os << indent << "  eval_comb_" << index << "();\n";
+      os << indent << "}\n";
       return success();
     }
     if (isa<arith::ConstantOp,
@@ -129,6 +129,9 @@ LogicalResult CppFuncEmitter::emitEval() {
             pyc::LshrOp,
             pyc::AshrOp,
             arith::SelectOp>(*op)) {
+      if (isa<arith::ConstantOp, pyc::ConstantOp>(*op))
+        // A default member initialiser: never assigned in eval code.
+        return success();
       if (failed(emitCombAssign(*op, os, nt, /*ps=*/nullptr, &delayLoopLines)))
         return failure();
       return success();
@@ -197,6 +200,14 @@ LogicalResult CppFuncEmitter::emitEval() {
     return f.emitError("missing return");
   auto emitOutputPublish = [&](llvm::StringRef indent) {
     for (auto [i, v] : llvm::enumerate(ret.getOperands())) {
+      if (isBoundaryChild) {
+        // Boundary children: the parent sweeps outputs through the boundary
+        // bitmap, so a port that changed must leave a bit behind.
+        os << indent << "if (" << outNames[i] << " != " << nt.get(v) << ") { "
+           << outNames[i] << " = " << nt.get(v) << "; _pyc_out_dirty[" << (i / 64)
+           << "] |= 0x" << llvm::utohexstr(1ull << (i % 64)) << "ull; }\n";
+        continue;
+      }
       if (isPlainEmittedName(outNames[i])) {
         os << indent << outNames[i] << " = " << nt.get(v) << ";\n";
         continue;
@@ -206,6 +217,7 @@ LogicalResult CppFuncEmitter::emitEval() {
     }
   };
 
+  auto emitEvalMethod = [&]() -> LogicalResult {
   os << "  void eval() {\n";
   // A delay tap is state: its wire must carry the value of the last commit
   // even when nothing else is dirty and the gate returns early below. The
@@ -295,8 +307,11 @@ LogicalResult CppFuncEmitter::emitEval() {
           return failure();
     }
   } else {
-    // Primitives are inline in eval_comb_pass() on this path.
-    os << "    eval_comb_pass();\n";
+    // Primitives are inline in the comb dispatch on this path. Partial
+    // schedule: the port relays run once, then the dispatch loop runs in
+    // eval() itself.
+    if (failed(emitCombPassBody("    ")))
+      return failure();
   }
 
   // Connect return values to output ports.
@@ -311,6 +326,8 @@ LogicalResult CppFuncEmitter::emitEval() {
 
   os << "  }\n\n";
   return success();
+  };
+  return emitEvalMethod();
 }
 
 } // namespace cpp_emit
