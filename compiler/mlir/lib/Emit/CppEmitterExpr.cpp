@@ -47,9 +47,9 @@ std::string delayTapReadExpr(
 // Initialiser expression for an integer constant op: a Wire<N> constructed
 // from its little-endian 64-bit words, e.g. pyc::cpp::Wire<8>({0x7ull}).
 // Empty if op is not a supported integer constant. The same text serves as
-// the default member initialiser of a top-level constant and as the
-// right-hand side of a constant assignment inside a comb.
-std::string constantInitExpr(Operation &op) {
+// the right-hand side of a constant assignment inside a comb and, in brace
+// form, as the initialiser of a top-level constant.
+std::string constantInitExpr(Operation &op, bool braces) {
   std::string expr;
   llvm::raw_string_ostream e(expr);
   if (auto c = dyn_cast<arith::ConstantOp>(op)) {
@@ -60,11 +60,12 @@ std::string constantInitExpr(Operation &op) {
     const llvm::APInt &bits = value.getValue();
     unsigned words = (w + 63u) / 64u;
     if (words == 1) {
-      e << "pyc::cpp::Wire<" << w << ">(0x"
-        << llvm::utohexstr(bits.extractBitsAsZExtValue(w, 0u)) << "ull)";
+      e << "pyc::cpp::Wire<" << w << (braces ? ">{0x" : ">(0x")
+        << llvm::utohexstr(bits.extractBitsAsZExtValue(w, 0u))
+        << (braces ? "ull}" : "ull)");
       return expr;
     }
-    e << "pyc::cpp::Wire<" << w << ">({";
+    e << "pyc::cpp::Wire<" << w << ">" << (braces ? "{" : "({");
     for (unsigned i = 0; i < words; ++i) {
       if (i)
         e << ", ";
@@ -73,7 +74,7 @@ std::string constantInitExpr(Operation &op) {
                std::min(64u, w - i * 64u), i * 64u))
         << "ull";
     }
-    e << "})";
+    e << (braces ? "}" : "})");
     return expr;
   }
   if (auto c = dyn_cast<pyc::ConstantOp>(op)) {
@@ -83,18 +84,18 @@ std::string constantInitExpr(Operation &op) {
     auto v = c.getValueAttr().getValue();
     unsigned words = (w + 63u) / 64u;
     if (words == 1) {
-      e << "pyc::cpp::Wire<" << w << ">(0x"
-        << llvm::utohexstr(v.getRawData()[0]) << "ull)";
+      e << "pyc::cpp::Wire<" << w << (braces ? ">{0x" : ">(0x")
+        << llvm::utohexstr(v.getRawData()[0]) << (braces ? "ull}" : "ull)");
       return expr;
     }
-    e << "pyc::cpp::Wire<" << w << ">({";
+    e << "pyc::cpp::Wire<" << w << ">" << (braces ? "{" : "({");
     for (unsigned i = 0; i < words; i++) {
       if (i)
         e << ", ";
       std::uint64_t word = v.getRawData()[i];
       e << "0x" << llvm::utohexstr(word) << "ull";
     }
-    e << "})";
+    e << (braces ? "}" : "})");
     return expr;
   }
   return {};

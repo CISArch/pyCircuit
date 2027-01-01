@@ -401,7 +401,7 @@ printf '%s\n' "${word_pass}" | sed -n '2p' | grep -q '^    // Eval-invariant wor
 test "$(printf '%s\n' "${word_pass}" | sed -n '3,4p' | grep -c '^    eval_comb_[0-9]*();$')" -eq 2
 # Constants: one default member initialiser each, no bare `{}` declaration.
 # Four in the file: three in the top module and one in the child.
-test "$(grep -c '^  pyc::cpp::Wire<[0-9]*> pyc_constant_[0-9]* = pyc::cpp::Wire<[0-9]*>[({]' "${word_cpp}")" -eq 4
+test "$(grep -c '^  static constexpr pyc::cpp::Wire<[0-9]*> pyc_constant_[0-9]* = pyc::cpp::Wire<[0-9]*>{' "${word_cpp}")" -eq 4
 test "$(grep -c '^  pyc::cpp::Wire<[0-9]*> pyc_constant_[0-9]*{};' "${word_cpp}")" -eq 0
 test "$(printf '%s\n' "${word_pass}" | grep -c '_pyc_comb_dirty.take([0-9]*u); eval_comb_')" -eq 80
 test "$(printf '%s\n' "${word_pass}" | grep -c '^      _pyc_comb_dirty.take([0-9]*u);$')" -eq 2

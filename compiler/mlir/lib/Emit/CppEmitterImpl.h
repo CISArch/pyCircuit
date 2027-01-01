@@ -176,7 +176,7 @@ bool functionHasSequentialState(mlir::func::FuncOp f, mlir::ModuleOp mod,
 std::string delayTapReadExpr(pyc::DelayLineOp delay, unsigned depth,
                              NameTable &nt,
                              const llvm::DenseMap<int64_t, llvm::SmallVector<pyc::DelayLineOp>> &delayLoopLines);
-std::string constantInitExpr(mlir::Operation &op);
+std::string constantInitExpr(mlir::Operation &op, bool braces = false);
 mlir::LogicalResult emitCombAssign(mlir::Operation &op, llvm::raw_ostream &os,
                                    NameTable &nt,
                                    CppEmitterPlacementState *ps = nullptr,

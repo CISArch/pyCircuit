@@ -57,27 +57,26 @@ LogicalResult CppFuncEmitter::emitHeaderAndPorts() {
     for (Value r : op->getResults()) {
       if (getValueCppStorage(r) != CppStorageKind::Struct)
         continue;
-    std::string init;
-    // A top-level constant never changes, so it is initialised here, once,
-    // at construction, and nothing in eval() assigns it. Readers that take
-    // its address before the first eval() (reg loops) see the value rather
-    // than a zero-initialised Wire.
-    if (isa<pyc::ConstantOp, arith::ConstantOp>(op))
-      init = constantInitExpr(*op);
-    decls.push_back(Decl{nt.get(r), r.getType(), std::move(init)});
-for (const Decl &d : decls) {
-  os << "  " << cppType(d.ty) << " " << d.name;
-  if (d.init.empty())
-    os << "{}";
-  else
-    os << " = " << d.init;
-  os << ";\n";
-}
+      std::string init;
+      // A top-level constant never changes, so it is initialised here, once,
+      // at construction, and nothing in eval() assigns it. Readers that take
+      // its address before the first eval() (reg loops) see the value rather
+      // than a zero-initialised Wire.
+      if (isa<pyc::ConstantOp, arith::ConstantOp>(op))
+        init = constantInitExpr(*op, /*braces=*/true);
+      decls.push_back(Decl{nt.get(r), r.getType(), std::move(init)});
     }
   });
   std::sort(decls.begin(), decls.end(), [](const Decl &a, const Decl &b) { return a.name < b.name; });
-  for (const Decl &d : decls)
-    os << "  " << cppType(d.ty) << " " << d.name << "{};\n";
+  // A top-level constant is a compile-time value; constexpr lets its uses fold.
+  for (const Decl &d : decls) {
+    os << (d.init.empty() ? "  " : "  static constexpr ") << cppType(d.ty) << " " << d.name;
+    if (d.init.empty())
+      os << "{}";
+    else
+      os << " = " << d.init;
+    os << ";\n";
+  }
   os << "\n";
   return success();
 }
