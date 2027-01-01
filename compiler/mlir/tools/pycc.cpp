@@ -317,6 +317,16 @@ static llvm::cl::opt<bool> postFuseEliminateWires(
                    "ones"),
     llvm::cl::init(false));
 
+static llvm::cl::opt<std::string> fuseCombInline(
+    "fuse-comb-inline",
+    llvm::cl::desc("Shared-node inline/extract cost mode for fuse-comb: off|cost"),
+    llvm::cl::init("off"));
+
+static llvm::cl::opt<int64_t> fuseCombNodeCost(
+    "fuse-comb-node-cost",
+    llvm::cl::desc("Override extracted-node cost in host instructions; 0 derives it from dispatch/publish terms"),
+    llvm::cl::init(0));
+
 static llvm::cl::opt<bool> clFlatten(
     "flatten",
     llvm::cl::desc("Flatten all module hierarchy: inline all pyc.instance ops into a single module"),
@@ -2501,6 +2511,8 @@ int main(int argc, char **argv) {
     fuseCombOptions.essent.maxCost = fuseCombEssentMaxCost;
     fuseCombOptions.essent.maxWake = fuseCombEssentMaxWake;
     fuseCombOptions.essent.stats = fuseCombPartitionStats;
+    fuseCombOptions.inlineMode = fuseCombInline;
+    fuseCombOptions.nodeCost = fuseCombNodeCost;
     pm.addNestedPass<func::FuncOp>(pyc::createFuseCombPass(fuseCombOptions));
     if (postFuseEliminateWires) {
       // Fusion orders the comb partitions topologically, so a wire whose

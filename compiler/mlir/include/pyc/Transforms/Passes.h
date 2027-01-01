@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -35,6 +36,8 @@ struct FuseCombOptions {
   FuseCombPartition partition = FuseCombPartition::Signature;
   FuseCombGsimOptions gsim;
   FuseCombEssentOptions essent;
+  std::string inlineMode = "off";
+  std::int64_t nodeCost = 0;
 };
 
 llvm::StringRef fuseCombPartitionName(FuseCombPartition partition);
